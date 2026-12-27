@@ -346,10 +346,11 @@ impl<'a> Parser<'a> {
                     &mut table.order_by,
                     &table.select_items,
                     !table.distinct_on.is_empty(),
+                    Some(table.alias.as_deref().unwrap_or(&table.table)),
                 )?;
             }
             QueryExpr::Join(join) if join.group_by.is_empty() => {
-                self.bind_select_order_by(&mut join.order_by, &join.return_items, true)?;
+                self.bind_select_order_by(&mut join.order_by, &join.return_items, true, None)?;
             }
             _ => {}
         }
@@ -1062,6 +1063,7 @@ impl<'a> Parser<'a> {
         clauses: &mut [OrderByClause],
         items: &[SelectItem],
         bind_aliases: bool,
+        source: Option<&str>,
     ) -> Result<(), ParseError> {
         for clause in clauses {
             if let Some(Expr::UnaryOp {
@@ -1132,6 +1134,23 @@ impl<'a> Parser<'a> {
                     Expr::Column { field, .. } => {
                         clause.field = field.clone();
                         clause.expr = None;
+                        if let (Some(source), FieldRef::TableColumn { table, column }) =
+                            (source, &mut clause.field)
+                        {
+                            if table.is_empty()
+                                && items.iter().any(|item| {
+                                    matches!(
+                                        item,
+                                        SelectItem::Expr {
+                                            expr: Expr::Column { field: other, .. },
+                                            alias: Some(alias),
+                                        } if alias == column.as_str() && other != field
+                                    )
+                                })
+                            {
+                                table.push_str(source);
+                            }
+                        }
                     }
                     _ => clause.expr = Some(expr.clone()),
                 }
@@ -2311,6 +2330,28 @@ mod tests {
         }));
 
         assert!(crate::parser::parse("SELECT SUM(COUNT(id)) FROM t").is_err());
+    }
+
+    #[test]
+    fn positional_order_by_does_not_rebind_the_source_as_another_alias() {
+        for (from, source) in [("d", "d"), ("d AS doc", "doc")] {
+            let query = parse_table(&format!(
+                "SELECT x AS output_key, y AS x, info.n FROM {from} ORDER BY 1 DESC, 2, x LIMIT 1"
+            ));
+            let fields: Vec<_> = query
+                .order_by
+                .iter()
+                .map(|order| {
+                    assert!(order.expr.is_none());
+                    let FieldRef::TableColumn { table, column } = &order.field else {
+                        panic!("expected table field");
+                    };
+                    (table.as_str(), column.as_str())
+                })
+                .collect();
+            assert_eq!(fields, [(source, "x"), ("", "y"), ("", "x")]);
+            assert!(!query.order_by[0].ascending);
+        }
     }
 
     #[test]

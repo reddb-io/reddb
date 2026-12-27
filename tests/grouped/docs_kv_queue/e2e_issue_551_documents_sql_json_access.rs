@@ -123,6 +123,61 @@ fn indexed_document_fields_filter_project_and_sort_with_or_without_body() {
 }
 
 #[test]
+fn document_any_projects_json_arrays_like_explicit_body_paths() {
+    let rt = runtime();
+    rt.execute_query("CREATE DOCUMENT orders").unwrap();
+    for (n, tags) in [
+        (1, r#"["premium"]"#),
+        (2, r#"["premium-plus"]"#),
+        (3, "[]"),
+        (4, "[null]"),
+    ] {
+        rt.execute_query(&format!(
+            r#"INSERT INTO orders DOCUMENT VALUES ({{"n":{n},"tags":{tags}}})"#
+        ))
+        .unwrap();
+    }
+    let rows = rt.execute_query(
+        "SELECT n, 'premium' = ANY(tags) AS direct_hit, 'premium' = ANY(body.tags) AS body_hit \
+         FROM orders ORDER BY n",
+    ).unwrap().result.records;
+    assert_eq!(rows.len(), 4);
+    for (row, expected) in rows.iter().zip([
+        Value::Boolean(true),
+        Value::Boolean(false),
+        Value::Boolean(false),
+        Value::Null,
+    ]) {
+        assert_eq!(row.get("direct_hit"), Some(&expected));
+        assert_eq!(row.get("body_hit"), Some(&expected));
+    }
+}
+
+#[test]
+fn document_sort_position_preserves_the_source_when_an_alias_shadows_it() {
+    let rt = runtime();
+    rt.execute_query("CREATE DOCUMENT orders").unwrap();
+    for doc in [
+        r#"{"x":1,"y":2,"info":{"n":1}}"#,
+        r#"{"x":2,"y":1,"info":{"n":2}}"#,
+    ] {
+        rt.execute_query(&format!("INSERT INTO orders DOCUMENT VALUES ({doc})"))
+            .unwrap();
+    }
+    for (order, value) in [("1", 1), ("x", 2)] {
+        let rows = rt
+            .execute_query(&format!(
+                "SELECT x AS output_key, y AS x, info.n FROM orders ORDER BY {order} LIMIT 1"
+            ))
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("output_key"), Some(&Value::Integer(value)));
+    }
+}
+
+#[test]
 fn indexed_document_fields_support_nested_arrays_nulls_and_missing_values() {
     let rt = runtime();
     rt.execute_query("CREATE DOCUMENT doc_lots").unwrap();

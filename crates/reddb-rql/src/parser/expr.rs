@@ -343,7 +343,14 @@ impl<'a> Parser<'a> {
                                 start,
                             ));
                         };
+                        let tail_start = self.position();
                         let tail = self.parse_field_ref_tail()?;
+                        if tail.contains(['[', ']']) {
+                            return Err(ParseError::new(
+                                "literal brackets in indexed document field names are not supported",
+                                tail_start,
+                            ));
+                        }
                         Expr::Column {
                             field: FieldRef::TableColumn {
                                 table,
@@ -2577,6 +2584,9 @@ mod tests {
             "items[n].sku",
             "items[0].",
             "items[1.5].sku",
+            r#"items[0]."sku[0]""#,
+            r#"items[0]."a.b""#,
+            r#"items[0].details."sku[0]""#,
         ] {
             assert!(crate::parse(&format!("SELECT {input}")).is_err(), "{input}");
         }

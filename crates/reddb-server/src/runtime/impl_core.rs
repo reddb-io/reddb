@@ -4844,6 +4844,13 @@ impl RedDBRuntime {
         let mut execution = execution?;
         let rows = execution.result.records.len() as u64;
         let scan = metrics.count_scan.filter(|_| show_storage);
+        let document_scan = metrics
+            .document_scan
+            .filter(|_| document_source && show_storage);
+        let storage_rows = scan.filter(|_| document_scan.is_none());
+        let examined = document_scan
+            .map(|s| s.scanned)
+            .or_else(|| storage_rows.map(|s| s.resident + s.decoded));
         let page_count = |count| {
             if show_storage {
                 Value::UnsignedInteger(count)
@@ -4899,9 +4906,7 @@ impl RedDBRuntime {
             ),
             (
                 "rows_examined",
-                scan.map_or(Value::Null, |s| {
-                    Value::UnsignedInteger(s.resident + s.decoded)
-                }),
+                examined.map_or(Value::Null, Value::UnsignedInteger),
             ),
             (
                 "rows_matched",
@@ -4909,11 +4914,11 @@ impl RedDBRuntime {
             ),
             (
                 "resident_rows",
-                scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.resident)),
+                storage_rows.map_or(Value::Null, |s| Value::UnsignedInteger(s.resident)),
             ),
             (
                 "decoded_rows",
-                scan.map_or(Value::Null, |s| Value::UnsignedInteger(s.decoded)),
+                storage_rows.map_or(Value::Null, |s| Value::UnsignedInteger(s.decoded)),
             ),
             ("logical_page_reads", page_count(metrics.logical_page_reads)),
             ("page_cache_hits", page_count(metrics.page_cache_hits)),
@@ -4934,7 +4939,7 @@ impl RedDBRuntime {
             append_document_scan_metrics(
                 &mut execution.result.columns,
                 &mut execution.result.records,
-                metrics.document_scan.filter(|_| show_storage),
+                document_scan,
             );
         }
         execution.result.pre_serialized_json = None;

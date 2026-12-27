@@ -516,8 +516,9 @@ enum DocFieldSource {
     /// Checks `literal_slot` first (if a document literally has a top-level
     /// dotted key like `"meta.org"`), then resolves `root_slot` -> `tail`.
     NestedPath {
-        literal_slot: Option<usize>,
+        literal_slot: usize,
         root_slot: usize,
+        body_root: Option<String>,
         tail: Vec<CompiledDocumentSegment>,
     },
 }
@@ -559,23 +560,18 @@ fn classify_doc_field(
         if first.eq_ignore_ascii_case("metadata") {
             return None;
         }
-        let (literal_slot, root) = if first == "body" {
-            (None, segments.next()?)
+        let through_body = first == "body";
+        let root = if through_body {
+            segments.next()?
         } else if segments.as_slice().is_empty() {
             return None;
         } else {
-            (Some(roots.intern(&path)?), first)
+            first
         };
-        let root_slot = roots.intern(&root)?;
-        if segments.as_slice().is_empty() {
-            return Some(DocFieldSource::TopLevel {
-                root_slot,
-                fallback: DocFieldFallback::None,
-            });
-        }
         return Some(DocFieldSource::NestedPath {
-            literal_slot,
-            root_slot,
+            literal_slot: roots.intern(&path)?,
+            root_slot: roots.intern(&root)?,
+            body_root: through_body.then_some(root),
             tail: segments.map(CompiledDocumentSegment::from).collect(),
         });
     }
@@ -819,6 +815,16 @@ fn resolve_nested_from_borrowed(
     }
 }
 
+fn case_insensitive_body_offset(body: &[u8], key: &str) -> Result<Option<u32>, DocBodyError> {
+    let mut best: Option<(&str, u32)> = None;
+    document_body_codec::visit_field_offsets_with_dict(body, None, |name, offset| {
+        if name.eq_ignore_ascii_case(key) && best.is_none_or(|(prev, _)| name <= prev) {
+            best = Some((name, offset));
+        }
+    })?;
+    Ok(best.map(|(_, offset)| offset))
+}
+
 fn resolve_nested_rdoc_bytes(
     rdoc_bytes: &[u8],
     tail: &[CompiledDocumentSegment],
@@ -828,8 +834,12 @@ fn resolve_nested_rdoc_bytes(
     };
     let mut off = [None; 1];
     resolve_field_offsets_last_wins(rdoc_bytes, None, &[first.as_ref()], &mut off)?;
-    let Some(val_off) = off[0] else {
-        return Ok(ResolvedDocValue::Absent);
+    let val_off = match off[0] {
+        Some(offset) => offset,
+        None => match case_insensitive_body_offset(rdoc_bytes, first.as_ref())? {
+            Some(offset) => offset,
+            None => return Ok(ResolvedDocValue::Absent),
+        },
     };
     let borrowed = decode_borrowed_value_at_offset(rdoc_bytes, val_off)?;
     if matches!(borrowed, BorrowedDocValue::Secret { .. }) {
@@ -907,21 +917,24 @@ fn resolve_doc_field<'a>(
         DocFieldSource::NestedPath {
             literal_slot,
             root_slot,
+            body_root,
             tail,
         } => {
-            if let Some(lit_slot) = literal_slot {
-                if let Some(off) = offsets[*lit_slot] {
-                    let val = decode_borrowed_value_at_offset(doc.body, off)?;
-                    if matches!(val, BorrowedDocValue::Secret { .. }) {
-                        return Ok(ResolvedDocValue::BailSecret);
-                    }
-                    return Ok(ResolvedDocValue::Borrowed(val));
-                }
-            }
-            let Some(off) = offsets[*root_slot] else {
+            let literal = offsets[*literal_slot];
+            let offset = match (literal.or(offsets[*root_slot]), body_root) {
+                (None, Some(root)) => case_insensitive_body_offset(doc.body, root)?,
+                (offset, _) => offset,
+            };
+            let Some(off) = offset else {
                 return Ok(ResolvedDocValue::Absent);
             };
             let root_val = decode_borrowed_value_at_offset(doc.body, off)?;
+            if matches!(root_val, BorrowedDocValue::Secret { .. }) {
+                return Ok(ResolvedDocValue::BailSecret);
+            }
+            if literal.is_some() || tail.is_empty() {
+                return Ok(ResolvedDocValue::Borrowed(root_val));
+            }
             resolve_nested_from_borrowed(root_val, doc.body, tail)
         }
     }
@@ -951,7 +964,6 @@ enum DocFilterNode {
     EqualAny {
         field: DocFieldSource,
         needle: Value,
-        through_body: bool,
     },
     Like {
         field: DocFieldSource,
@@ -1084,21 +1096,10 @@ impl DocFilterNode {
                 let Expr::Column { field, .. } = rhs.any_array_operand()? else {
                     return None;
                 };
-                let FieldRef::TableColumn { table, column } = field else {
-                    return None;
-                };
-                let through_body = if table.is_empty()
-                    || runtime_table_context_matches(table, Some(table_name), Some(table_alias))
-                {
-                    column.starts_with("body.")
-                } else {
-                    table == "body"
-                };
                 let field = classify_doc_field(field, table_name, table_alias, roots)?;
                 Some(Self::EqualAny {
                     field,
                     needle: value.clone(),
-                    through_body,
                 })
             }
             Filter::CompareFields { .. } | Filter::CompareExpr { .. } => None,
@@ -1143,17 +1144,16 @@ impl DocFilterNode {
                         literal_slot,
                         root_slot,
                         tail,
+                        ..
                     },
                     CompareOp::Eq,
                     Value::Text(expected),
                 ) = (field, op, value)
                 {
                     // A literal dotted field always wins over path traversal.
-                    if let ([key], None, Some(off)) = (
-                        tail.as_slice(),
-                        literal_slot.and_then(|slot| offsets[slot]),
-                        offsets[*root_slot],
-                    ) {
+                    if let ([key], None, Some(off)) =
+                        (tail.as_slice(), offsets[*literal_slot], offsets[*root_slot])
+                    {
                         if let BorrowedDocValue::Json(bytes) =
                             decode_borrowed_value_at_offset(doc.body, off)?
                         {
@@ -1180,13 +1180,14 @@ impl DocFilterNode {
                     other => Ok(other),
                 }
             }
-            Self::EqualAny {
-                field,
-                needle,
-                through_body,
-            } => {
+            Self::EqualAny { field, needle } => {
                 let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
-                evaluate_doc_equal_any(needle, resolved, doc.body, *through_body)
+                let through_body = matches!(
+                    field,
+                    DocFieldSource::NestedPath { literal_slot, body_root: Some(_), .. }
+                        if offsets[*literal_slot].is_none()
+                );
+                evaluate_doc_equal_any(needle, resolved, doc.body, through_body)
             }
             Self::InList { field, values } => {
                 let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
@@ -1337,12 +1338,8 @@ fn evaluate_doc_equal_any(
         ResolvedDocValue::BailSecret
         | ResolvedDocValue::Borrowed(BorrowedDocValue::Secret { .. })
         | ResolvedDocValue::Owned(Value::Secret(_)) => return Ok(FilterVerdict::BailSecret),
-        ResolvedDocValue::Borrowed(BorrowedDocValue::Json(bytes)) if through_body => {
-            let Ok(json @ JsonValue::Array(_)) = reddb_types::json::from_slice::<JsonValue>(bytes)
-            else {
-                return Ok(FilterVerdict::Unknown);
-            };
-            resolve_runtime_document_json_path(&json, &[]).unwrap_or(Value::Null)
+        ResolvedDocValue::Borrowed(BorrowedDocValue::Json(bytes)) => {
+            reddb_engine::query::runtime::values::decode_json_array(bytes).unwrap_or(Value::Null)
         }
         ResolvedDocValue::Borrowed(BorrowedDocValue::Other { offset }) => {
             if matches!(needle, Value::Text(_) | Value::Null) {
@@ -1535,21 +1532,25 @@ fn materialize_borrowed_document_record(
     doc: &BorrowedDocumentEnvelope<'_>,
     table_name: &str,
     projected_roots: Option<&[&str]>,
-    include_json_body: bool,
+    body_slots: &[usize],
     observed: Option<&DocumentScanCounters>,
 ) -> Result<Option<UnifiedRecord>, DocBodyError> {
-    let body = if include_json_body {
+    let projected_roots = projected_roots.filter(|cols| cols.len() <= MAX_DOC_ROOT_FIELDS);
+    let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
+    if let Some(cols) = projected_roots {
+        resolve_field_offsets_last_wins(doc.body, None, cols, &mut offsets)?;
+    }
+    let body = if projected_roots.is_none() || body_slots.iter().any(|&i| offsets[i].is_none()) {
         document_body_codec::decode_container_to_json(doc.body)
             .and_then(|json| reddb_types::json::to_vec(&json).ok())
             .map(Value::Json)
     } else {
         None
     };
-    let projected_roots = projected_roots.filter(|cols| cols.len() <= MAX_DOC_ROOT_FIELDS);
     if let Some(counts) = observed.filter(|_| body.is_some() || projected_roots.is_none()) {
         counts.fully_decoded.fetch_add(1, AtomicOrdering::Relaxed);
     }
-    if projected_roots.is_none() {
+    if projected_roots.is_none() || body.is_some() {
         return whole_document_record(doc, table_name, body);
     }
     let mut record =
@@ -1576,13 +1577,7 @@ fn materialize_borrowed_document_record(
     record.set_arc_if_absent(sys_key_created_at(), Value::UnsignedInteger(doc.created_at));
     record.set_arc_if_absent(sys_key_updated_at(), Value::UnsignedInteger(doc.updated_at));
 
-    if let Some(body) = body {
-        record.set("body", body);
-    }
-
     if let Some(cols) = projected_roots {
-        let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
-        resolve_field_offsets_last_wins(doc.body, None, cols, &mut offsets)?;
         for (idx, &col_name) in cols.iter().enumerate() {
             if let Some(off) = offsets[idx] {
                 let borrowed = decode_borrowed_value_at_offset(doc.body, off)?;
@@ -1672,90 +1667,51 @@ fn collect_needed_select_roots(
     order_by: &[OrderByClause],
     table_name: &str,
     table_alias: &str,
-) -> Option<Vec<String>> {
-    if projections.is_empty() || projections.iter().any(|p| matches!(p, Projection::All)) {
+) -> Option<(Vec<String>, Vec<usize>)> {
+    if projections.is_empty() {
         return None;
     }
-    let mut roots = Vec::new();
-    let mut push_field_root = |field: &FieldRef| -> bool {
+    let mut roots = DocRootRegistry::default();
+    let mut body_slots = Vec::new();
+    let mut push_field = |field: &FieldRef| -> Option<()> {
         let FieldRef::TableColumn { table, column } = field else {
-            return false;
+            return None;
         };
         if column.is_empty() || column.eq_ignore_ascii_case("body") {
-            return false;
+            return None;
         }
-        if !table.is_empty()
-            && !runtime_table_context_matches(table.as_str(), Some(table_name), Some(table_alias))
+        let qualified;
+        let path = if !table.is_empty()
+            && !runtime_table_context_matches(table, Some(table_name), Some(table_alias))
         {
-            if table.eq_ignore_ascii_case("metadata") {
-                return false;
-            }
-            if table == "body" {
-                let first = column.split(['.', '[']).next().unwrap_or("");
-                if first.is_empty() {
-                    return false;
-                }
-                if !roots.iter().any(|r: &String| r == first) {
-                    roots.push(first.to_owned());
-                }
-                return true;
-            }
-            let literal = format!("{table}.{column}");
-            if !roots.iter().any(|r| r == &literal) {
-                roots.push(literal);
-            }
-            if !roots.iter().any(|r| r == table) {
-                roots.push(table.clone());
-            }
-            return true;
+            qualified = format!("{table}.{column}");
+            qualified.as_str()
+        } else {
+            column.as_str()
+        };
+        let root = path.split(['.', '[']).next()?;
+        if root.eq_ignore_ascii_case("metadata") {
+            return None;
         }
-        if let Some((first, _)) = column.split_once(['.', '[']) {
-            if first.eq_ignore_ascii_case("metadata") {
-                return false;
-            }
-            if let Some(rest) = column.strip_prefix("body.") {
-                let inner = rest.split(['.', '[']).next().unwrap_or("");
-                if inner.is_empty() {
-                    return false;
-                }
-                if !roots.iter().any(|r| r == inner) {
-                    roots.push(inner.to_owned());
-                }
-                return true;
-            }
-            if !roots.iter().any(|r| r == column) {
-                roots.push(column.clone());
-            }
-            if !roots.iter().any(|r| r == first) {
-                roots.push(first.to_owned());
-            }
-            return true;
+        roots.intern(path)?;
+        if let Some(rest) = path.strip_prefix("body.") {
+            let inner = rest.split(['.', '[']).next().filter(|s| !s.is_empty())?;
+            body_slots.push(roots.intern(inner)?);
+        } else if root != path {
+            roots.intern(root)?;
         }
-        if !roots.iter().any(|r| r == column) {
-            roots.push(column.clone());
-        }
-        true
+        Some(())
     };
 
     for proj in projections {
         match proj {
-            Projection::Column(col) | Projection::Alias(col, _) => {
-                if col.starts_with("LIT:") {
-                    return None;
-                }
-                let field = FieldRef::TableColumn {
+            Projection::Column(col) | Projection::Alias(col, _) if !col.starts_with("LIT:") => {
+                push_field(&FieldRef::TableColumn {
                     table: String::new(),
                     column: col.clone(),
-                };
-                if !push_field_root(&field) {
-                    return None;
-                }
+                })?;
             }
-            Projection::Field(field, _) => {
-                if !push_field_root(field) {
-                    return None;
-                }
-            }
+            Projection::Field(field, _) => push_field(field)?,
             _ => return None,
         }
     }
@@ -1763,14 +1719,9 @@ fn collect_needed_select_roots(
         if order.expr.is_some() {
             return None;
         }
-        if !push_field_root(&order.field) {
-            return None;
-        }
+        push_field(&order.field)?;
     }
-    if roots.len() > MAX_DOC_ROOT_FIELDS {
-        return None;
-    }
-    Some(roots)
+    Some((roots.names, body_slots))
 }
 
 /// Zero-copy leaf-batched borrowed scan for paged `CollectionModel::Document`
@@ -1814,7 +1765,6 @@ pub(super) fn try_scan_paged_document_records(
     } else {
         Some(select_cols.to_vec())
     };
-    let include_json_body = want_projected_roots.is_none();
 
     let records = execute_borrowed_document_select_core(
         db,
@@ -1825,7 +1775,7 @@ pub(super) fn try_scan_paged_document_records(
         compiled_filter.as_ref(),
         &filter_roots,
         want_projected_roots.as_deref(),
-        include_json_body,
+        &[],
         limit,
         snapshot,
     )?;
@@ -1869,7 +1819,10 @@ pub(super) fn try_execute_paged_document_path_select(
     );
     let needed_roots =
         collect_needed_select_roots(effective_projections, &order_by, table_name, table_alias);
-    let include_json_body = needed_roots.is_none();
+    let (projected_roots, body_slots) = match &needed_roots {
+        Some((roots, slots)) => (Some(roots.as_slice()), slots.as_slice()),
+        None => (None, &[][..]),
+    };
 
     let explicit_limit = query.limit;
     let scan_limit = match (query.offset, explicit_limit) {
@@ -1888,8 +1841,8 @@ pub(super) fn try_execute_paged_document_path_select(
         effective_filter,
         compiled_filter.as_ref(),
         &filter_roots,
-        needed_roots.as_deref(),
-        include_json_body,
+        projected_roots,
+        body_slots,
         scan_limit,
         snapshot.as_ref(),
     )?
@@ -2010,7 +1963,7 @@ fn execute_borrowed_document_select_core(
     compiled_filter: Option<&DocFilterNode>,
     filter_roots: &DocRootRegistry,
     projected_roots: Option<&[String]>,
-    include_json_body: bool,
+    body_slots: &[usize],
     limit: usize,
     snapshot: Option<&SnapshotContext>,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
@@ -2059,7 +2012,7 @@ fn execute_borrowed_document_select_core(
                 doc,
                 table_name,
                 proj_root_strs.as_deref(),
-                include_json_body,
+                body_slots,
                 observed.as_ref(),
             ) {
                 Ok(Some(rec)) => {
@@ -2116,7 +2069,7 @@ fn execute_borrowed_document_select_core(
                 }
             }
             let out_rec = match projected_roots {
-                Some(cols) if !include_json_body && !cols.is_empty() => {
+                Some(cols) if body_slots.is_empty() && !cols.is_empty() => {
                     let mut proj = reddb_engine::query::records::runtime_table_record_from_entity_ref_projected(
                         entity,
                         cols,
@@ -3832,6 +3785,32 @@ mod tests {
     }
 
     #[test]
+    fn explicit_body_fields_do_not_pick_up_envelope_values() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+        let (_dir, rt) = make_paged_runtime();
+        rt.execute_query("CREATE DOCUMENT orders").unwrap();
+        rt.execute_query(
+            r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"Customer":{"name":"Ana"}})"#,
+        )
+        .unwrap();
+        for paged in [false, true] {
+            if paged {
+                rt.checkpoint().unwrap();
+            }
+            let rows = check_selective_document_rows(&rt,
+                "SELECT body.kind AS item_kind, body.collection AS category, body.created_at AS created, \
+                 body.customer.name AS buyer FROM orders WHERE body.kind IS NULL");
+            assert_eq!(rows.len(), 1);
+            for column in ["item_kind", "category", "created"] {
+                assert_eq!(rows[0].get(column), Some(&Value::Null), "{column}");
+            }
+            assert_eq!(rows[0].get("buyer"), Some(&Value::text("Ana")));
+        }
+    }
+
+    #[test]
     fn filtered_document_aliases_sort_by_the_resolved_source_before_paging() {
         let _lock = borrowed_doc_scan_override_lock();
         let _bmp_lock = doc_bitmap_override_lock();
@@ -3954,6 +3933,31 @@ mod tests {
             .unwrap();
         let rows = query_records(&rt, "EXPLAIN ANALYZE SELECT n FROM ordinary_rows");
         assert!(rows[0].get("documents_scanned").is_none());
+    }
+
+    #[test]
+    fn explain_analyze_document_count_examines_matches_and_rejections() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _on = ScopedBorrowedDocScanOverride::force(true);
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+        let (_dir, rt) = make_resident_runtime();
+        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
+            .unwrap();
+        for (id, tag) in [(1, "premium"), (2, "basic")] {
+            insert_scan_fixture(&rt, id, &[("tags", &Value::Array(vec![Value::text(tag)]))]);
+            let rows = query_records(
+                &rt,
+                "EXPLAIN ANALYZE SELECT COUNT(*) FROM catalog_fixture_rows WHERE 'premium' = ANY(body.tags)",
+            );
+            let root = &rows[0];
+            for name in ["rows_examined", "documents_scanned"] {
+                assert_eq!(root.get(name), Some(&Value::UnsignedInteger(id)), "{name}");
+            }
+            assert_eq!(root.get("rows_matched"), Some(&Value::UnsignedInteger(1)));
+            assert_eq!(root.get("resident_rows"), Some(&Value::Null));
+            assert_eq!(root.get("decoded_rows"), Some(&Value::Null));
+        }
     }
 
     #[test]
@@ -5976,7 +5980,7 @@ mod tests {
             );
         }
         rt.checkpoint().expect("page documents");
-        for field in ["body.tags", "profile.tags", "body.profile.tags"] {
+        for field in ["tags", "body.tags", "profile.tags", "body.profile.tags"] {
             for predicate in [
                 format!("'cor1' = ANY({field})"),
                 format!("NOT ('cor1' = ANY({field}))"),
@@ -5986,6 +5990,51 @@ mod tests {
                 let actual = check_selective_document_rows(&rt, &sql);
                 assert_eq!(actual.len(), 1, "{sql}");
                 assert_eq!(actual[0].get("n"), Some(&Value::Integer(2)), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_document_any_respects_literal_keys_and_body_key_case() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+        let (_dir, rt) = make_paged_runtime();
+        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
+            .unwrap();
+        let hit = Value::Array(vec![Value::text("premium")]);
+        let miss = Value::Array(vec![Value::text("regular")]);
+        for (index, mut fields) in [
+            vec![("Tags", &hit)],
+            vec![("Tags", &hit), ("tags", &miss)],
+            vec![("tags", &hit), ("Tags", &miss)],
+            vec![("tags", &hit), ("body.tags", &miss)],
+            vec![("tags", &miss), ("body.tags", &hit)],
+            vec![("Tags", &miss), ("TAGS", &hit)],
+            vec![("Tags", &hit), ("TAGS", &miss)],
+            vec![("tags", &hit), ("body.tags", &Value::Null)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = Value::Integer(index as i64 + 1);
+            fields.push(("doc_id", &id));
+            insert_scan_fixture(&rt, index as u64 + 1, &fields);
+        }
+        rt.checkpoint().unwrap();
+        for (predicate, ids) in [
+            ("'premium' = ANY(body.tags)", vec![1, 3, 5, 6]),
+            ("NOT ('premium' = ANY(body.tags))", vec![2, 4, 7]),
+            ("'premium' = ANY(tags)", vec![3, 4, 8]),
+            ("NOT ('premium' = ANY(tags))", vec![2, 5]),
+        ] {
+            let sql = format!(
+                "SELECT doc_id FROM catalog_fixture_rows WHERE {predicate} ORDER BY doc_id"
+            );
+            let actual = check_selective_document_rows(&rt, &sql);
+            assert_eq!(actual.len(), ids.len(), "{sql}");
+            for (row, id) in actual.iter().zip(ids) {
+                assert_eq!(row.get("doc_id"), Some(&Value::Integer(id)), "{sql}");
             }
         }
     }
