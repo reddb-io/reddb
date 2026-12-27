@@ -178,6 +178,29 @@ fn document_sort_position_preserves_the_source_when_an_alias_shadows_it() {
 }
 
 #[test]
+fn document_ordering_does_not_read_unrelated_literal_or_flat_fields() {
+    let rt = runtime();
+    rt.execute_query("CREATE DOCUMENT orders").unwrap();
+    for doc in [
+        r#"{"x":1,"y":10,"d.x":20,"name":"Zoe"}"#,
+        r#"{"x":2,"y":20,"d.x":10,"name":"Ana"}"#,
+    ] {
+        rt.execute_query(&format!("INSERT INTO orders DOCUMENT VALUES ({doc})"))
+            .unwrap();
+    }
+    for sql in [
+        "SELECT x AS output_key, y AS x, body, body.kind AS item_kind FROM orders AS d ORDER BY 1 LIMIT 1",
+        "SELECT x AS output_key, customer.name AS buyer FROM orders ORDER BY buyer, x LIMIT 1",
+        "SELECT x AS output_key, customer.name AS buyer, body.kind AS item_kind FROM orders ORDER BY buyer, x LIMIT 1",
+        "SELECT x AS output_key, customer.name AS buyer, name AS plain FROM orders ORDER BY buyer, x LIMIT 1",
+    ] {
+        let rows = rt.execute_query(sql).unwrap().result.records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("output_key"), Some(&Value::Integer(1)), "{sql}");
+    }
+}
+
+#[test]
 fn indexed_document_fields_support_nested_arrays_nulls_and_missing_values() {
     let rt = runtime();
     rt.execute_query("CREATE DOCUMENT doc_lots").unwrap();

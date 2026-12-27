@@ -346,11 +346,10 @@ impl<'a> Parser<'a> {
                     &mut table.order_by,
                     &table.select_items,
                     !table.distinct_on.is_empty(),
-                    Some(table.alias.as_deref().unwrap_or(&table.table)),
                 )?;
             }
             QueryExpr::Join(join) if join.group_by.is_empty() => {
-                self.bind_select_order_by(&mut join.order_by, &join.return_items, true, None)?;
+                self.bind_select_order_by(&mut join.order_by, &join.return_items, true)?;
             }
             _ => {}
         }
@@ -1063,7 +1062,6 @@ impl<'a> Parser<'a> {
         clauses: &mut [OrderByClause],
         items: &[SelectItem],
         bind_aliases: bool,
-        source: Option<&str>,
     ) -> Result<(), ParseError> {
         for clause in clauses {
             if let Some(Expr::UnaryOp {
@@ -1134,9 +1132,7 @@ impl<'a> Parser<'a> {
                     Expr::Column { field, .. } => {
                         clause.field = field.clone();
                         clause.expr = None;
-                        if let (Some(source), FieldRef::TableColumn { table, column }) =
-                            (source, &mut clause.field)
-                        {
+                        if let FieldRef::TableColumn { table, column } = field {
                             if table.is_empty()
                                 && items.iter().any(|item| {
                                     matches!(
@@ -1148,7 +1144,7 @@ impl<'a> Parser<'a> {
                                     )
                                 })
                             {
-                                table.push_str(source);
+                                clause.expr = Some(expr.clone());
                             }
                         }
                     }
@@ -2334,7 +2330,7 @@ mod tests {
 
     #[test]
     fn positional_order_by_does_not_rebind_the_source_as_another_alias() {
-        for (from, source) in [("d", "d"), ("d AS doc", "doc")] {
+        for from in ["d", "d AS doc"] {
             let query = parse_table(&format!(
                 "SELECT x AS output_key, y AS x, info.n FROM {from} ORDER BY 1 DESC, 2, x LIMIT 1"
             ));
@@ -2342,14 +2338,16 @@ mod tests {
                 .order_by
                 .iter()
                 .map(|order| {
-                    assert!(order.expr.is_none());
                     let FieldRef::TableColumn { table, column } = &order.field else {
                         panic!("expected table field");
                     };
                     (table.as_str(), column.as_str())
                 })
                 .collect();
-            assert_eq!(fields, [(source, "x"), ("", "y"), ("", "x")]);
+            assert_eq!(fields, [("", "x"), ("", "y"), ("", "x")]);
+            assert!(matches!(&query.order_by[0].expr,
+                Some(Expr::Column { field, .. }) if field == &query.order_by[0].field));
+            assert!(query.order_by[2].expr.is_none());
             assert!(!query.order_by[0].ascending);
         }
     }

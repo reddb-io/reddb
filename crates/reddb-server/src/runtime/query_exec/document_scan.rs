@@ -3785,6 +3785,30 @@ mod tests {
     }
 
     #[test]
+    fn a_user_kind_does_not_hide_the_document_from_body_predicates() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+        let (_dir, rt) = make_paged_runtime();
+        rt.execute_query("CREATE DOCUMENT orders").unwrap();
+        rt.execute_query(
+            r#"INSERT INTO orders DOCUMENT VALUES ({"n":1,"kind":"purchase","tags":["premium"]})"#,
+        )
+        .unwrap();
+        for paged in [false, true] {
+            if paged {
+                rt.checkpoint().unwrap();
+            }
+            let rows = check_selective_document_rows(
+                &rt,
+                "SELECT body.kind AS item_kind FROM orders WHERE 'premium' = ANY(body.tags)",
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get("item_kind"), Some(&Value::text("purchase")));
+        }
+    }
+
+    #[test]
     fn explicit_body_fields_do_not_pick_up_envelope_values() {
         let _lock = borrowed_doc_scan_override_lock();
         let _bmp_lock = doc_bitmap_override_lock();
