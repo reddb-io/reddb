@@ -49,6 +49,7 @@ pub(in crate::query) fn sql_temporal_function(name: &str, arguments: &[Value]) -
         ("EXTRACT", [Value::Text(field), input]) if field.eq_ignore_ascii_case("epoch") => {
             extract_epoch(input)
         }
+        ("EXTRACT", [Value::Text(field), input]) => extract_calendar(field, input),
         ("MAKE_INTERVAL_SECS", [seconds]) => interval_seconds(seconds),
         _ => None,
     }
@@ -61,6 +62,27 @@ fn timestamp_millis(value: &Value) -> Option<i64> {
         Value::Date(days) => i64::from(*days).checked_mul(86_400_000),
         _ => None,
     }
+}
+
+fn extract_calendar(field: &str, value: &Value) -> Option<Value> {
+    let seconds = match value {
+        Value::Timestamp(seconds) => *seconds,
+        Value::TimestampMs(millis) => millis.div_euclid(1000),
+        Value::Date(days) => i64::from(*days) * 86_400,
+        _ => return None,
+    };
+    let (year, month, day) = reddb_types::types::unix_seconds_to_civil_date(seconds);
+    let part = match field.to_ascii_lowercase().as_str() {
+        "year" if year <= 0 => year - 1,
+        "year" => year,
+        "month" => i64::from(month),
+        "day" => i64::from(day),
+        "quarter" => i64::from((month - 1) / 3 + 1),
+        "dow" => (seconds.div_euclid(86_400) + 4).rem_euclid(7),
+        "isodow" => (seconds.div_euclid(86_400) + 3).rem_euclid(7) + 1,
+        _ => return None,
+    };
+    Some(Value::DecimalText(part.to_string()))
 }
 
 fn extract_epoch(value: &Value) -> Option<Value> {
