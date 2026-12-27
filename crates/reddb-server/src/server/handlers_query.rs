@@ -324,7 +324,7 @@ impl RedDBServer {
                     };
                     return match self.runtime.serialize_query_json_with(|out| match format {
                         QueryResponseFormat::Json => {
-                            crate::presentation::query_result_json::write_runtime_query_json(
+                            crate::presentation::query_result_json::write_http_query_json(
                                 &result,
                                 &entity_types,
                                 &capabilities,
