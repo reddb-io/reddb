@@ -5,6 +5,7 @@ use crate::application::entity_payload::{json_string_array_field, parse_kv_value
 use crate::application::patch_payload::{check_patch_of_a_key, lifetime_of_a_key, new_document};
 use crate::application::RuntimeEntityPortCtx;
 use crate::runtime::write_gate::WriteKind;
+use crate::server::header_escape_guard::HeaderEscapeGuard;
 
 impl RedDBServer {
     /// These HTTP endpoints read local storage directly, bypassing SQL routing.
@@ -768,10 +769,11 @@ impl RedDBServer {
         if let Err(err) = crate::runtime::impl_kv::reject_red_config_kv(collection) {
             return json_error(403, err.to_string());
         }
-        let since_lsn = query
-            .get("since_lsn")
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or_else(|| self.runtime.cdc_current_lsn());
+        let since_lsn = match query.get("since_lsn").map(|v| v.parse::<u64>()) {
+            None => self.runtime.cdc_current_lsn(),
+            Some(Ok(value)) => value,
+            Some(Err(_)) => return json_error(400, "since_lsn must be an unsigned 64-bit integer"),
+        };
         let limit = query
             .get("limit")
             .and_then(|value| value.parse::<usize>().ok())
@@ -784,15 +786,15 @@ impl RedDBServer {
             .or_else(|| key.strip_suffix(".%2a"))
             .map(|prefix| (prefix, true))
             .unwrap_or((key, false));
-        let events = if prefix {
+        let batch = if prefix {
             self.runtime
-                .kv_watch_events_since_prefix(collection, watch_key, since_lsn, limit)
+                .kv_watch_batch_since_prefix(collection, watch_key, since_lsn, limit)
         } else {
             self.runtime
-                .kv_watch_events_since(collection, watch_key, since_lsn, limit)
+                .kv_watch_batch_since(collection, watch_key, since_lsn, limit)
         };
-        let events = match events {
-            Ok(events) => events,
+        let (events, scanned_through) = match batch {
+            Ok(batch) => batch,
             Err(err) => {
                 let (status, msg) = crate::server::transport::map_runtime_error(&err);
                 return json_error(status, msg);
@@ -811,11 +813,23 @@ impl RedDBServer {
             body.extend_from_slice(b"\n\n");
         }
 
+        const NEXT_LSN: &str = "X-RedDB-Next-LSN";
         HttpResponse {
             status: 200,
             body: body.into(),
             content_type: "text/event-stream",
-            extra_headers: Vec::new(),
+            extra_headers: vec![
+                (
+                    NEXT_LSN,
+                    HeaderEscapeGuard::header_value(&scanned_through.to_string())
+                        .expect("decimal LSN is a valid header value"),
+                ),
+                (
+                    "Access-Control-Expose-Headers",
+                    HeaderEscapeGuard::header_value(NEXT_LSN)
+                        .expect("cursor header name is a valid header value"),
+                ),
+            ],
         }
     }
 
@@ -1511,6 +1525,56 @@ mod tests {
     fn make_server() -> RedDBServer {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         RedDBServer::new(rt)
+    }
+
+    #[test]
+    fn kv_watch_cursor_advances_across_filtered_pages() {
+        let server = make_server();
+        let run = |sql: &str| server.runtime.execute_query(sql).expect(sql);
+        run("CREATE KV prices");
+        let start = server.runtime.cdc_current_lsn();
+        run("KV PUT prices.x = 1");
+        run("KV PUT prices.y = 2");
+        let middle = server.runtime.cdc_current_lsn();
+        let limit = middle - start;
+        run("KV PUT prices.fare42 = 95");
+        run("KV PUT prices.z = 3");
+        let end = server.runtime.cdc_current_lsn();
+        assert!(start < middle && middle < end);
+
+        let page = |key: &str, since: u64| {
+            let query = BTreeMap::from([
+                ("since_lsn".to_string(), since.to_string()),
+                ("limit".to_string(), limit.to_string()),
+            ]);
+            let response = server.handle_watch_kv("prices", key, &query);
+            assert_eq!(response.status, 200);
+            assert_eq!(response.content_type, "text/event-stream");
+            let wire = String::from_utf8(response.to_http_bytes()).expect("UTF-8 response");
+            let (head, body) = wire.split_once("\r\n\r\n").expect("HTTP headers");
+            assert!(head.contains("Access-Control-Expose-Headers: X-RedDB-Next-LSN"));
+            let cursor = head
+                .lines()
+                .find_map(|line| line.strip_prefix("X-RedDB-Next-LSN: "))
+                .expect("cursor")
+                .parse::<u64>()
+                .expect("decimal LSN");
+            (cursor, body.to_owned())
+        };
+        for key in ["fare42", "fare.*"] {
+            for invalid in ["-1", "18446744073709551616", ""] {
+                let query = BTreeMap::from([("since_lsn".to_owned(), invalid.to_owned())]);
+                assert_eq!(server.handle_watch_kv("prices", key, &query).status, 400);
+            }
+            let (cursor, body) = page(key, start);
+            assert_eq!(cursor, middle);
+            assert!(body.is_empty());
+            let (cursor, body) = page(key, cursor);
+            assert_eq!(cursor, end);
+            assert_eq!(body.matches("event: kv\n").count(), 1);
+            assert!(body.contains(r#""key":"fare42""#));
+            assert_eq!(page(key, cursor), (end, String::new()));
+        }
     }
 
     fn kv_response(server: &RedDBServer, collection: &str, key: &str) -> JsonValue {

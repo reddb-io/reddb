@@ -1053,6 +1053,23 @@ export class RoutingClient {
     }
   }
 
+  async kvWatchPage(read) {
+    if (this.closed) throw new RedDBError('CLOSED', 'connection is closed')
+    if (this.sessionError) throw this.sessionError
+    if (this.protocol !== 'http' && this.protocol !== 'https') {
+      throw new RedDBError('UNSUPPORTED_TRANSPORT', 'kv.watch requires the HTTP transport')
+    }
+    const pinned = this.transactionEndpoint ?? this.sessionEndpoint
+    const needsReplica = this.mode === 'read-only' && !this.allowPrimaryFallback
+    const canUseSeed = this.effectiveRouting === 'single-endpoint'
+      || (this.primary === this.seed && !needsReplica)
+    if (pinned ? pinned !== this.seed : !canUseSeed) {
+      throw new RedDBError('ROUTING_PINNED', 'kv.watch needs a stable HTTP endpoint. Use routing=single-endpoint')
+    }
+    const client = await this.endpoint(this.seed)
+    return this.authed(client, () => read(client))
+  }
+
   async streamSelect(options) {
     const { session, finish } = await this.openStream('streamSelect', options)
     return {

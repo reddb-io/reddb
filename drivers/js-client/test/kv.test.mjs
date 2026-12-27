@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { KvClient, RedDB } from '../src/index.js'
+import { connect, KvClient, RedDB } from '../src/index.js'
+import { connect as connectBrowser } from '../src/index.browser.js'
 
 function fakeKv(responder) {
   const calls = []
@@ -108,4 +109,125 @@ test('kv.getMany preserves input order', async () => {
     return { rows: [{ value: values[key] }] }
   })
   assert.deepEqual(await kv.getMany(['c', 'a', 'b']), [3, 1, null])
+})
+
+test('kv.watch resumes exact and prefix reads after a fully filtered page', async t => {
+  const first = 9007199254740993n
+  const seen = []
+  const event = { key: 'fare42', op: 'update', after: 95 }
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const { pathname, search } = new URL(url)
+    if (pathname === '/query') return Response.json({ ok: true, rows: [{ value: 1 }] })
+    assert.equal(init.method, 'GET')
+    assert.equal(init.redirect, 'error')
+    assert.equal(init.headers.get('x-reddb-read-only'), 'true')
+    seen.push(pathname + search)
+    const empty = search === '?since_lsn=0&limit=2'
+    return new Response(empty ? '' : `event: kv\ndata: ${JSON.stringify(event)}\n\n`, {
+      headers: { 'X-RedDB-Next-LSN': String(empty ? first : first + 2n) },
+    })
+  })
+  for (const [open, watch, key, path] of [
+    [connect, 'watch', 'fare42', 'fare42'],
+    [connectBrowser, 'watchPrefix', 'fare', 'fare.*'],
+  ]) {
+    const db = await open('https://unit.invalid', { mode: 'read-only', routing: 'single-endpoint' })
+    const kv = db.kv('prices')
+    const cursors = []
+    const options = { limit: 2, onCursor: lsn => { cursors.push(lsn) } }
+    assert.deepEqual(await Array.fromAsync(kv[watch](key, { ...options, sinceLsn: 0 })), [])
+    assert.deepEqual(cursors, [first])
+    const page = kv[watch](key, { ...options, sinceLsn: cursors[0] })
+    assert.deepEqual(await page.next(), { value: event, done: false })
+    assert.deepEqual(cursors, [first])
+    assert.equal((await page.next()).done, true)
+    assert.deepEqual(cursors, [first, first + 2n])
+    assert.deepEqual(seen.splice(0), [
+      `/collections/prices/kv/${path}/watch?since_lsn=0&limit=2`,
+      `/collections/prices/kv/${path}/watch?since_lsn=${first}&limit=2`,
+    ])
+    await db.close()
+    await assert.rejects(kv[watch](key).next(), { code: 'CLOSED' })
+  }
+})
+
+test('kv.watch does not checkpoint an abandoned batch or guess a missing cursor', async t => {
+  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const options = { onCursor: () => assert.fail('no completed cursor') }
+  const body = 'event: kv\ndata: {"lsn":1}\n\nevent: kv\ndata: {"lsn":2}\n\n'
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(body))
+  fetch.mock.mockImplementationOnce(async () => new Response(body, {
+    headers: { 'X-RedDB-Next-LSN': '2' },
+  }))
+  for await (const change of kv.watch('x', options)) {
+    assert.equal(change.lsn, 1)
+    break
+  }
+  assert.deepEqual(await Array.fromAsync(kv.watch('x', options)), [{ lsn: 1 }, { lsn: 2 }])
+})
+
+test('kv.watch refuses to move a local cursor to a different primary', async t => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    const { pathname } = new URL(url)
+    calls.push(pathname)
+    if (pathname === '/query') return Response.json({ ok: true, rows: [{ value: 1 }] })
+    if (pathname === '/v1/topology') {
+      return Response.json({ version: 1, primary: { addr: 'https://primary.invalid:5555' }, replicas: [] })
+    }
+    return new Response('', { status: 404 })
+  })
+  const db = await connect('https://seed.invalid', { routing: 'direct' })
+  t.after(() => db.close())
+  await assert.rejects(db.kv.watch('x', { sinceLsn: 10n }).next(), { code: 'ROUTING_PINNED' })
+  assert.equal(calls.some(path => path.endsWith('/watch')), false)
+})
+
+test('kv.watch rejects invalid positions without making a request', async t => {
+  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const request = t.mock.method(globalThis, 'fetch', async () => new Response(''))
+  for (const sinceLsn of [-1, 1.5, NaN, Number.MAX_SAFE_INTEGER + 1, -1n, 1n << 64n]) {
+    await assert.rejects(kv.watch('x', { sinceLsn }).next(), { code: 'INVALID_ARGUMENT' })
+  }
+  assert.equal(request.mock.callCount(), 0)
+})
+
+test('kv.watch reads the whole CRLF page before saving the last position', async t => {
+  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const last = (1n << 64n) - 1n
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    'event: kv\r\ndata: {"after":1}\r\n\r\nevent: kv\r\ndata: {"after":2}\r\n\r\n',
+    { headers: { 'X-RedDB-Next-LSN': String(last) } },
+  ))
+  const received = []
+  const page = kv.watch('x', {
+    sinceLsn: last - 2n,
+    onCursor: async n => { received.push(n) },
+  })
+  for await (const event of page) received.push(event.after)
+  assert.deepEqual(received, [1, 2, last])
+})
+
+test('kv.watch refuses malformed and regressing page positions', async t => {
+  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const request = t.mock.method(globalThis, 'fetch')
+  for (const value of ['', '0xf', '-1', '10', '18446744073709551616']) {
+    request.mock.mockImplementationOnce(async () => new Response('', {
+      headers: { 'X-RedDB-Next-LSN': value },
+    }))
+    const page = kv.watch('x', { sinceLsn: 11, onCursor: () => assert.fail('invalid cursor') })
+    await assert.rejects(page.next(), { code: 'INVALID_RESPONSE' })
+  }
+})
+
+test('kv.watch leaves a failed page unacknowledged and propagates persistence errors', async t => {
+  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const headers = { 'X-RedDB-Next-LSN': '2' }
+  const request = t.mock.method(globalThis, 'fetch', async () => new Response('', { headers }))
+  request.mock.mockImplementationOnce(async () => new Response('data: {"lsn":1}\n\ndata: {', { headers }))
+  const first = kv.watch('x', { onCursor: () => assert.fail('partially decoded page') })
+  assert.equal((await first.next()).value.lsn, 1)
+  await assert.rejects(first.next(), SyntaxError)
+  const retry = kv.watch('x', { onCursor: async () => { throw new Error('checkpoint failed') } })
+  await assert.rejects(retry.next(), /checkpoint failed/)
 })

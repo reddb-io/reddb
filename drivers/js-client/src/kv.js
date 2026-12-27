@@ -1,5 +1,7 @@
 import { RedDBError } from './protocol.js'
 
+const MAX_LSN = (1n << 64n) - 1n
+
 export class KvClient {
   constructor(client, collection = 'kv_default') {
     this.client = client
@@ -88,24 +90,51 @@ export class KvClient {
   }
 
   async *watch(key, options = {}) {
-    if (!this.client.baseUrl) {
-      throw new RedDBError('UNSUPPORTED_TRANSPORT', 'kv.watch requires the HTTP transport')
-    }
     const collection = options.collection ?? this.collection
     const params = new URLSearchParams()
-    if (options.sinceLsn != null) params.set('since_lsn', String(options.sinceLsn))
+    const { sinceLsn, onCursor } = options
+    if (sinceLsn != null) {
+      if (typeof sinceLsn === 'bigint'
+        ? sinceLsn < 0n || sinceLsn > MAX_LSN
+        : !Number.isSafeInteger(sinceLsn) || sinceLsn < 0) {
+        throw new RedDBError('INVALID_ARGUMENT', 'kv.watch sinceLsn must be a non-negative safe integer or u64 bigint')
+      }
+      params.set('since_lsn', String(sinceLsn))
+    }
     if (options.limit != null) params.set('limit', String(options.limit))
     const suffix = params.toString() ? `?${params}` : ''
-    const url = `${this.client.baseUrl}/collections/${encodeURIComponent(collection)}/kv/${encodeURIComponent(String(key))}/watch${suffix}`
-    const response = await fetch(url, this.client.attachAuth({ method: 'GET' }))
-    if (!response.ok) {
-      throw new RedDBError('HTTP_ERROR', `kv.watch failed with HTTP ${response.status}`)
+    const path = `/collections/${encodeURIComponent(collection)}/kv/${encodeURIComponent(String(key))}/watch${suffix}`
+    const read = async client => {
+      if (!client.baseUrl || !client.attachAuth) {
+        throw new RedDBError('UNSUPPORTED_TRANSPORT', 'kv.watch requires the HTTP transport')
+      }
+      const response = await fetch(client.baseUrl + path, client.attachAuth({ method: 'GET', redirect: 'error' }))
+      if (!response.ok) {
+        const code = response.status === 401 && this.client.kvWatchPage ? 'HTTP_401' : 'HTTP_ERROR'
+        throw new RedDBError(code, `kv.watch failed with HTTP ${response.status}`)
+      }
+      return response
     }
-    const text = await response.text()
+    const response = this.client.kvWatchPage
+      ? await this.client.kvWatchPage(read)
+      : await read(this.client)
+    const cursor = onCursor ? response.headers.get('X-RedDB-Next-LSN') : null
+    let nextLsn
+    if (cursor != null) {
+      if (!/^\d{1,20}$/.test(cursor)) {
+        throw new RedDBError('INVALID_RESPONSE', 'kv.watch expected a decimal cursor')
+      }
+      nextLsn = BigInt(cursor)
+      if (nextLsn > MAX_LSN || (sinceLsn != null && nextLsn < sinceLsn)) {
+        throw new RedDBError('INVALID_RESPONSE', 'kv.watch cursor is out of range or moved backwards')
+      }
+    }
+    const text = (await response.text()).replace(/\r\n?/g, '\n')
     for (const block of text.split('\n\n')) {
-      const line = block.split('\n').find((entry) => entry.startsWith('data: '))
-      if (line) yield JSON.parse(line.slice(6))
+      const data = block.split('\n').filter(line => line.startsWith('data:'))
+      if (data.length) yield JSON.parse(data.map(line => line.slice(5)).join('\n'))
     }
+    if (nextLsn != null) await onCursor(nextLsn)
   }
 
   watchPrefix(prefix, options = {}) {
