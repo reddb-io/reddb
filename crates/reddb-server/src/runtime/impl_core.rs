@@ -4813,6 +4813,12 @@ impl RedDBRuntime {
         })
     }
 
+    fn is_document_source(&self, source: &str) -> bool {
+        self.db()
+            .collection_contract_arc(source)
+            .is_some_and(|contract| contract.declared_model == CollectionModel::Document)
+    }
+
     fn explain_analyze_count_as_rows(
         &self,
         raw_query: &str,
@@ -4824,6 +4830,7 @@ impl RedDBRuntime {
             ));
         }
         let source = table.table.clone();
+        let document_source = self.is_document_source(&source);
         // Physical work can include rows hidden from a scoped caller.
         let show_storage = current_tenant().is_none()
             && !self.is_rls_enabled(&source)
@@ -4923,6 +4930,13 @@ impl RedDBRuntime {
             record.set_owned(name.to_string(), value);
         }
         execution.result.records = vec![record];
+        if document_source {
+            append_document_scan_metrics(
+                &mut execution.result.columns,
+                &mut execution.result.records,
+                metrics.document_scan.filter(|_| show_storage),
+            );
+        }
         execution.result.pre_serialized_json = None;
         execution.query = raw_query.to_string();
         execution.statement = "explain_analyze";
@@ -4941,6 +4955,7 @@ impl RedDBRuntime {
             QueryExpr::Table(t) => Some(t.table.as_str()),
             _ => None,
         };
+        let document_source = source.is_some_and(|s| self.is_document_source(s));
         let show_storage = current_tenant().is_none()
             && source.is_none_or(|s| !self.is_rls_enabled(s))
             && current_auth_identity().is_none_or(|(_, role)| role == crate::auth::Role::Admin);
@@ -4951,7 +4966,7 @@ impl RedDBRuntime {
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let actual_rows = execution.result.records.len() as u64;
 
-        let columns = vec![
+        let mut columns = vec![
             "op".to_string(),
             "source".to_string(),
             "estimated_rows".to_string(),
@@ -5013,6 +5028,14 @@ impl RedDBRuntime {
                     rec.set_owned(key.to_string(), Value::Null);
                 }
             }
+        }
+
+        if document_source {
+            append_document_scan_metrics(
+                &mut columns,
+                &mut records,
+                metrics.document_scan.filter(|_| show_storage),
+            );
         }
 
         Ok(RuntimeQueryResult {
@@ -5280,6 +5303,42 @@ fn walk_plan_node(
     out.push(rec);
     for child in &node.children {
         walk_plan_node(child, depth + 1, out, vector_details);
+    }
+}
+
+fn append_document_scan_metrics(
+    columns: &mut Vec<String>,
+    records: &mut [crate::storage::query::unified::UnifiedRecord],
+    scan: Option<reddb_engine::storage::scan_metrics::DocumentScan>,
+) {
+    let fields = [
+        (
+            "borrowed_document_scan",
+            scan.map(|s| Value::Boolean(s.borrowed)),
+        ),
+        (
+            "documents_scanned",
+            scan.map(|s| Value::UnsignedInteger(s.scanned)),
+        ),
+        (
+            "documents_materialized",
+            scan.map(|s| Value::UnsignedInteger(s.materialized)),
+        ),
+        (
+            "documents_fully_decoded",
+            scan.and_then(|s| s.fully_decoded)
+                .map(Value::UnsignedInteger),
+        ),
+        (
+            "documents_rejected_before_materialization",
+            scan.map(|s| Value::UnsignedInteger(s.rejected_before_materialization)),
+        ),
+    ];
+    for (name, mut value) in fields {
+        columns.push(name.to_string());
+        for record in records.iter_mut() {
+            record.set_owned(name.to_string(), value.take().unwrap_or(Value::Null));
+        }
     }
 }
 

@@ -59,7 +59,7 @@ pub fn literal_beside_number(literal: &Expr, value: Value, other: (&Expr, &Value
 }
 
 /// Evaluate SQL equality against a one-dimensional array, including NULL elements.
-pub(crate) fn equal_any<E>(
+pub fn equal_any<E>(
     left: &Value,
     array: &Value,
     mut equal: impl FnMut(&Value, &Value) -> Result<bool, E>,

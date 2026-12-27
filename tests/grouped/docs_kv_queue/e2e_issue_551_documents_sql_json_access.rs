@@ -69,6 +69,98 @@ fn sql_select_body_field_with_where_returns_matching_rows() {
     }
 }
 
+#[test]
+fn indexed_document_fields_filter_project_and_sort_with_or_without_body() {
+    let rt = runtime();
+    rt.execute_query("CREATE DOCUMENT doc_orders").unwrap();
+    for doc in [
+        r#"{"customer":{"name":"Zoe"},"items":[{"sku":"A","price":120}],"shipping":{"address":{"city":"Recife"}},"tags":["basic","premium"]}"#,
+        r#"{"customer":{"name":"Ana"},"items":[{"sku":"B","price":150}],"shipping":{"address":{"city":"Natal"}},"tags":["premium"]}"#,
+        r#"{"customer":{"name":"Bob"},"items":[{"sku":"C","price":100},{"sku":"D","price":250}],"tags":["premium"]}"#,
+        r#"{"customer":{"name":"Cal"},"items":[{"sku":"E","price":200}],"tags":["basic"]}"#,
+        r#"{"customer":{"name":"Dan"},"items":[],"tags":["premium"]}"#,
+    ] {
+        rt.execute_query(&format!("INSERT INTO doc_orders DOCUMENT VALUES ({doc})"))
+            .unwrap();
+    }
+    for prefix in ["", "body."] {
+        let sql = format!(
+            "SELECT {prefix}customer.name, {prefix}items[0].sku, {prefix}shipping.address.city \
+             FROM doc_orders \
+             WHERE {prefix}items[0].price > 100 AND 'premium' = ANY({prefix}tags) \
+             ORDER BY {prefix}customer.name"
+        );
+        let page = rt
+            .execute_query(&sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        let rows = &page.result.records;
+        assert_eq!(rows.len(), 2, "{sql}: {rows:?}");
+        for (row, name, sku, city) in [
+            (&rows[0], "Ana", "B", "Natal"),
+            (&rows[1], "Zoe", "A", "Recife"),
+        ] {
+            assert_eq!(text_field(row, &format!("{prefix}customer.name")), name);
+            assert_eq!(text_field(row, &format!("{prefix}items[0].sku")), sku);
+            assert_eq!(
+                text_field(row, &format!("{prefix}shipping.address.city")),
+                city
+            );
+        }
+    }
+    let page = rt
+        .execute_query(
+            "SELECT o.items[0].sku AS product FROM doc_orders AS o \
+             WHERE o.body.items[0].price > 100 ORDER BY o.items[0].sku DESC",
+        )
+        .unwrap();
+    let products: Vec<_> = page
+        .result
+        .records
+        .iter()
+        .map(|row| text_field(row, "product"))
+        .collect();
+    assert_eq!(products, ["E", "B", "A"]);
+}
+
+#[test]
+fn indexed_document_fields_support_nested_arrays_nulls_and_missing_values() {
+    let rt = runtime();
+    rt.execute_query("CREATE DOCUMENT doc_lots").unwrap();
+    rt.execute_query(
+        r#"INSERT INTO doc_lots DOCUMENT VALUES ({"items":[{"sku":null},{"lots":[{"code":"A\"1"}]}]})"#,
+    ).unwrap();
+    let rows = rt
+        .execute_query(
+            "SELECT items[1].lots[0].code AS batch, body.items[0].sku AS empty_sku, \
+             items[5].sku AS missing_sku FROM doc_lots \
+             WHERE items[0].sku IS NULL AND body.items[5].sku IS NULL",
+        )
+        .unwrap()
+        .result
+        .records;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(text_field(&rows[0], "batch"), "A\"1");
+    assert_eq!(rows[0].get("empty_sku"), Some(&Value::Null));
+    assert_eq!(rows[0].get("missing_sku"), Some(&Value::Null));
+}
+
+#[test]
+fn typed_sql_array_subscripts_remain_one_based() {
+    let rows = runtime()
+        .execute_query(
+            "SELECT (ARRAY[7,8]::integer[])[0] AS zero_idx, \
+             (ARRAY[7,8]::integer[])[1] AS first_item, \
+             (ARRAY[7,8]::integer[])[2] AS second_item",
+        )
+        .unwrap()
+        .result
+        .records;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("zero_idx"), Some(&Value::Null));
+    assert_eq!(rows[0].get("first_item"), Some(&Value::Integer(7)));
+    assert_eq!(rows[0].get("second_item"), Some(&Value::Integer(8)));
+}
+
 // Bullet 2: `json_extract(body, '$.path')` parses and evaluates.
 // This is the explicit alternative to dot-notation — it must work for
 // both SELECT projection and WHERE filtering.

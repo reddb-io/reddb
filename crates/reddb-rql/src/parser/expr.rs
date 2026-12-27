@@ -322,10 +322,41 @@ impl<'a> Parser<'a> {
                 } else if is_subscript {
                     let index = self.parse_expr_prec(0)?;
                     self.expect(Token::RBracket)?;
-                    Expr::FunctionCall {
-                        name: reddb_types::sql_array::ARRAY_SUBSCRIPT.into(),
-                        args: vec![left, index],
-                        span: Span::new(start, self.position()),
+                    if self.consume(&Token::Dot)? {
+                        let Expr::Column {
+                            field: FieldRef::TableColumn { table, column },
+                            ..
+                        } = left
+                        else {
+                            return Err(ParseError::new(
+                                "expected a document field before subscript",
+                                start,
+                            ));
+                        };
+                        let Expr::Literal {
+                            value: Value::Integer(index @ 0..),
+                            ..
+                        } = index
+                        else {
+                            return Err(ParseError::new(
+                                "expected a nonnegative integer document index",
+                                start,
+                            ));
+                        };
+                        let tail = self.parse_field_ref_tail()?;
+                        Expr::Column {
+                            field: FieldRef::TableColumn {
+                                table,
+                                column: format!("{column}[{index}].{tail}"),
+                            },
+                            span: Span::new(start, self.position()),
+                        }
+                    } else {
+                        Expr::FunctionCall {
+                            name: reddb_types::sql_array::ARRAY_SUBSCRIPT.into(),
+                            args: vec![left, index],
+                            span: Span::new(start, self.position()),
+                        }
                     }
                 } else if is_time_zone {
                     self.advance()?; // TIME
@@ -2501,6 +2532,65 @@ mod tests {
                 crate::parse(&format!("SELECT {invalid}")).is_err(),
                 "{invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn indexed_document_paths_keep_qualifiers_and_sql_subscripts() {
+        for (input, table, column) in [
+            ("items[0].sku", "", "items[0].sku"),
+            ("body.items[1].price", "body", "items[1].price"),
+            (
+                "o.body.items[0].lots[2].name",
+                "o",
+                "body.items[0].lots[2].name",
+            ),
+            (r#"items[0]."Unit Price""#, "", "items[0].Unit Price"),
+        ] {
+            let mut parser = Parser::new(input).unwrap();
+            assert!(
+                matches!(
+                    parser.parse_expr().unwrap(),
+                    Expr::Column { field: FieldRef::TableColumn { table: t, column: c }, .. }
+                        if t == table && c == column
+                ),
+                "{input}"
+            );
+            assert_eq!(parser.peek(), &Token::Eof);
+        }
+        for input in [
+            "tags[1]",
+            "body.tags[0]",
+            "nums[n + 1]",
+            "(ARRAY[7,8]::integer[])[1]",
+        ] {
+            assert!(
+                matches!(
+                    parse(input),
+                    Expr::FunctionCall { name, .. } if name == reddb_types::sql_array::ARRAY_SUBSCRIPT
+                ),
+                "{input}"
+            );
+        }
+        for input in [
+            "items[-1].sku",
+            "items[n].sku",
+            "items[0].",
+            "items[1.5].sku",
+        ] {
+            assert!(crate::parse(&format!("SELECT {input}")).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn indexed_document_paths_in_queries() {
+        for prefix in ["", "body."] {
+            let sql = format!(
+                "SELECT {prefix}customer.name, {prefix}items[0].sku, {prefix}shipping.address.city \
+                 FROM orders WHERE {prefix}items[0].price > 100 AND 'premium' = ANY({prefix}tags) \
+                 ORDER BY {prefix}items[0].sku"
+            );
+            crate::parse(&sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
         }
     }
 
