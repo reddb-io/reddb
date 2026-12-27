@@ -71,10 +71,7 @@ pub struct FunctionEntry {
     pub arg_types: &'static [DataType],
     pub return_type: DataType,
     pub kind: FunctionKind,
-    /// When true, the catalog's `arg_types` describes the element
-    /// type of a variadic argument list. Resolver matches each
-    /// call-site argument against `arg_types[0]` and ignores
-    /// arity entirely.
+    /// The last argument type repeats for additional arguments.
     pub variadic: bool,
 }
 
@@ -436,9 +433,46 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
     // JSON_ARRAY_LENGTH(json) → Integer
     scalar("JSON_ARRAY_LENGTH", ARGS_JSON_TEXT, DataType::Integer),
     scalar("JSON_ARRAY_LENGTH", ARGS_JSON_JSON, DataType::Integer),
+    scalar("JSON_ARRAY_LENGTH", ARGS_ARRAY, DataType::Integer),
     // JSON_TYPEOF(json) → Text ("null" | "boolean" | "number" | "string" | "array" | "object")
     scalar("JSON_TYPEOF", ARGS_JSON_TEXT, DataType::Text),
     scalar("JSON_TYPEOF", ARGS_JSON_JSON, DataType::Text),
+    scalar("JSON_TYPEOF", ARGS_ARRAY, DataType::Text),
+    scalar("JSONB_TYPEOF", ARGS_JSON_TEXT, DataType::Text),
+    scalar("JSONB_TYPEOF", ARGS_JSON_JSON, DataType::Text),
+    scalar("JSONB_TYPEOF", ARGS_ARRAY, DataType::Text),
+    variadic(
+        "JSON_EXTRACT_PATH_TEXT",
+        &[DataType::Array, DataType::Text],
+        DataType::Text,
+    ),
+    variadic(
+        "JSONB_EXTRACT_PATH_TEXT",
+        &[DataType::Array, DataType::Text],
+        DataType::Text,
+    ),
+    variadic(
+        "JSON_EXTRACT_PATH_TEXT",
+        ARGS_JSON_EXTRACT_TEXT,
+        DataType::Text,
+    ),
+    variadic(
+        "JSON_EXTRACT_PATH_TEXT",
+        ARGS_JSON_EXTRACT_JSON,
+        DataType::Text,
+    ),
+    variadic(
+        "JSONB_EXTRACT_PATH_TEXT",
+        ARGS_JSON_EXTRACT_TEXT,
+        DataType::Text,
+    ),
+    variadic(
+        "JSONB_EXTRACT_PATH_TEXT",
+        ARGS_JSON_EXTRACT_JSON,
+        DataType::Text,
+    ),
+    variadic("JSON_BUILD_ARRAY", &[DataType::Unknown], DataType::Json),
+    variadic("JSON_BUILD_OBJECT", &[DataType::Unknown], DataType::Json),
     // JSON_VALID(text) → Boolean — returns true if the argument parses.
     scalar("JSON_VALID", ARGS_TEXT, DataType::Boolean),
     // JSON_ARRAY(any*) → Json — variadic array constructor.

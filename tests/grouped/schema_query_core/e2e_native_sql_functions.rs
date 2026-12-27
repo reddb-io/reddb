@@ -114,6 +114,11 @@ macro_rules! exact_function_cases {
         $case!("JSON_SET", "SELECT JSON_SET('{\"a\":1}', '$.b', 'x') AS value", Value::Json(br#"{"a":1,"b":"x"}"#.to_vec()));
         $case!("JSON_ARRAY_LENGTH", "SELECT JSON_ARRAY_LENGTH('[1,2,3]') AS value", Value::Integer(3));
         $case!("JSON_TYPEOF", "SELECT JSON_TYPEOF('{\"a\":1}') AS value", Value::text("object"));
+        $case!("JSONB_TYPEOF", "SELECT JSONB_TYPEOF(CAST('[1,2]' AS JSONB)) AS value", Value::text("array"));
+        $case!("JSON_BUILD_ARRAY", "SELECT JSON_BUILD_ARRAY(1, '2', true, NULL) AS value", Value::Json(br#"[1,"2",true,null]"#.to_vec()));
+        $case!("JSON_BUILD_OBJECT", "SELECT JSON_BUILD_OBJECT('n', 42, 'x', NULL) AS value", Value::Json(br#"{"n":42,"x":null}"#.to_vec()));
+        $case!("JSON_EXTRACT_PATH_TEXT", "SELECT JSON_EXTRACT_PATH_TEXT(CAST('{\"a\":{\"b\":5}}' AS JSON),'a','b') AS value", Value::text("5"));
+        $case!("JSONB_EXTRACT_PATH_TEXT", "SELECT JSONB_EXTRACT_PATH_TEXT(CAST('[1,2]' AS JSONB),'-1') AS value", Value::text("2"));
         $case!("JSON_VALID", "SELECT JSON_VALID('{\"a\":1}') AS value", Value::Boolean(true));
         $case!("JSON_ARRAY", "SELECT JSON_ARRAY_LENGTH(JSON_ARRAY(1, 'x', true)) AS value", Value::Integer(3));
         $case!("JSON_OBJECT", "SELECT JSON_EXTRACT_TEXT(JSON_OBJECT('k', 'v'), '$.k') AS value", Value::text("v"));
@@ -166,6 +171,78 @@ fn pure_native_functions_return_their_documented_values() {
     }
     exact_function_cases!(exact_case);
     float_function_cases!(float_case);
+}
+
+#[test]
+fn json_paths_preserve_keys_and_distinguish_json_null_from_sql_null() {
+    let rt = runtime();
+    for (expression, expected) in [
+        ("JSON_BUILD_ARRAY()", Value::Json(b"[]".to_vec())),
+        ("JSON_BUILD_OBJECT()", Value::Json(b"{}".to_vec())),
+        ("JSONB_TYPEOF(NULL)", Value::Null),
+        ("JSONB_TYPEOF('null')", Value::text("null")),
+        (
+            r#"JSON_EXTRACT_PATH_TEXT('{"a.b":["x","y"]}', 'a.b', '-1')"#,
+            Value::text("y"),
+        ),
+        (
+            r#"JSON_EXTRACT_PATH_TEXT('{"a":1}', 'missing')"#,
+            Value::Null,
+        ),
+        ("JSON_EXTRACT_PATH_TEXT('[null]', '0')", Value::Null),
+        ("JSON_EXTRACT_PATH_TEXT('[1]', '2')", Value::Null),
+        ("JSON_EXTRACT_PATH_TEXT('[1]', NULL)", Value::Null),
+        (
+            "JSON_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT('01', JSON_BUILD_ARRAY('003')), '01', '0')",
+            Value::text("003"),
+        ),
+        (
+            "JSON_BUILD_ARRAY(9007199254740993)",
+            Value::Json(b"[9007199254740993]".to_vec()),
+        ),
+    ] {
+        assert_eq!(
+            scalar(&rt, &format!("SELECT {expression} AS value")),
+            expected,
+            "{expression}"
+        );
+    }
+    for call in [
+        "JSON_BUILD_OBJECT('k')",
+        "JSON_BUILD_OBJECT(NULL,1)",
+        "JSON_BUILD_ARRAY(JSON_BUILD_OBJECT(NULL,1))",
+        "JSON_EXTRACT_PATH_TEXT('{}')",
+        "JSONB_TYPEOF('1', '2')",
+    ] {
+        assert!(
+            rt.execute_query(&format!("SELECT {call} AS value"))
+                .is_err(),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn json_paths_filter_and_project_document_columns() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT orders");
+    exec(
+        &rt,
+        r#"INSERT INTO orders DOCUMENT VALUES ({"items":[{"sku":"A"}],"ship":{"city":"Rio"}})"#,
+    );
+    exec(&rt, r#"INSERT INTO orders DOCUMENT VALUES ({"items":[]})"#);
+    assert!(rt
+        .execute_query("SELECT JSON_BUILD_OBJECT(body.missing, 1) AS value FROM orders")
+        .is_err());
+    let city = "SELECT JSON_BUILD_OBJECT('city', JSON_EXTRACT_PATH_TEXT(body, 'ship', 'city')) \
+                AS value FROM orders WHERE JSON_ARRAY_LENGTH(body.items) = 0";
+    assert_eq!(scalar(&rt, city), Value::Json(br#"{"city":null}"#.to_vec()));
+    let nested = "SELECT JSON_EXTRACT_PATH_TEXT(body,'ship','city') AS value \
+                  FROM orders WHERE JSONB_EXTRACT_PATH_TEXT(body,'items','0','sku') = 'A'";
+    assert_eq!(scalar(&rt, nested), Value::text("Rio"));
+    let items = "SELECT JSONB_TYPEOF(body.items) AS value FROM orders \
+                 WHERE JSON_EXTRACT_PATH_TEXT(body.items,'-1','sku') = 'A'";
+    assert_eq!(scalar(&rt, items), Value::text("array"));
 }
 
 #[test]

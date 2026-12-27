@@ -201,6 +201,8 @@ const MAY_BE_NULL: &[&str] = &[
     "JSON_ARRAY_LENGTH",
     "JSON_EXTRACT",
     "JSON_EXTRACT_TEXT",
+    "JSON_EXTRACT_PATH_TEXT",
+    "JSONB_EXTRACT_PATH_TEXT",
     "JSON_SET",
     "KV",
     "NULLIF",
@@ -337,6 +339,9 @@ fn argument_count(name: &str) -> Option<(usize, usize)> {
         // `TIME_BUCKET(5m)` reads the timestamp of the row.
         "TIME_BUCKET" => return Some((1, 2)),
         "JSON_ARRAY" | "JSON_OBJECT" => return None,
+        "JSON_BUILD_ARRAY" | "JSON_BUILD_OBJECT" => return Some((0, usize::MAX)),
+        "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT" => return Some((2, usize::MAX)),
+        "JSONB_TYPEOF" => return Some((1, 1)),
         _ => {}
     }
     if sql_lowering::is_sql_json_function(name)
@@ -368,6 +373,9 @@ pub(crate) fn refusal(name: &str, arguments: usize) -> Option<String> {
     let shown = shown.escape_debug();
     if !may_be_called(name) {
         return Some(format!("function {shown} does not exist"));
+    }
+    if name.eq_ignore_ascii_case("JSON_BUILD_OBJECT") && !arguments.is_multiple_of(2) {
+        return Some(format!("function {shown} takes key and value pairs"));
     }
     let (least, most) = argument_count(name)?;
     if (least..=most).contains(&arguments) {

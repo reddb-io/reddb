@@ -1,11 +1,14 @@
 //! PostgreSQL JSON operators, separate from the native JSON path helpers.
 
-use super::json_functions::value_to_json;
+use super::json_functions::{value_as_json, value_to_json};
 use crate::json::Value as Json;
 use reddb_rql::limits::JSON_LITERAL_MAX_DEPTH;
 use reddb_types::{value_compare::partial_compare_values, Value};
 
 pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
+    if matches!(name, "JSON_BUILD_ARRAY" | "JSON_BUILD_OBJECT") {
+        return build_json(name == "JSON_BUILD_OBJECT", args);
+    }
     if let ("__SQL_JSON_ARRAY_TEXT_VALUES", [input]) = (name, args) {
         return json_array_text_values(input);
     }
@@ -29,6 +32,21 @@ pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
             let json = value_to_json(input)?;
             Some(json_text_at_path(&json, path))
         }
+        ("JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT", [input, path @ ..])
+            if !path.is_empty() && path.iter().all(|step| step.as_text().is_some()) =>
+        {
+            if let Value::Array(values) = input {
+                let index = path[0].as_text()?.parse::<i64>().ok();
+                let item = index
+                    .and_then(|n| json_index(values.len(), n))
+                    .and_then(|i| values.get(i));
+                return Some(
+                    item.map_or(Value::Null, |v| json_text_at_path(&element(v), &path[1..])),
+                );
+            }
+            Some(json_text_at_path(&value_to_json(input)?, path))
+        }
+        ("JSONB_TYPEOF", [input]) => json_typeof(input),
         ("__SQL_JSONB_TEXT", [input]) => Some(Value::text(render_jsonb(&value_to_json(input)?))),
         ("JSONB_SET", [input, Value::Array(path), replacement, options @ ..]) => {
             let create = match options {
@@ -51,6 +69,67 @@ pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+pub(super) fn json_typeof(input: &Value) -> Option<Value> {
+    if matches!(input, Value::Array(_)) {
+        return Some(Value::text("array"));
+    }
+    Some(Value::text(match value_to_json(input)? {
+        Json::Null => "null",
+        Json::Bool(_) => "boolean",
+        Json::Integer(_) | Json::Number(_) | Json::Decimal(_) => "number",
+        Json::String(_) => "string",
+        Json::Array(_) => "array",
+        Json::Object(_) => "object",
+    }))
+}
+
+fn element(value: &Value) -> Json {
+    match value {
+        Value::Integer(n) | Value::BigInt(n) => Json::Integer(*n),
+        Value::UnsignedInteger(n) => Json::Decimal(n.to_string()),
+        Value::Decimal(_) | Value::DecimalText(_) => Json::Decimal(value.display_string()),
+        Value::Array(values) => Json::Array(values.iter().map(element).collect()),
+        Value::Float(n) if !n.is_finite() => Json::String(n.to_string()),
+        other => value_as_json(other),
+    }
+}
+
+fn build_json(object: bool, args: &[Value]) -> Option<Value> {
+    let mut out = String::new();
+    if object {
+        if !args.len().is_multiple_of(2) {
+            return None;
+        }
+        out.push('{');
+        for (i, pair) in args.chunks_exact(2).enumerate() {
+            if matches!(pair[0], Value::Null | Value::Json(_) | Value::Array(_)) {
+                return None;
+            }
+            if i > 0 {
+                out.push(',');
+            }
+            let key = match &pair[0] {
+                Value::Text(key) => key.to_string(),
+                other => other.display_string(),
+            };
+            Json::String(key).write_compact_to(&mut out).ok()?;
+            out.push(':');
+            element(&pair[1]).write_compact_to(&mut out).ok()?;
+        }
+        out.push('}');
+    } else {
+        out.push('[');
+        for (i, value) in args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            element(value).write_compact_to(&mut out).ok()?;
+        }
+        out.push(']');
+    }
+    Some(Value::Json(out.into_bytes()))
 }
 
 fn sql_contains(container: &Value, contents: &Value) -> Option<Value> {

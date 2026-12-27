@@ -191,7 +191,8 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
                     "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART" | "EMBED"
-                ) || (args.len() > 1 && name.eq_ignore_ascii_case("ROUND"))
+                ) || name.eq_ignore_ascii_case("JSON_BUILD_OBJECT")
+                    || (args.len() > 1 && name.eq_ignore_ascii_case("ROUND"))
                     || ConditionalFunction::from_name(name).is_some()
                     || reddb_types::sql_array::is_array_function(name)
                 {
@@ -426,11 +427,17 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                 ))
             });
         }
-        Ok(
+        let result =
             reddb_engine::query::runtime::expression::RuntimeExpressionHost::evaluate_function(
                 self, name, args,
-            ),
-        )
+            );
+        if name == "JSON_BUILD_OBJECT" && result.is_none() {
+            self.wrong_type.set(true);
+            return Err(crate::RedDBError::Query(
+                "JSON_BUILD_OBJECT requires non-null scalar keys and valid JSON values".into(),
+            ));
+        }
+        Ok(result)
     }
     fn numeric_overflow(&self, operation: &str) -> crate::RedDBResult<Option<Value>> {
         Err(crate::RedDBError::Query(format!(

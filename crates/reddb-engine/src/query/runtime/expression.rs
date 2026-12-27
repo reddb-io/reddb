@@ -385,7 +385,13 @@ fn constant_arguments_can_fit(name: &str, arguments: &[Expr]) -> bool {
     overloads.peek().is_none()
         || overloads.any(|entry| {
             let types: Vec<DataType> = if entry.variadic {
-                any_or(entry.arg_types[0])
+                constants
+                    .iter()
+                    .enumerate()
+                    .map(|(i, constant)| {
+                        constant.unwrap_or(entry.arg_types[i.min(entry.arg_types.len() - 1)])
+                    })
+                    .collect()
             } else {
                 constants
                     .iter()
