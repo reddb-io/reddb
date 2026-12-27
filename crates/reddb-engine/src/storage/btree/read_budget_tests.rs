@@ -72,6 +72,57 @@ fn noise(length: usize) -> Vec<u8> {
 }
 
 #[test]
+fn borrowed_leaf_scans_reuse_inline_output_and_check_each_budget() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(pages);
+    let rows = [vec![1; 4096], vec![2; 1536], vec![3; 30], vec![4; 6144]];
+    for (i, row) in rows.iter().enumerate() {
+        tree.insert(&i.to_be_bytes(), row).unwrap();
+    }
+    let ids = tree.collect_leaf_page_ids().unwrap();
+    assert_eq!(ids.len(), 1);
+    for by_range in [true, false] {
+        for limit in [4096, 6144] {
+            let mut next = 0usize;
+            let mut first = None;
+            let mut check = |key: &[u8], value: BorrowedLeafValue<'_>| {
+                assert_eq!(key, next.to_be_bytes());
+                let BorrowedLeafValue::Raw(bytes) = value else {
+                    panic!("inline value must be borrowed");
+                };
+                assert_eq!(bytes, rows[next]);
+                if next == 0 {
+                    first = Some(bytes.as_ptr());
+                } else if next == 1 {
+                    assert_eq!(first, Some(bytes.as_ptr()));
+                }
+                next += 1;
+                Ok(true)
+            };
+            let result = if by_range {
+                tree.visit_borrowed_leaf_pages(&ids, 0..ids.len(), limit, &mut check)
+                    .map(|(finished, _)| finished)
+            } else {
+                tree.visit_all_borrowed_records(limit, &mut check)
+            };
+            if limit == 4096 {
+                assert_eq!(next, 3);
+                assert!(matches!(
+                    result,
+                    Err(BTreeError::ReadLimitExceeded {
+                        required_bytes: 6144,
+                        limit_bytes: 4096,
+                    })
+                ));
+            } else {
+                assert!(result.unwrap());
+                assert_eq!(next, rows.len());
+            }
+        }
+    }
+}
+
+#[test]
 fn medium_compressed_rows_share_leaves_and_survive_splits() {
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));

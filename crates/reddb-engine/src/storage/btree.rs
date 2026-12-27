@@ -982,6 +982,7 @@ impl<P: PageStore> BTree<P> {
                     }
                     let mut last_dict: Option<(u16, &[u8])> = None;
                     let mut overflow_keys = Vec::new();
+                    let mut scratch = Vec::new();
                     for slot in 0..cell_count {
                         let (key, stored) = read_leaf_cell_borrowed(page, slot)?;
                         if reference_dictionary::shared(stored) {
@@ -1024,33 +1025,16 @@ impl<P: PageStore> BTree<P> {
                                 .map_err(value_layout::ValueLayoutError::from)?
                             {
                                 reddb_file::BTreeValueCell::Inline {
-                                    is_compressed: false,
+                                    is_compressed,
                                     payload,
                                 } => {
-                                    if payload.len() > limit_bytes {
-                                        return Err(
-                                            value_layout::ValueLayoutError::ReadLimitExceeded {
-                                                required_bytes: payload.len(),
-                                                limit_bytes,
-                                            }
-                                            .into(),
-                                        );
-                                    }
-                                    if !visit(key, BorrowedLeafValue::Raw(payload))? {
-                                        keep_going = false;
-                                        break;
-                                    }
-                                }
-                                reddb_file::BTreeValueCell::Inline {
-                                    is_compressed: true,
-                                    ..
-                                } => {
-                                    let owned = value_layout::decode_with_budget(
-                                        self.pager.as_ref(),
-                                        stored,
+                                    let bytes = value_layout::borrow_inline_value(
+                                        is_compressed,
+                                        payload,
                                         limit_bytes,
+                                        &mut scratch,
                                     )?;
-                                    if !visit(key, BorrowedLeafValue::Owned(owned))? {
+                                    if !visit(key, BorrowedLeafValue::Raw(bytes))? {
                                         keep_going = false;
                                         break;
                                     }
@@ -1226,6 +1210,7 @@ impl<P: PageStore> BTree<P> {
                     }
                     let mut last_dict: Option<(u16, &[u8])> = None;
                     let mut overflow_keys = Vec::new();
+                    let mut scratch = Vec::new();
                     for slot in 0..cell_count {
                         let (key, stored) = read_leaf_cell_borrowed(page, slot)?;
                         if reference_dictionary::shared(stored) {
@@ -1268,33 +1253,16 @@ impl<P: PageStore> BTree<P> {
                                 .map_err(value_layout::ValueLayoutError::from)?
                             {
                                 reddb_file::BTreeValueCell::Inline {
-                                    is_compressed: false,
+                                    is_compressed,
                                     payload,
                                 } => {
-                                    if payload.len() > limit_bytes {
-                                        return Err(
-                                            value_layout::ValueLayoutError::ReadLimitExceeded {
-                                                required_bytes: payload.len(),
-                                                limit_bytes,
-                                            }
-                                            .into(),
-                                        );
-                                    }
-                                    if !visit(key, BorrowedLeafValue::Raw(payload))? {
-                                        keep_going = false;
-                                        break;
-                                    }
-                                }
-                                reddb_file::BTreeValueCell::Inline {
-                                    is_compressed: true,
-                                    ..
-                                } => {
-                                    let owned = value_layout::decode_with_budget(
-                                        self.pager.as_ref(),
-                                        stored,
+                                    let bytes = value_layout::borrow_inline_value(
+                                        is_compressed,
+                                        payload,
                                         limit_bytes,
+                                        &mut scratch,
                                     )?;
-                                    if !visit(key, BorrowedLeafValue::Owned(owned))? {
+                                    if !visit(key, BorrowedLeafValue::Raw(bytes))? {
                                         keep_going = false;
                                         break;
                                     }

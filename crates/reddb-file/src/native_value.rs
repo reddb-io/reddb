@@ -305,6 +305,12 @@ impl<'a, 'p> NativeReader<'a, 'p> {
         let size = self.length()?;
         self.take(size)
     }
+    pub fn f32_vector(&mut self) -> RdbFileResult<Vec<f32>> {
+        let count = self.count(4)?;
+        self.reserve_elements::<f32>(count)?;
+        let (words, _) = self.take(count * 4)?.as_chunks::<4>();
+        Ok(words.iter().copied().map(f32::from_le_bytes).collect())
+    }
     pub fn string(&mut self) -> RdbFileResult<String> {
         String::from_utf8(self.owned_bytes()?).map_err(invalid)
     }
@@ -677,15 +683,7 @@ fn read_atom(reader: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult<Value>
             }
         }
         10 => Value::MacAddr(reader.fixed()?),
-        11 => {
-            let count = reader.count(4)?;
-            reader.reserve_elements::<f32>(count)?;
-            let mut vector = Vec::with_capacity(count);
-            for _ in 0..count {
-                vector.push(f32::from_le_bytes(reader.fixed()?));
-            }
-            Value::Vector(vector)
-        }
+        11 => Value::Vector(reader.f32_vector()?),
         12 => Value::Json(reader.owned_bytes()?),
         13 => Value::Uuid(reader.fixed()?),
         14 => Value::NodeRef(reader.string()?),
@@ -1103,6 +1101,45 @@ mod skip_and_project_tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
+
+    #[test]
+    fn native_vector_checks_budget_and_preserves_bits_and_cursor() {
+        let words = [0_u32, 0x8000_0000, 1, 0x7f80_0000, 0xff80_0000, 0x7fc0_1234];
+        for bits in [Vec::new(), words.repeat(64)] {
+            let mut bytes = vec![11];
+            write_varu32(&mut bytes, u32::try_from(bits.len()).unwrap());
+            bytes.extend(bits.iter().flat_map(|v| v.to_le_bytes()));
+            let end = bytes.len();
+            bytes.push(0xff);
+            let required = std::mem::size_of::<Value>() + bits.len() * 4;
+            let mut pos = 0;
+            let Value::Vector(values) =
+                read_native_value_with_budget(&bytes, &mut pos, required).unwrap()
+            else {
+                panic!("expected vector");
+            };
+            assert_eq!(pos, end);
+            assert!(values
+                .into_iter()
+                .map(f32::to_bits)
+                .eq(bits.iter().copied()));
+            if !bits.is_empty() {
+                pos = 0;
+                assert!(matches!(
+                    read_native_value_with_budget(&bytes, &mut pos, required - 1),
+                    Err(RdbFileError::ReadLimitExceeded { required_bytes, limit_bytes })
+                        if required_bytes == required && limit_bytes == required - 1
+                ));
+                assert_eq!(pos, 0);
+                assert!(matches!(
+                    read_native_value_with_budget(&bytes[..end - 1], &mut pos, required),
+                    Err(RdbFileError::InvalidOperation(message))
+                        if message == "native payload count exceeds remaining bytes"
+                ));
+                assert_eq!(pos, 0);
+            }
+        }
+    }
 
     #[test]
     fn skip_value_matches_full_decode_position_for_every_variant() {
