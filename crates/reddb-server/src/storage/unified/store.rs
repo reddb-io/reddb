@@ -336,6 +336,12 @@ struct CheckpointVersion {
 }
 
 impl CheckpointVersion {
+    fn has_deferred_rows(&self) -> bool {
+        self.deferred_rows
+            .as_ref()
+            .is_none_or(|rows| !rows.is_empty())
+    }
+
     /// This version, kept by a checkpoint that defers the collection again.
     fn deferred_again(&self) -> Self {
         Self {

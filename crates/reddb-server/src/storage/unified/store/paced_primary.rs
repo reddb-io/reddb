@@ -1534,12 +1534,9 @@ impl UnifiedStore {
                         &ids,
                         &excluded,
                         &pending,
-                        versions.get(&name).is_some_and(|version| {
-                            version
-                                .deferred_rows
-                                .as_ref()
-                                .is_none_or(|rows| !rows.is_empty())
-                        }),
+                        versions
+                            .get(&name)
+                            .is_some_and(CheckpointVersion::has_deferred_rows),
                     ) {
                         None => {
                             if manager.has_backing() {

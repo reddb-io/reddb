@@ -507,18 +507,35 @@ impl UnifiedStore {
         if manager.checkpoint_revisions().is_empty() {
             return None;
         }
-        let changed = {
+        let (rows, has_deferred) = {
             let versions = self.checkpoint_versions.read();
-            let before = versions
-                .get(collection)
-                .map_or(&[][..], |version| version.segments.as_slice());
-            manager.checkpoint_mutations_since(before)
+            let version = versions.get(collection);
+            let before = version.map_or(&[][..], |v| v.segments.as_slice());
+            let Some(rows) = manager.checkpoint_mutations_since(before) else {
+                return Some("too many rows changed since the last save");
+            };
+            (
+                rows,
+                version.is_some_and(CheckpointVersion::has_deferred_rows),
+            )
         };
-        match changed {
-            None => Some("too many rows changed since the last save"),
-            Some(rows) if rows.is_empty() => None,
-            Some(rows) => self.delta_not_ready(collection, &manager, &rows),
+        if rows.is_empty() {
+            return None;
         }
+        let excluded = self
+            .snapshot_manager
+            .get()
+            .map(|snapshots| snapshots.checkpoint_excluded_state().1)
+            .unwrap_or_default();
+        let pending = self.pending_vault_versions.read().clone();
+        self.delta_not_ready(
+            collection,
+            &manager,
+            &rows,
+            &excluded,
+            &pending,
+            has_deferred,
+        )
     }
 
     /// About how long a new copy of `collection` and its indexes is: as long as
