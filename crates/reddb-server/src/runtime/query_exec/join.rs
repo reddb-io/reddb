@@ -3609,16 +3609,28 @@ fn try_evaluate_runtime_join_filter_with_db(
             let (Some(left), Some(right)) = (side(lhs)?, side(rhs)?) else {
                 return Ok(None);
             };
-            if reddb_engine::query::runtime::filter::is_null_without_null_input(
-                [(lhs, &left), (rhs, &right)],
-                field_value,
-            ) {
+            if left.is_null() || right.is_null() {
                 return Ok(None);
             }
             let left = literal_beside_number(lhs, left, (rhs, &right));
             let right = literal_beside_number(rhs, right, (lhs, &left));
             refuse_unnamed_variant(&left, &right)?;
             return Ok(Some(compare_runtime_values(&left, &right, *op)));
+        }
+        if !matches!(filter, Filter::IsNull(_) | Filter::IsNotNull(_)) {
+            let mut null_path = false;
+            crate::runtime::join_filter::visit_filter_fields(filter, &mut |field| {
+                if let FieldRef::TableColumn { table, column } = field {
+                    null_path |= !table.is_empty()
+                        && crate::runtime::authz::denied_columns::is_path(column)
+                        && record
+                            .get(&format!("{table}.{column}"))
+                            .is_some_and(Value::is_null);
+                }
+            });
+            if null_path {
+                return Ok(None);
+            }
         }
         evaluate_runtime_join_filter_leaf(
             record,

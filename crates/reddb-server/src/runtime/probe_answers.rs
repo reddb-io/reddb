@@ -190,6 +190,8 @@ enum Trouble {
     WriteFailed(String),
     /// The same on a full disk. A restart doesn't help before there is space.
     DiskFull(String),
+    /// Statements are refused before they write. They go on without a restart.
+    NoRoom(String),
 }
 
 impl RedDBRuntime {
@@ -226,6 +228,8 @@ impl RedDBRuntime {
         if let Some(error) = self.db().store().write_failure() {
             let available = self.local_volume_bytes().map(|(_, available)| available);
             status.add(Trouble::of_failed_write(error, available));
+        } else if let Some(no_room) = self.no_room_on_disk() {
+            status.add(Trouble::NoRoom(no_room.to_string()));
         }
         status
     }
@@ -286,6 +290,10 @@ impl ProbeStatus {
                          space, then start the server again"
                     ),
                 );
+                true
+            }
+            Trouble::NoRoom(why) => {
+                health.issue(DISK_FULL, why);
                 true
             }
         };

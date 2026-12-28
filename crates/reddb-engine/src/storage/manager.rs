@@ -4703,6 +4703,22 @@ impl SegmentManager {
         )
     }
 
+    pub fn scan_resident_if_all_visible(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        mut visit: impl FnMut(&UnifiedEntity) -> bool,
+    ) -> Option<SegmentScanStats> {
+        if self.has_backing() {
+            return None;
+        }
+        let mut complete = true;
+        let stats = self.for_each_entity_zoned_with_stats(&[], |entity| {
+            complete = Self::scan_entity_visible(snapshot, entity) && visit(entity);
+            complete
+        });
+        (complete && !self.has_backing()).then_some(stats)
+    }
+
     /// Visit zone-map candidates visible under an explicit MVCC snapshot.
     pub fn scan_for_each_zoned_with_stats<F>(
         &self,

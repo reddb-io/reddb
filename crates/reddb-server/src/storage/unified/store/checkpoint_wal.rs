@@ -7,10 +7,7 @@ const REFERENCE_BATCH_BYTES_MAX: usize = 8 * 1024 * 1024;
 
 /// Both inline (0) and vocabulary-backed (6) table names encode a table row.
 const TABLE_ROW_KINDS: [u8; 2] = [0, 6];
-/// Table rows, nodes (1), edges (2) and vectors (3). Not points (4), which only
-/// a whole copy packs into blocks, and not queue messages (5), whose entries
-/// for the duplicate check are not maintained in place.
-const IN_PLACE_KINDS: [u8; 5] = [0, 1, 2, 3, 6];
+const IN_PLACE_KINDS: [u8; 6] = [0, 1, 2, 3, 4, 6];
 
 /// The prepared write has the original kind. Keep this in step with the
 /// on-disk tags in IN_PLACE_KINDS without changing the engine's row flag.
@@ -20,8 +17,9 @@ fn changes_in_place(kind: &reddb_engine::storage::entity::EntityKind) -> bool {
         EntityKind::TableRow { .. }
         | EntityKind::GraphNode(_)
         | EntityKind::GraphEdge(_)
-        | EntityKind::Vector { .. } => true,
-        EntityKind::TimeSeriesPoint(_) | EntityKind::QueueMessage { .. } => false,
+        | EntityKind::Vector { .. }
+        | EntityKind::TimeSeriesPoint(_) => true,
+        EntityKind::QueueMessage { .. } => false,
     }
 }
 
@@ -1981,10 +1979,8 @@ mod tests {
             }
         }
 
-        /// The prepared and the scanned way must keep a proof for the same
-        /// kinds: every one but points and queue messages.
         #[test]
-        fn rows_nodes_edges_and_vectors_have_a_checkpoint_proof() {
+        fn prepared_and_scanned_actions_keep_the_same_checkpoint_proofs() {
             use reddb_engine::storage::entity::{
                 EdgeData, EntityData, EntityKind, GraphEdgeKind, GraphNodeKind, NodeData,
                 QueueMessageData, TimeSeriesData, TimeSeriesPointKind, VectorData,
@@ -2050,10 +2046,7 @@ mod tests {
             ];
             let format_version = reddb_file::native_store::STORE_VERSION_CURRENT;
             for (id, (kind, data)) in (1u64..).zip(kinds) {
-                let copied = matches!(
-                    kind,
-                    EntityKind::QueueMessage { .. } | EntityKind::TimeSeriesPoint(_)
-                );
+                let copied = matches!(kind, EntityKind::QueueMessage { .. });
                 let entity = UnifiedEntity::new(EntityId::new(id), kind, data);
                 let name = entity.kind.storage_type();
                 let prepared = PreparedBulkWalAction::build(
@@ -2069,10 +2062,9 @@ mod tests {
                 let (_, batch) = CheckpointWalBatch::encode(1, &actions, 1).expect("scan");
                 let ids: Vec<_> = batch.rows.iter().map(|row| row.id).collect();
                 assert_eq!(ids, expected, "scanned {name}");
-                // Its published entries must be known to be complete too.
                 assert_eq!(
                     super::super::super::checkpoint_cold_append::classified_row(&entity),
-                    !copied,
+                    !copied && !matches!(&entity.kind, EntityKind::TimeSeriesPoint(_)),
                     "{name}"
                 );
             }

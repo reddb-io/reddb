@@ -14,8 +14,8 @@ use super::compression::{
 use crate::catalog::AnalyticalStorageConfig;
 use crate::storage::index::{BloomSegment, HasBloom, ZoneDecision, ZoneMap, ZonePredicate};
 use crate::storage::unified::column_block::{
-    read_column_block, read_column_block_frame_filtered, write_column_block, ColumnBlockError,
-    ColumnInput,
+    read_column_block, read_column_block_frame_filtered, write_column_block_with_gauge_encoding,
+    ColumnBlockError, ColumnInput, GaugeEncoding,
 };
 use crate::storage::unified::segment_codec::{
     decode_bytes, numeric_residuals, ColumnCodec, ColumnSemantics,
@@ -259,6 +259,44 @@ impl TimeSeriesChunk {
         schema_ref: u64,
         granule_size: u32,
     ) -> Result<Vec<u8>, ColumnBlockError> {
+        self.seal_columnar_with_encoding(
+            chunk_id,
+            schema_ref,
+            granule_size,
+            GaugeEncoding::Adaptive,
+        )
+    }
+
+    pub(crate) fn matches_columnar(
+        &mut self,
+        chunk_id: u64,
+        schema_ref: u64,
+        bytes: &[u8],
+    ) -> Result<bool, ColumnBlockError> {
+        let frame = reddb_file::decode_column_block_frame(bytes)?;
+        let encoding = if frame.columns.iter().any(|column| {
+            column.column_id == COLUMNAR_VALUE_COLUMN_ID
+                && column.codec_tag == ColumnCodec::Xor.tag()
+        }) {
+            GaugeEncoding::Xor
+        } else {
+            GaugeEncoding::Adaptive
+        };
+        Ok(self.seal_columnar_with_encoding(
+            chunk_id,
+            schema_ref,
+            DEFAULT_GRANULE_SIZE,
+            encoding,
+        )? == bytes)
+    }
+
+    fn seal_columnar_with_encoding(
+        &mut self,
+        chunk_id: u64,
+        schema_ref: u64,
+        granule_size: u32,
+        encoding: GaugeEncoding,
+    ) -> Result<Vec<u8>, ColumnBlockError> {
         if !self.sealed {
             self.seal();
         }
@@ -268,12 +306,14 @@ impl TimeSeriesChunk {
             .flat_map(|t| t.to_le_bytes())
             .collect();
         let val_bytes: Vec<u8> = self.values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        write_column_block(
+        write_column_block_with_gauge_encoding(
             chunk_id,
             schema_ref,
             self.timestamps.len() as u64,
-            self.min_timestamp().unwrap_or(0),
-            self.max_timestamp().unwrap_or(0),
+            (
+                self.min_timestamp().unwrap_or(0),
+                self.max_timestamp().unwrap_or(0),
+            ),
             granule_size,
             &[
                 ColumnInput {
@@ -286,11 +326,11 @@ impl TimeSeriesChunk {
                 ColumnInput {
                     column_id: COLUMNAR_VALUE_COLUMN_ID,
                     logical_type: DataType::Float.to_byte(),
-                    // Floating-point gauge readings → Gorilla/XOR.
                     semantics: ColumnSemantics::Gauge,
                     data: &val_bytes,
                 },
             ],
+            encoding,
         )
     }
 
@@ -1496,6 +1536,97 @@ mod tests {
         let decoded = points_from_column_block(&block).expect("decode block");
         assert_eq!(decoded.len(), expected.len());
         assert_eq!(decoded, expected, "lossless value-for-value round-trip");
+    }
+
+    #[test]
+    fn gauge_blocks_preserve_bits_and_projection_identity() -> Result<(), ColumnBlockError> {
+        use crate::storage::unified::column_block::{
+            read_column_block_projected_typed, ProjectedColumnData,
+        };
+
+        let mut state = 0x62b7_daf8_57a0_4297u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut bits: Vec<u64> = (0..512).map(|_| random()).collect();
+        bits[0] = 0;
+        bits[1] = (-0.0f64).to_bits();
+        bits[111] = f64::INFINITY.to_bits();
+        bits[222] = f64::NEG_INFINITY.to_bits();
+        bits[333] = 0x7ff8_0000_0000_0001;
+        bits[444] = 0xfff8_0000_0000_0002;
+        let irregular = (0..512)
+            .map(|_| (15.0 + (random() % 100_000) as f64 / 1000.0).to_bits())
+            .collect();
+        let regular = (0..512)
+            .map(|i| (95.0 + f64::from(i % 7) * 0.25).to_bits())
+            .collect();
+        for (words, codec) in [
+            (vec![42.5f64.to_bits(); 512], ColumnCodec::Xor),
+            (regular, ColumnCodec::Xor),
+            (bits, ColumnCodec::None),
+            (irregular, ColumnCodec::Lz4),
+        ] {
+            let mut chunk = TimeSeriesChunk::new("m", HashMap::new());
+            let mut changed = TimeSeriesChunk::new("m", HashMap::new());
+            for (i, &word) in words.iter().enumerate() {
+                assert!(chunk.append(i as u64, f64::from_bits(word)));
+                let other = if i == 0 { word ^ 1 } else { word };
+                assert!(changed.append(i as u64, f64::from_bits(other)));
+            }
+            let previous = chunk.seal_columnar_with_encoding(
+                1,
+                0,
+                DEFAULT_GRANULE_SIZE,
+                GaugeEncoding::Xor,
+            )?;
+            let block = chunk.seal_columnar(1, 0)?;
+            if codec == ColumnCodec::Xor {
+                assert_eq!(block, previous);
+            } else {
+                assert!(block.len() < previous.len());
+            }
+            let frame = reddb_file::decode_column_block_frame(&block)?;
+            assert_eq!(frame.columns[0].codec_tag, ColumnCodec::DoubleDelta.tag());
+            assert_eq!(frame.columns[1].codec_tag, codec.tag());
+            assert_eq!(frame.columns[1].stream[2], codec.tag());
+            assert!(chunk.matches_columnar(1, 0, &previous)?);
+            assert!(chunk.matches_columnar(1, 0, &block)?);
+            assert!(!chunk.matches_columnar(2, 0, &block)?);
+            let mut projected =
+                read_column_block_projected_typed(&block, &[COLUMNAR_VALUE_COLUMN_ID])?;
+            match projected.remove(0).data {
+                ProjectedColumnData::Words(values) => assert_eq!(values, words),
+                ProjectedColumnData::Bytes(bytes) => {
+                    let raw: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    assert_eq!(bytes, raw);
+                }
+            }
+            for bytes in [&previous, &block] {
+                let points = points_from_column_block(bytes)?;
+                assert_eq!(
+                    points.iter().map(|p| p.value.to_bits()).collect::<Vec<_>>(),
+                    words
+                );
+                let scan = query_column_block_range(bytes, 20, 80)?;
+                assert_eq!(scan.points, points[20..=80]);
+                assert_eq!(count_column_block_range(bytes, 20, 80)?, 61);
+                let sum = points[20..=80].iter().map(|p| p.value).sum::<f64>();
+                assert_eq!(
+                    sum_column_block_range(bytes, 20, 80)?.map(f64::to_bits),
+                    Some(sum.to_bits())
+                );
+                assert!(!query_column_block_value_eq(bytes, points[1].value)?
+                    .points
+                    .is_empty());
+            }
+            assert!(!changed.matches_columnar(1, 0, &previous)?);
+            assert!(!changed.matches_columnar(1, 0, &block)?);
+        }
+        Ok(())
     }
 
     #[test]

@@ -31,7 +31,11 @@ pub(crate) fn is_binary_container(bytes: &[u8]) -> bool {
 ///
 /// Returns `None` when `bytes` is not a container — so callers fall back to
 /// their existing JSON parse — or when a container fails to decode.
+///
+/// This is the form of an answer. To change a document and store it again, use
+/// [`decode_container_to_stored_json`]: it keeps numbers with many digits.
 pub(crate) use reddb_types::document_body_codec::decode_container_to_json;
+pub(crate) use reddb_types::document_body_codec::decode_container_to_stored_json;
 
 /// Offset-read a single top-level field from a stored document body.
 ///
@@ -148,6 +152,20 @@ mod tests {
             decoded.to_string_compact(),
             r#"{"amount":{"$decimal":"3.14159265358979323846"},"big":{"$decimal":"18446744073709551616"}}"#
         );
+    }
+
+    #[test]
+    fn a_body_that_is_stored_again_keeps_every_value() {
+        let original = parse(
+            r#"{"small":7,"whole":9007199254740993,"big":18446744073709551615,
+                "long":3.14159265358979323846,"half":1.5,"low":-9223372036854775809,
+                "own":{"$decimal":"18446744073709551615"},"list":[18446744073709551615],
+                "text":"18446744073709551615","none":null,"yes":true}"#,
+        );
+        let bytes = serialize_document_body(&original, true).expect("serialize");
+        let again = decode_container_to_stored_json(&bytes).expect("decode");
+        assert_eq!(serialize_document_body(&again, true).unwrap(), bytes);
+        assert_eq!(decode_container_to_stored_json(b"{}"), None);
     }
 
     #[test]

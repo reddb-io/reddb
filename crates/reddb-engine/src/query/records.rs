@@ -1118,13 +1118,43 @@ fn push_time_series_fields(
     push_sorted(record, &ts.fields);
 }
 
-fn timeseries_tags_value(tags: &std::collections::HashMap<String, String>) -> Value {
-    let object = tags
+pub fn timeseries_tags_value(tags: &std::collections::HashMap<String, String>) -> Value {
+    Value::Json(encode_timeseries_tags(tags).unwrap_or_default())
+}
+
+fn encode_timeseries_tags(
+    tags: &std::collections::HashMap<String, String>,
+) -> Result<Vec<u8>, std::fmt::Error> {
+    use crate::serde_json::write_quoted_string;
+
+    let mut entries: Vec<_> = tags.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    let capacity = entries
         .iter()
-        .map(|(key, value)| (key.clone(), decode_stored_tag_value(value)))
-        .collect();
-    let json = crate::json::Value::Object(object);
-    Value::Json(crate::json::to_vec(&json).unwrap_or_default())
+        .fold(2, |size, (key, value)| size + key.len() + value.len() + 6);
+    let mut json = String::with_capacity(capacity);
+    json.push('{');
+    for (index, (key, stored)) in entries.into_iter().enumerate() {
+        if index != 0 {
+            json.push(',');
+        }
+        write_quoted_string(&mut json, key)?;
+        json.push(':');
+        let text = match stored.strip_prefix(TIMESERIES_TAG_JSON_PREFIX) {
+            None => Some(stored.as_str()),
+            Some(encoded) => encoded
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .filter(|s| !s.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'\\'))),
+        };
+        if let Some(text) = text {
+            write_quoted_string(&mut json, text)?;
+        } else {
+            decode_stored_tag_value(stored).write_compact_to(&mut json)?;
+        }
+    }
+    json.push('}');
+    Ok(json.into_bytes())
 }
 
 #[inline(never)]

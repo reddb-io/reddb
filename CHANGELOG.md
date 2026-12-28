@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.63.0
+
+### Minor Changes
+
+- [#4404](https://github.com/reddb-io/reddb/pull/4404) [`cc946a4`](https://github.com/reddb-io/reddb/commit/cc946a42bfe044886b20620b300772e51a0dbcdb) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Read fields inside document arrays with paths like `items[0].sku`. Filter documents before building result rows for supported aliases, JSON projections and exact `= ANY(tags)` matches. Inspect the work in `EXPLAIN ANALYZE`.
+
+### Patch Changes
+
+- [#4403](https://github.com/reddb-io/reddb/pull/4403) [`1979f38`](https://github.com/reddb-io/reddb/commit/1979f38b469c0c85f5a2e3c6a8f831c918052dc3) Thanks [@filipeforattini](https://github.com/filipeforattini)! - After a failed `MERGE`, `UPDATE FROM` or `DELETE USING`, the transaction returns to the caller's savepoint or outer transaction. Repeated failures no longer leave internal savepoints open.
+
+- [#4405](https://github.com/reddb-io/reddb/pull/4405) [`c4d306d`](https://github.com/reddb-io/reddb/commit/c4d306d9b69a34c2bcc92da589e99a6bb3c2316d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce the cost of reading document fields and filtering arrays after a checkpoint. Reuse decompression buffers across entries on the same page, move sorted results without copying each row and decode stored vector components in batches.
+
+- [#4406](https://github.com/reddb-io/reddb/pull/4406) [`f9f3647`](https://github.com/reddb-io/reddb/commit/f9f3647896fd178b70b6900a1c891e9d3a9635ee) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce copying for graph pattern matches, hybrid search results and filtered SQL queries with aliases. Reuse time series tags while the series catalog stays unchanged.
+
 ## 1.62.37
 
 ### Patch Changes

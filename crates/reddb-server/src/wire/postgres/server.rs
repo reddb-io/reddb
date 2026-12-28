@@ -6350,6 +6350,65 @@ mod tests {
         refused(&answer);
     }
 
+    /// The first run stores the row, the second one finds it there.
+    #[tokio::test]
+    async fn a_prepared_insert_tells_the_columns_of_returning_star() {
+        let runtime =
+            session_runtime(&["CREATE TABLE people (id INT PRIMARY KEY, name TEXT, note TEXT)"]);
+        let mut client = open_session(&runtime).await;
+        for (statement, runs) in [
+            (
+                "INSERT INTO people (id, name) VALUES ($1, $2) \
+                 ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name RETURNING *",
+                &[("1", "ada"), ("1", "eve")][..],
+            ),
+            (
+                "INSERT INTO people (id, name) VALUES ($1, $2) RETURNING *",
+                &[("2", "bob")],
+            ),
+        ] {
+            for target in [b'S', b'P'] {
+                for (id, name) in runs {
+                    let id = if target == b'S' {
+                        (*id).to_string()
+                    } else {
+                        format!("1{id}")
+                    };
+                    let parse = (b'P', parse_body("", statement, &[23, 25]));
+                    let describe = (b'D', describe_body(target, ""));
+                    let mut frames =
+                        run_statement("", &[Some(id.as_bytes()), Some(name.as_bytes())]);
+                    frames.insert(usize::from(target == b'P'), describe);
+                    frames.insert(0, parse);
+                    let (tags, answer) = exchange(&mut client, frames).await;
+                    let expected = if target == b'S' { "1tT2DCZ" } else { "12TDCZ" };
+                    assert_eq!(tags, expected, "{statement}: {answer:?}");
+                    let columns = answer
+                        .iter()
+                        .find(|(tag, _)| *tag == b'T')
+                        .expect("columns");
+                    assert_eq!(
+                        decode_row_description(&columns.1)
+                            .into_iter()
+                            .map(|(name, _)| name)
+                            .collect::<Vec<_>>(),
+                        ["id", "name", "note"]
+                    );
+                    let row = answer.iter().find(|(tag, _)| *tag == b'D').expect("row");
+                    assert_eq!(
+                        decode_data_row(&row.1),
+                        [
+                            Some(id.as_bytes().to_vec()),
+                            Some(name.as_bytes().to_vec()),
+                            None
+                        ],
+                        "{statement}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_prepared_insert_follows_the_order_of_the_new_columns() {
         let runtime = session_runtime(&["CREATE TABLE pairs (a TEXT, b TEXT)"]);

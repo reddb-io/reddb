@@ -501,7 +501,7 @@ impl RedDBRuntime {
     /// What a reader needs when its wait starts and again before each
     /// delivery, because its rights can change while it waits.
     fn check_live_read(&self, queue: &str, group: Option<&str>, consumer: &str) -> RedDBResult<()> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
         let read =
             reddb_rql::ast::QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupRead {
                 queue: queue.to_string(),
@@ -1457,7 +1457,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         let locks = self.locks_to_change(&query.name);
         let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
@@ -1981,7 +1981,19 @@ impl RedDBRuntime {
             QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. }
         );
         if !is_read_only {
-            self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+            // The others take messages out, also on an almost full disk.
+            let puts_in = matches!(
+                cmd,
+                QueueCommand::Push { .. }
+                    | QueueCommand::PushBatch { .. }
+                    | QueueCommand::GroupCreate { .. }
+                    | QueueCommand::Move { .. }
+            );
+            self.check_write(if puts_in {
+                crate::runtime::write_gate::WriteKind::Dml
+            } else {
+                crate::runtime::write_gate::WriteKind::Delete
+            })?;
         }
         let pushed = match cmd {
             QueueCommand::Push { value, .. } => std::slice::from_ref(value),

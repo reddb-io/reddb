@@ -363,8 +363,9 @@ impl RedDBRuntime {
             let parent_columns = key.ref_columns.as_deref().ok_or_else(|| {
                 RedDBError::Query("foreign key missing referenced columns".into())
             })?;
+            use crate::storage::unified::hash_index::InlineIndexKey;
             let mut parents = HashSet::new();
-            let mut reservations = Vec::new();
+            let mut memory = self.try_reserve_query_buffer_from_sample(0);
             self.visit_reference_keys(
                 parent,
                 parent_columns,
@@ -373,18 +374,18 @@ impl RedDBRuntime {
                 added,
                 &removed,
                 |_, bytes| {
-                    if !parents.contains(&bytes) {
-                        reservations.push(
-                            self.try_reserve_query_buffer_from_sample(
-                                bytes.len().saturating_add(64),
-                            )
-                            .ok_or_else(|| {
-                                RedDBError::Query(
-                                    "foreign key validation exceeds query memory budget".into(),
-                                )
-                            })?,
-                        );
-                        parents.insert(bytes);
+                    if !parents.contains(bytes.as_ref()) {
+                        if !memory.as_mut().is_some_and(|reservation| {
+                            reservation.try_grow(bytes.len().saturating_add(64))
+                        }) {
+                            return Err(RedDBError::Query(
+                                "foreign key validation exceeds query memory budget".into(),
+                            ));
+                        }
+                        parents.insert(match bytes {
+                            std::borrow::Cow::Borrowed(key) => InlineIndexKey::from_slice(key),
+                            std::borrow::Cow::Owned(key) => InlineIndexKey::from_vec(key),
+                        });
                     }
                     Ok(())
                 },
@@ -397,7 +398,7 @@ impl RedDBRuntime {
                 added,
                 &removed,
                 |entity, bytes| {
-                    if parents.contains(&bytes) {
+                    if parents.contains(bytes.as_ref()) {
                         return Ok(());
                     }
                     broken(child, key, entity)
@@ -415,16 +416,17 @@ impl RedDBRuntime {
         changed: Option<&str>,
         added: &[&UnifiedEntity],
         removed: &HashSet<EntityId>,
-        mut visit: impl FnMut(&UnifiedEntity, Vec<u8>) -> RedDBResult<()>,
+        mut visit: impl FnMut(&UnifiedEntity, std::borrow::Cow<'_, [u8]>) -> RedDBResult<()>,
     ) -> RedDBResult<()> {
         let store = self.db().store();
         let manager = store
             .get_collection(table)
             .ok_or_else(|| RedDBError::NotFound(format!("table '{table}'")))?;
         let (_memory, max_bytes) = self.reserve_index_scan(&manager)?;
+        let mut stack = [0; 16];
         let mut read_key = |entity: &UnifiedEntity| -> RedDBResult<()> {
-            if let Some(key) = reference_key(entity, columns, max_bytes)? {
-                visit(entity, key)?;
+            if let Some(bytes) = reference_key_bytes(entity, columns, max_bytes, &mut stack)? {
+                visit(entity, bytes)?;
             }
             Ok(())
         };
@@ -654,6 +656,38 @@ impl RedDBRuntime {
     }
 }
 
+fn reference_key_bytes<'a>(
+    entity: &'a UnifiedEntity,
+    columns: &[String],
+    max_bytes: usize,
+    stack: &'a mut [u8; 16],
+) -> RedDBResult<Option<std::borrow::Cow<'a, [u8]>>> {
+    if let [column] = columns {
+        let Some(value) = entity.data.as_row().and_then(|row| row.get_field(column)) else {
+            return Ok(None);
+        };
+        if matches!(value, Value::Null) {
+            return Ok(None);
+        }
+        if matches!(
+            value,
+            Value::Integer(_)
+                | Value::BigInt(_)
+                | Value::UnsignedInteger(_)
+                | Value::Float(_)
+                | Value::Boolean(_)
+                | Value::Text(_)
+                | Value::Uuid(_)
+        ) {
+            let bytes = super::index_store::value_to_bytes_cow(value, stack);
+            if bytes.len() <= max_bytes {
+                return Ok(Some(bytes));
+            }
+        }
+    }
+    Ok(reference_key(entity, columns, max_bytes)?.map(std::borrow::Cow::Owned))
+}
+
 fn reference_key(
     entity: &UnifiedEntity,
     columns: &[String],
@@ -680,6 +714,84 @@ mod tests {
 
     const PARENT: &str = "(id INT, org TEXT, UNIQUE (org, id))";
     const CHILD: &str = "(num INT, org TEXT, parent INT, FOREIGN KEY (org, parent) REFERENCES one (org, id) ON DELETE CASCADE)";
+
+    #[test]
+    fn borrowed_foreign_keys_keep_the_bounded_index_encoding() {
+        use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
+        use reddb_types::Value;
+        let columns = vec!["parent".to_owned()];
+        let mut stack = [0; 16];
+        for value in [
+            Value::Integer(-42),
+            Value::BigInt(i64::MIN),
+            Value::UnsignedInteger(u64::MAX),
+            Value::Float(-0.0),
+            Value::Boolean(true),
+            Value::text("olá"),
+            Value::text("a foreign key beyond the inline byte limit"),
+            Value::Uuid([17; 16]),
+            Value::Null,
+            Value::Blob(vec![1, 2, 3]),
+        ] {
+            let borrowed = !matches!(value, Value::Null | Value::Blob(_));
+            let mut entity = UnifiedEntity::table_row(EntityId::new(1), "children", 1, vec![]);
+            entity.data = EntityData::Row(RowData::with_names(vec![value], columns.clone()));
+            let expected = super::reference_key(&entity, &columns, usize::MAX).unwrap();
+            let size = expected.as_ref().map_or(0, Vec::len);
+            let key = super::reference_key_bytes(&entity, &columns, size, &mut stack).unwrap();
+            assert_eq!(key.as_deref(), expected.as_deref());
+            assert_eq!(matches!(key, Some(std::borrow::Cow::Borrowed(_))), borrowed);
+            if size > 0 {
+                let error = super::reference_key_bytes(&entity, &columns, size - 1, &mut stack)
+                    .unwrap_err();
+                let bounded = super::reference_key(&entity, &columns, size - 1).unwrap_err();
+                assert_eq!(error.to_string(), bounded.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn an_earlier_orphan_is_reported_with_one_pass_over_each_table() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        runtime
+            .execute_query("CREATE TABLE parents (id INT PRIMARY KEY)")
+            .unwrap();
+        runtime.execute_query("CREATE TABLE children (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES parents (id))").unwrap();
+        let values = (1..=16).map(|id| format!("({id})")).collect::<Vec<_>>();
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO parents (id) VALUES {}",
+                values.join(", ")
+            ))
+            .unwrap();
+        let reddb_rql::ast::QueryExpr::Insert(row) =
+            reddb_rql::parser::parse("INSERT INTO children (id, parent) VALUES (1, 300)")
+                .unwrap()
+                .query
+        else {
+            panic!("expected insert")
+        };
+        runtime.import_dump_row(row, false).unwrap();
+        let report = runtime.check_imported_references().unwrap_err().to_string();
+        assert!(
+            report.contains("1 row(s) of 'children'") && report.contains("(id = 1, parent = 300)"),
+            "{report}"
+        );
+        let insert = "INSERT INTO children (id, parent) VALUES (2, 3)";
+        {
+            let _budget = crate::runtime::function_budget::Scope::enter(17, 60_000).unwrap();
+            let error = runtime.execute_query(insert).expect_err("existing orphan");
+            assert!(
+                error.to_string().contains("foreign key violation"),
+                "{error}"
+            );
+        }
+        runtime
+            .execute_query("INSERT INTO parents (id) VALUES (300)")
+            .unwrap();
+        runtime.execute_query(insert).unwrap();
+        runtime.check_imported_references().unwrap();
+    }
 
     #[test]
     fn tenancy_starts_at_the_referenced_table() {

@@ -75,11 +75,11 @@ function collectionMeta(row) {
   }
 }
 
-function sqlIdentifierPath(value) {
+export function sqlIdentifierPath(value) {
   return String(value).split('.').map(sqlIdentifier).join('.')
 }
 
-function sqlIdentifier(value) {
+export function sqlIdentifier(value) {
   const ident = String(value)
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(ident)) {
     throw new RedDBError(

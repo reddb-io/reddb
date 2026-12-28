@@ -13,8 +13,8 @@ Prometheus request and response shapes stay at the adapter boundary.
 | Endpoint | Supported v0 shape |
 |----------|--------------------|
 | `POST /api/v1/write` | Prometheus `remote_write` snappy protobuf samples for counters and gauges. |
-| `GET /api/v1/query` | Instant selectors such as `metric_name`, `metric_name{label="value"}`, and counter functions `rate(metric[window])`, `irate(metric[window])`, `increase(metric[window])`. |
-| `GET /api/v1/query_range` | Range selectors and the same counter functions with `start`, `end`, and `step`. |
+| `GET /api/v1/query` | Instant selectors such as `metric_name`, `metric_name{label="value"}`, window functions such as `avg_over_time(metric[window])`, and counter functions `rate(metric[window])`, `irate(metric[window])`, `increase(metric[window])`. |
+| `GET /api/v1/query_range` | Range selectors and the same window and counter functions with `start`, `end`, and `step`. |
 
 On a replicated primary, `remote_write` uses the same configured commit
 policy as SQL. A missed replica acknowledgement returns HTTP `504` with
@@ -26,6 +26,20 @@ requests are separate batches. Receipts for collections with raw retention
 live through the retention horizon of the accepted samples. A receipt from a
 previous replication term still prevents a duplicate write. Its old commit
 position alone cannot establish a new-term acknowledgement.
+
+`avg_over_time`, `min_over_time`, `max_over_time`, `count_over_time`, and
+`sum_over_time` operate per label set on raw samples in
+`(evaluation_time - window, evaluation_time]`. Each sample has equal weight.
+Results preserve labels except `__name__`. Stale markers are ignored and
+empty windows produce no point, even for `count_over_time`. Without an explicit
+`time`, an instant window ends at the latest matching sample timestamp.
+
+Range queries share a budget of 50 million sample visits across all windows,
+series and expressions. Overlapping windows count each repeated visit. Empty
+windows and `count_over_time` cost one visit. `irate` costs at most two visits.
+If a query exceeds the budget, increase the step or narrow the label selector.
+Missing labels compare as empty strings. Vector and matrix timestamps use
+decimal seconds with up to nine fractional digits.
 
 Counter functions use strict v0 window semantics. RedDB evaluates only samples
 inside `[evaluation_time - window, evaluation_time]`; if fewer than two samples
@@ -59,8 +73,9 @@ materializes rollup samples into internal collections while preserving the
 original label set. `POST /retention/apply` removes expired raw samples from
 the metrics collection according to `RETENTION` and leaves rollup data in place.
 The server doesn't do this by itself, so call it regularly.
-`query_range` reads the coarsest rollup tier whose target resolution is less
-than or equal to the requested `step`; otherwise it reads raw samples.
+For plain selectors, `query_range` reads the coarsest rollup tier whose
+target resolution is less than or equal to the requested `step`. If no tier
+qualifies, it reads raw samples.
 
 Metrics tenant and namespace are internal series identity dimensions, not
 ordinary Prometheus labels. HTTP callers can provide `X-RedDB-Tenant` and

@@ -36,7 +36,7 @@ pub(super) fn build_patch_operations_from_materialized_assignments(
         operations.push(PatchEntityOperation {
             op: PatchEntityOperationType::Set,
             path: update_patch_path_for_entity(entity, column),
-            value: Some(value.to_json()),
+            value: Some(value.to_stored_json()),
         });
     }
 
@@ -44,7 +44,7 @@ pub(super) fn build_patch_operations_from_materialized_assignments(
         operations.push(PatchEntityOperation {
             op: PatchEntityOperationType::Set,
             path: update_patch_path_for_entity(entity, &column),
-            value: Some(value.to_json()),
+            value: Some(value.to_stored_json()),
         });
     }
 
@@ -282,6 +282,35 @@ pub(super) fn build_returning_result(
         records,
         stats: Default::default(),
         pre_serialized_json: None,
+    }
+}
+
+/// The rows that `ON CONFLICT DO UPDATE` changed, as the update returned them.
+#[derive(Default)]
+pub(super) struct ChangedConflicts {
+    columns: Vec<String>,
+    records: Vec<UnifiedRecord>,
+}
+
+impl ChangedConflicts {
+    pub(super) fn add(&mut self, updated: UnifiedResult) {
+        add_columns(&mut self.columns, updated.columns);
+        self.records.extend(updated.records);
+    }
+
+    /// Put these rows before the inserted ones. `RETURNING *` names the
+    /// columns of the inserted rows only, so it takes the names from here too.
+    pub(super) fn put_before(self, inserted: &mut UnifiedResult) {
+        add_columns(&mut inserted.columns, self.columns);
+        inserted.records.splice(0..0, self.records);
+    }
+}
+
+fn add_columns(columns: &mut Vec<String>, more: Vec<String>) {
+    for column in more {
+        if !columns.contains(&column) {
+            columns.push(column);
+        }
     }
 }
 
