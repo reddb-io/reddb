@@ -2352,7 +2352,7 @@ mod impl_timeseries;
 mod table_projection;
 pub(crate) use impl_timeseries::{
     intern_timeseries_series, load_timeseries_series_tags_map, resolve_timeseries_series_tags,
-    TimeseriesBatchInterner, TimeseriesSeriesCache,
+    TimeseriesBatchInterner, TimeseriesSeriesCache, TimeseriesTagCache,
 };
 #[cfg(test)]
 mod failed_write_tests;
