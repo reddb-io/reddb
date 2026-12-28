@@ -198,6 +198,8 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
                         | "SPLIT_PART"
                         | "EMBED"
                         | "JSON_BUILD_OBJECT"
+                        | "JSON_BUILD_ARRAY"
+                        | "JSONB_TYPEOF"
                         | "JSON_EXTRACT_PATH_TEXT"
                         | "JSONB_EXTRACT_PATH_TEXT"
                 ) || (args.len() > 1 && name.eq_ignore_ascii_case("ROUND"))

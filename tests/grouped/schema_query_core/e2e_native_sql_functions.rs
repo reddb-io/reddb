@@ -358,6 +358,31 @@ fn json_keys_and_path_types_are_checked_before_mutations() {
 }
 
 #[test]
+fn json_array_projection_keeps_nested_lengths_and_types() {
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE nested (id INTEGER, p TEXT)");
+    exec(&rt, "INSERT INTO nested (id,p) VALUES (1,'[]'),(2,'[1]')");
+    let rows = exec(
+        &rt,
+        "SELECT DISTINCT JSON_BUILD_ARRAY(JSON_ARRAY_LENGTH(p)) AS v FROM nested",
+    );
+    let mut arrays: Vec<_> = rows
+        .result
+        .records
+        .iter()
+        .map(|r| {
+            let Some(Value::Json(bytes)) = r.get("v") else {
+                panic!("expected array")
+            };
+            bytes.as_slice()
+        })
+        .collect();
+    arrays.sort();
+    assert_eq!(arrays, [b"[0]".as_slice(), b"[1]".as_slice()]);
+    assert_eq!(scalar(&rt, "SELECT JSONB_TYPEOF(JSON_BUILD_ARRAY(JSON_ARRAY_LENGTH(p))) AS value FROM nested WHERE id=1"), Value::text("array"));
+}
+
+#[test]
 fn document_json_paths_keep_numbers_distinct_from_tagged_objects() {
     let rt = runtime();
     exec(&rt, "CREATE DOCUMENT docs");
@@ -370,6 +395,18 @@ fn document_json_paths_keep_numbers_distinct_from_tagged_objects() {
     };
     let text = std::str::from_utf8(&wire).unwrap();
     assert_eq!(text.matches("$decimal").count(), 2, "{text}");
+    for input in [
+        "CAST(body AS JSONB)",
+        "COALESCE(body,body)",
+        "CASE WHEN body IS NOT NULL THEN body ELSE NULL END",
+    ] {
+        let expr = format!("JSON_EXTRACT_PATH_TEXT({input},'n')");
+        let sql = format!("SELECT {expr} AS value FROM docs WHERE {expr}='18446744073709551615'");
+        assert_eq!(scalar(&rt, &sql), Value::text("18446744073709551615"));
+        let sql =
+            format!("SELECT JSONB_EXTRACT_PATH_TEXT({input},'n','$decimal') AS value FROM docs");
+        assert_eq!(scalar(&rt, &sql), Value::Null);
+    }
     for path in ["'n'", "'a','0'", "'obj','$decimal'"] {
         let expr = format!("JSON_EXTRACT_PATH_TEXT(body,{path})");
         let sql = format!("SELECT {expr} AS value FROM docs WHERE {expr} = '18446744073709551615'");

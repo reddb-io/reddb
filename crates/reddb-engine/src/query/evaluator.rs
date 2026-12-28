@@ -919,6 +919,38 @@ fn eval_cast(
     })
 }
 
+struct DocumentInputRow<'a> {
+    row: &'a dyn Row,
+    source: &'a crate::query::unified::UnifiedRecord,
+}
+
+impl Row for DocumentInputRow<'_> {
+    fn get(&self, field: &FieldRef) -> Option<Value> {
+        self.row
+            .get(field)
+            .map(|value| super::runtime::sql_json::document_input(self.source, field, value))
+    }
+
+    fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
+        Ok(self
+            .row
+            .try_get(field)?
+            .map(|value| super::runtime::sql_json::document_input(self.source, field, value)))
+    }
+
+    fn regex_cache(&self) -> Option<&RegexCache> {
+        self.row.regex_cache()
+    }
+
+    fn evaluate_exists(
+        &self,
+        query: &reddb_rql::ast::QueryExpr,
+        parameters: &[Value],
+    ) -> Result<bool, EvalError> {
+        self.row.evaluate_exists(query, parameters)
+    }
+}
+
 fn eval_function(
     name: &str,
     args: &[Expr],
@@ -959,18 +991,23 @@ fn eval_function(
         return Ok(Value::Null);
     }
 
-    let mut arg_values: Vec<Value> = args
-        .iter()
-        .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
-        .collect::<Result<Vec<_>, _>>()?;
     let sql_name = name.to_ascii_uppercase();
+    let document_row;
+    let inputs = match row.source_record() {
+        Some(source)
+            if !source.document_numbers().is_empty()
+                && super::runtime::sql_json::takes_document_input(&sql_name) =>
+        {
+            document_row = DocumentInputRow { row, source };
+            &document_row as &dyn Row
+        }
+        _ => row,
+    };
+    let arg_values: Vec<Value> = args
+        .iter()
+        .map(|a| evaluate_with_literal_decoder(a, inputs, decode_literal))
+        .collect::<Result<Vec<_>, _>>()?;
     if reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
-        super::runtime::sql_json::prepare_document_inputs(
-            &sql_name,
-            row.source_record(),
-            args,
-            &mut arg_values,
-        );
         return super::runtime::sql_json::evaluate(&sql_name, &arg_values).ok_or_else(|| {
             EvalError::UnknownFunction {
                 name: name.into(),

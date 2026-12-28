@@ -5,48 +5,46 @@ use crate::json::Value as Json;
 use reddb_rql::limits::JSON_LITERAL_MAX_DEPTH;
 use reddb_types::{value_compare::partial_compare_values, Value};
 
-pub(in crate::query) fn prepare_document_inputs(
-    name: &str,
-    source: Option<&crate::query::unified::UnifiedRecord>,
-    args: &[reddb_rql::ast::Expr],
-    values: &mut [Value],
-) {
-    use reddb_rql::ast::{Expr, FieldRef};
-    if !matches!(
+pub(in crate::query) fn takes_document_input(name: &str) -> bool {
+    matches!(
         name,
         "JSON_EXTRACT_PATH_TEXT"
             | "JSONB_EXTRACT_PATH_TEXT"
             | "JSON_BUILD_ARRAY"
             | "JSON_BUILD_OBJECT"
-    ) {
-        return;
-    }
-    let Some(source) = source else { return };
+    )
+}
+
+pub(in crate::query) fn document_input(
+    source: &crate::query::unified::UnifiedRecord,
+    field: &reddb_rql::ast::FieldRef,
+    mut value: Value,
+) -> Value {
+    use reddb_rql::ast::FieldRef;
     let numbers = source.document_numbers();
-    if numbers.is_empty() {
-        return;
+    if numbers.is_empty()
+        || !matches!(field, FieldRef::TableColumn { column, .. } if column == "body")
+        || source.get("body") != Some(&value)
+    {
+        return value;
     }
-    for (arg, value) in args.iter().zip(values) {
-        if !matches!(arg, Expr::Column { field: FieldRef::TableColumn { column, .. }, .. } if column == "body")
-            || source.get("body") != Some(&*value)
-        {
-            continue;
-        }
-        let Value::Json(bytes) = value else { continue };
-        let Ok(Json::Object(mut fields)) = crate::json::from_slice(bytes) else {
-            continue;
-        };
-        for (key, number) in numbers {
-            if let Some(field) = fields.get_mut(key.as_str()) {
-                if *field == number.to_json() {
-                    *field = number.to_stored_json();
-                }
+    let Value::Json(bytes) = &mut value else {
+        return value;
+    };
+    let Ok(Json::Object(mut fields)) = crate::json::from_slice(bytes) else {
+        return value;
+    };
+    for (key, number) in numbers {
+        if let Some(field) = fields.get_mut(key.as_str()) {
+            if *field == number.to_json() {
+                *field = number.to_stored_json();
             }
         }
-        if let Ok(stored) = crate::json::to_vec(&Json::Object(fields)) {
-            *bytes = stored;
-        }
     }
+    if let Ok(stored) = crate::json::to_vec(&Json::Object(fields)) {
+        *bytes = stored;
+    }
+    value
 }
 
 pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {

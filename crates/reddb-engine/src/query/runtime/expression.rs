@@ -113,13 +113,14 @@ pub fn try_evaluate_runtime_expr_with_host<H: FallibleRuntimeExpressionHost>(
     host: &H,
     expression: &Expr,
 ) -> Result<Option<Value>, H::Error> {
-    evaluate_runtime_expr_at_depth(host, expression, 0)
+    evaluate_runtime_expr_at_depth(host, expression, 0, false)
 }
 
 fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
     host: &H,
     expr: &Expr,
     depth: u32,
+    document_input: bool,
 ) -> Result<Option<Value>, H::Error> {
     if depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
         return host.unevaluated(false, format_args!("the expression is nested too deeply"));
@@ -132,12 +133,20 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             }
         };
     }
-    let evaluate = |expression: &Expr| evaluate_runtime_expr_at_depth(host, expression, depth + 1);
+    let evaluate = |expression: &Expr| {
+        evaluate_runtime_expr_at_depth(host, expression, depth + 1, document_input)
+    };
     match expr {
         Expr::Literal { value, .. } => host.secret_query_input(value.clone()),
         Expr::Column { field, .. } => {
             let value = resolved!(host.resolve_field(field)?);
-            host.secret_query_input(value)
+            let value = resolved!(host.secret_query_input(value)?);
+            if document_input {
+                if let Some(source) = host.source_record() {
+                    return Ok(Some(super::sql_json::document_input(source, field, value)));
+                }
+            }
+            Ok(Some(value))
         }
         Expr::Parameter { .. } => host.unevaluated(false, format_args!("a parameter has no value")),
         Expr::UnaryOp { op, operand, .. } => {
@@ -233,20 +242,18 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                 };
             }
             let mut values = Vec::with_capacity(args.len());
+            let as_document = document_input || super::sql_json::takes_document_input(&upper);
             for argument in args {
-                values.push(evaluate(argument)?.unwrap_or(Value::Null));
+                values.push(
+                    evaluate_runtime_expr_at_depth(host, argument, depth + 1, as_document)?
+                        .unwrap_or(Value::Null),
+                );
             }
             let types: Vec<_> = values.iter().map(Value::data_type).collect();
             // Before the call, because some of these change something.
             if reddb_rql::known_functions::has_wrong_argument(&upper, &types) {
                 host.unevaluated(true, format_args!("{upper} of {types:?}"))?;
             }
-            super::sql_json::prepare_document_inputs(
-                &upper,
-                host.source_record(),
-                args,
-                &mut values,
-            );
             let value = host.evaluate_function(&upper, &values)?;
             let failed = match &value {
                 None => true,
