@@ -103,7 +103,7 @@ fn is_json_function(expression: &Expr) -> bool {
     )
 }
 
-pub(super) fn contains_json_function(expression: &Expr) -> bool {
+pub(in crate::query) fn contains_json_function(expression: &Expr) -> bool {
     let mut found = false;
     crate::query::parameters::visit_expr(expression, &mut |part| {
         found = found || is_json_function(part);

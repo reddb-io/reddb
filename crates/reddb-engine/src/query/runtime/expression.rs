@@ -264,6 +264,16 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                     Some(value) => cast_or_unevaluated(host, &value, target),
                 };
             }
+            if upper == "COALESCE" && super::filter::contains_json_function(expr) {
+                for argument in args {
+                    if let Some(value) = evaluate(argument)? {
+                        if !value.is_null() {
+                            return Ok(Some(value));
+                        }
+                    }
+                }
+                return Ok(Some(Value::Null));
+            }
             let mut values = Vec::with_capacity(args.len());
             let as_document = document_input || super::sql_json::takes_document_input(&upper);
             for argument in args {

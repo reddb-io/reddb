@@ -1007,7 +1007,7 @@ fn eval_function(
         .iter()
         .map(|a| evaluate_with_literal_decoder(a, inputs, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
-    if reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
+    if sql_name == "JSON_TYPEOF" || reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
         return super::runtime::sql_json::evaluate(&sql_name, &arg_values).ok_or_else(|| {
             EvalError::UnknownFunction {
                 name: name.into(),
@@ -1706,8 +1706,32 @@ fn eval_between(
     let v = evaluate_with_literal_decoder(target, row, decode_literal)?;
     let lo = evaluate_with_literal_decoder(low, row, decode_literal)?;
     let hi = evaluate_with_literal_decoder(high, row, decode_literal)?;
-    if v.is_null() || lo.is_null() || hi.is_null() {
+    if v.is_null() || (lo.is_null() && hi.is_null()) {
         return Ok(Value::Null);
+    }
+    if lo.is_null() || hi.is_null() {
+        if ![target, low, high]
+            .into_iter()
+            .any(super::runtime::filter::contains_json_function)
+        {
+            return Ok(Value::Null);
+        }
+        let (bound, op, outside) = if lo.is_null() {
+            (hi, BinOp::Le, std::cmp::Ordering::Greater)
+        } else {
+            (lo, BinOp::Ge, std::cmp::Ordering::Less)
+        };
+        let bound = text_beside_number(&v, bound);
+        let order = compare_values(&v, &bound).ok_or(EvalError::OperatorMismatch {
+            op,
+            lhs: v.data_type(),
+            rhs: bound.data_type(),
+        })?;
+        return Ok(if order == outside {
+            Value::Boolean(negated)
+        } else {
+            Value::Null
+        });
     }
     let lo = text_beside_number(&v, lo);
     let hi = text_beside_number(&v, hi);

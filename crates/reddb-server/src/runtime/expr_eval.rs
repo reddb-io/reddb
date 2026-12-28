@@ -455,6 +455,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                     "JSON_BUILD_OBJECT requires non-null scalar keys and valid JSON values"
                 }
                 "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT" => {
+                    self.wrong_type.set(
+                        args.iter()
+                            .skip(1)
+                            .all(|value| value.is_null() || value.as_text().is_some()),
+                    );
                     "JSON path extraction requires a JSON value and text path segments"
                 }
                 _ => return Ok(result),

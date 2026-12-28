@@ -96,7 +96,7 @@ pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
             }
             Some(json_text_at_path(&value_to_json(input)?, path))
         }
-        ("JSONB_TYPEOF", [input]) => json_typeof(input),
+        ("JSON_TYPEOF" | "JSONB_TYPEOF", [input]) => json_typeof(input),
         ("__SQL_JSONB_TEXT", [input]) => Some(Value::text(render_jsonb(&value_to_json(input)?))),
         ("JSONB_SET", [input, Value::Array(path), replacement, options @ ..]) => {
             let create = match options {

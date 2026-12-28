@@ -919,6 +919,110 @@ fn every_catalog_function_has_a_public_sql_contract() {
 }
 
 #[test]
+fn json_ranges_use_the_decisive_bound_in_reads_and_writes() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE TABLE bounds_t (id INTEGER, p TEXT, flag BOOLEAN)",
+    );
+    exec(
+        &rt,
+        r#"INSERT INTO bounds_t (id,p,flag) VALUES (1,'["a"]',FALSE),(2,'["c"]',FALSE),(3,'[]',FALSE)"#,
+    );
+    let target = "JSON_EXTRACT_PATH_TEXT(p,'0')";
+    let missing = "JSON_EXTRACT_PATH_TEXT(p,'9')";
+    for (bounds, id) in [
+        (format!("'b' AND {missing}"), 1),
+        (format!("{missing} AND 'b'"), 2),
+    ] {
+        let predicate = format!("{target} NOT BETWEEN {bounds}");
+        let read = format!("SELECT id AS value FROM bounds_t WHERE {predicate}");
+        assert_eq!(scalar(&rt, &read), Value::Integer(id));
+        let projected = format!("SELECT ({predicate}) AS value FROM bounds_t WHERE id={id}");
+        assert_eq!(scalar(&rt, &projected), Value::Boolean(true));
+        let unknown = format!("SELECT id FROM bounds_t WHERE ({predicate}) IS NULL");
+        assert_eq!(exec(&rt, &unknown).result.records.len(), 2);
+        let write = format!("UPDATE bounds_t SET flag=TRUE WHERE {predicate}");
+        assert_eq!(exec(&rt, &write).affected_rows, 1);
+        let remove = format!("DELETE FROM bounds_t WHERE ({predicate}) IS NULL AND id={id}");
+        assert_eq!(exec(&rt, &remove).affected_rows, 0);
+    }
+    let check = format!(
+        "SELECT ({missing} NOT BETWEEN 'a' AND JSON_TYPEOF(p)) AS value FROM bounds_t WHERE id=1"
+    );
+    assert_eq!(scalar(&rt, &check), Value::Null);
+    let remove = format!("DELETE FROM bounds_t WHERE {target} NOT BETWEEN 'b' AND {missing}");
+    assert_eq!(exec(&rt, &remove).affected_rows, 1);
+    assert_eq!(
+        scalar(&rt, "SELECT id AS value FROM bounds_t WHERE flag=TRUE"),
+        Value::Integer(2)
+    );
+}
+
+#[test]
+fn json_coalesce_skips_unneeded_object_keys_and_checks_required_ones() {
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE choices (v TEXT, tagname TEXT)");
+    exec(&rt, "INSERT INTO choices (v,tagname) VALUES ('kept',NULL)");
+    let fallback = "JSON_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT(tagname,1),'x')";
+    exec(&rt, &format!("UPDATE choices SET v=COALESCE(v,{fallback})"));
+    assert!(rt
+        .execute_query(&format!("UPDATE choices SET v=COALESCE(NULL,{fallback})"))
+        .is_err());
+    assert_eq!(
+        scalar(&rt, "SELECT v AS value FROM choices"),
+        Value::text("kept")
+    );
+}
+
+#[test]
+fn mixed_document_fields_do_not_abort_valid_json_path_filters() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT mixed_items");
+    for doc in [
+        r#"{"id":1,"items":[1]}"#,
+        r#"{"id":2,"items":1}"#,
+        r#"{"id":3,"items":"other"}"#,
+        r#"{"id":4,"items":null}"#,
+    ] {
+        exec(
+            &rt,
+            &format!("INSERT INTO mixed_items DOCUMENT VALUES ({doc})"),
+        );
+    }
+    let predicate = "JSON_EXTRACT_PATH_TEXT(body.items,'0')='1'";
+    assert_eq!(
+        exec(
+            &rt,
+            &format!("SELECT id FROM mixed_items WHERE {predicate}")
+        )
+        .result
+        .records
+        .len(),
+        1
+    );
+    assert!(rt
+        .execute_query("DELETE FROM mixed_items WHERE JSON_EXTRACT_PATH_TEXT(body.items,0) IS NULL")
+        .is_err());
+    assert_eq!(
+        exec(
+            &rt,
+            &format!("DELETE FROM mixed_items WHERE NOT ({predicate})")
+        )
+        .affected_rows,
+        0
+    );
+    assert_eq!(
+        exec(&rt, &format!("DELETE FROM mixed_items WHERE {predicate}")).affected_rows,
+        1
+    );
+    assert_eq!(
+        exec(&rt, "SELECT id FROM mixed_items").result.records.len(),
+        3
+    );
+}
+
+#[test]
 fn missing_json_paths_stay_unknown_in_negated_ranges_and_assignments() {
     let rt = runtime();
     exec(&rt, "CREATE TABLE t (id INTEGER, p TEXT, flag BOOLEAN)");
