@@ -247,7 +247,8 @@ fn receipt_replay_preserves_a_legacy_sum_after_a_late_raw_write() {
     };
     point.timestamp_ns += 1_000_000;
     point.value = 8.0;
-    rt.insert_metrics_samples("sre", vec![late.clone()])
+    let contract = rt.db().collection_contract("sre").expect("contract");
+    rt.insert_metrics_samples(&contract, vec![late.clone()])
         .expect("insert before rollup refresh");
     rt.checkpoint().expect("save before refresh");
     drop(rt);
@@ -267,6 +268,479 @@ fn receipt_replay_preserves_a_legacy_sum_after_a_late_raw_write() {
     rt.apply_retention_policy().expect("expire late point");
     assert!(values(&rt, "sre").is_empty());
     assert_eq!(values(&rt, SUMS), expected);
+}
+
+#[test]
+fn retention_before_retry_distinguishes_a_closed_hour_from_an_unswept_hour() {
+    for (closed, answer) in [(false, 11.0), (true, 3.0)] {
+        let dir = tempfile::tempdir().expect("dir");
+        let rt = open(&dir);
+        let start = hour(6);
+        create(&rt, "sum");
+        write(&rt, "a", &[(start, 3.0)]);
+        let mut late = rows(&rt, "sre").pop().expect("original sample");
+        if closed {
+            rt.db().store().delete("sre", late.id).expect("old sweep");
+        }
+        rt.checkpoint().expect("save original hour");
+        drop(rt);
+
+        let rt = open(&dir);
+        late.id = EntityId::new(0);
+        let EntityData::TimeSeries(point) = &mut late.data else {
+            panic!("expected a sample")
+        };
+        point.timestamp_ns += 1_000_000;
+        point.value = 8.0;
+        let contract = rt.db().collection_contract("sre").expect("contract");
+        let batch = std::slice::from_ref(&late);
+        rt.insert_metrics_samples(&contract, vec![late.clone()])
+            .expect("commit before refresh");
+        rt.checkpoint().expect("save before refresh");
+        drop(rt);
+
+        let rt = open(&dir);
+        rt.apply_retention_policy().expect("sweep before replay");
+        assert!(values(&rt, "sre").is_empty());
+        let expected = [(start, "a".into(), answer)];
+        assert_eq!(values(&rt, SUMS), expected, "closed={closed}");
+        let tiers = rt.changed_metrics(&contract, batch, true).expect("retry");
+        rt.refresh_metrics("sre", tiers, 0).expect("refresh");
+        rt.apply_retention_policy().expect("sweep again");
+        assert_eq!(values(&rt, SUMS), expected);
+    }
+}
+
+#[test]
+fn replay_of_an_unswept_hour_does_not_close_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = open(&dir);
+    let start = hour(6);
+    create(&rt, "sum");
+    write(&rt, "a", &[(start, 3.0)]);
+    rt.checkpoint().expect("save");
+    drop(rt);
+    let rt = open(&dir);
+    let contract = rt.db().collection_contract("sre").expect("contract");
+    let batch = rows(&rt, "sre");
+    let tiers = rt.changed_metrics(&contract, &batch, true).expect("retry");
+    rt.refresh_metrics("sre", tiers, 0).expect("replay");
+    write(&rt, "a", &[(start + 1, 8.0)]);
+    assert_eq!(values(&rt, SUMS), [(start, "a".into(), 11.0)]);
+    rt.apply_retention_policy().expect("sweep");
+    assert_eq!(values(&rt, SUMS), [(start, "a".into(), 11.0)]);
+}
+
+#[test]
+fn an_empty_metrics_reset_is_durable_and_never_reuses_a_generation() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = open(&dir);
+    rt.execute_query("CREATE METRICS sre")
+        .expect("create without tiers");
+    for expected in [1, 2] {
+        rt.execute_query("TRUNCATE METRICS sre")
+            .expect("empty reset");
+        assert_eq!(
+            crate::runtime::metrics_sums::generation(&rt.db().store(), "sre").unwrap(),
+            expected,
+        );
+    }
+    rt.checkpoint().expect("checkpoint");
+    drop(rt);
+    let rt = open(&dir);
+    assert_eq!(
+        crate::runtime::metrics_sums::generation(&rt.db().store(), "sre").unwrap(),
+        2,
+    );
+}
+
+#[test]
+fn truncate_metrics_invalidates_the_prometheus_remote_write_receipt() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = RedDBRuntime::with_options(
+        RedDBOptions::persistent(dir.path().join("metrics.rdb"))
+            .with_replication(crate::replication::ReplicationConfig::primary()),
+    )
+    .expect("primary");
+    rt.execute_query("CREATE METRICS sre").expect("create");
+    let server = RedDBServer::new(rt.clone());
+    let request = PromWriteRequest {
+        timeseries: vec![PromTimeSeries {
+            labels: vec![PromLabel {
+                name: "__name__".into(),
+                value: "requests".into(),
+            }],
+            samples: vec![PromSample {
+                timestamp: hour(1),
+                value: 3.0,
+            }],
+            histograms: Vec::new(),
+        }],
+    };
+    let body = snap::raw::Encoder::new()
+        .compress_vec(&request.encode_to_vec())
+        .expect("compress");
+    let send = || {
+        let response = server.route(HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/write".into(),
+            query: BTreeMap::from([("collection".into(), "sre".into())]),
+            headers: BTreeMap::from([
+                ("content-encoding".into(), "snappy".into()),
+                ("content-type".into(), "application/x-protobuf".into()),
+                ("x-prometheus-remote-write-version".into(), "0.1.0".into()),
+            ]),
+            body: body.clone(),
+        });
+        assert_eq!(
+            response.status,
+            204,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(rows(&rt, "sre").len(), 1);
+        rt.primary_logical_head_lsn()
+    };
+
+    let created = rt.primary_logical_head_lsn();
+    let original = send();
+    assert!(original > created);
+    assert_eq!(send(), original);
+
+    rt.execute_query("TRUNCATE METRICS sre").expect("truncate");
+    assert!(rows(&rt, "sre").is_empty());
+    let truncated = rt.primary_logical_head_lsn();
+    let rewritten = send();
+    assert!(rewritten > truncated);
+    assert_eq!(send(), rewritten);
+}
+
+#[test]
+fn recreating_or_truncating_metrics_does_not_inherit_an_old_series() {
+    for ddl in [
+        "DROP METRICS sre",
+        "DROP COLLECTION sre",
+        "TRUNCATE METRICS sre",
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let rt = open(&dir);
+        let start = hour(6);
+        create(&rt, "sum");
+        write(&rt, "a", &[(start, 3.0)]);
+        rt.apply_retention_policy().expect("expire original");
+        rt.checkpoint().expect("save old sums");
+        rt.execute_query(ddl).expect("remove old data");
+        if ddl.starts_with("DROP") {
+            create(&rt, "sum");
+        }
+        rt.checkpoint().expect("save new collection");
+        drop(rt);
+        let rt = open(&dir);
+        write(&rt, "b", &[(start, 8.0)]);
+        rt.checkpoint().expect("save new series");
+        drop(rt);
+        let rt = open(&dir);
+        let store = rt.db().store();
+        let contract = rt.db().collection_contract("sre").expect("contract");
+        let range = PromQueryRange {
+            start_ns: 0,
+            end_ns: u64::MAX,
+            step_ns: HOUR as u64 * 1_000_000,
+        };
+        let sources = metrics_range_sources(&store, &contract, range).expect("range sources");
+        assert_ne!(sources[0].collection, "sre", "expected a rollup");
+        assert_eq!(
+            values(&rt, &sources[0].collection),
+            [(start, "b".into(), 8.0)],
+            "{ddl}"
+        );
+        assert_eq!(
+            values(&rt, SUMS),
+            [(start, "a".into(), 3.0)],
+            "old tier stays intact"
+        );
+    }
+}
+
+#[test]
+fn legacy_average_without_a_weight_is_preserved_before_destructive_expiry() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = open(&dir);
+    create(&rt, "avg");
+    let start = hour(6);
+    write(&rt, "a", &[(start, 3.0), (start + 1, 8.0)]);
+    let store = rt.db().store();
+    let first = rows(&rt, "sre")
+        .into_iter()
+        .find(|row| matches!(&row.data, EntityData::TimeSeries(p) if p.value == 3.0))
+        .expect("expired sample");
+    store.delete("sre", first.id).expect("legacy sweep");
+    let mut sum = rows(&rt, SUMS).pop().expect("summary");
+    store.delete(SUMS, sum.id).expect("remove new summary");
+    let EntityData::TimeSeries(point) = &mut sum.data else {
+        panic!("expected summary")
+    };
+    point.fields.clear();
+    point.value = 3.0;
+    sum.id = EntityId::new(0);
+    store.insert_auto(SUMS, sum).expect("legacy average");
+    drop(store);
+    write(&rt, "b", &[(start, 4.0)]);
+    rt.checkpoint().expect("save old format");
+    drop(rt);
+    let rt = open(&dir);
+    let err = rt.apply_retention_policy().expect_err("unknown weight");
+    assert!(err.to_string().contains("legacy rollup"), "{err}");
+    assert_eq!(
+        values(&rt, SUMS),
+        [(start, "a".into(), 3.0), (start, "b".into(), 4.0)]
+    );
+    assert_eq!(values(&rt, "sre"), [(start + 1, "a".into(), 8.0)]);
+}
+
+#[test]
+fn cold_discovery_migrates_unexpired_legacy_summaries_even_when_unchanged() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = open(&dir);
+    create(&rt, "sum");
+    let start = hour(1);
+    write(&rt, "a", &[(start, 3.0)]);
+    let store = rt.db().store();
+    let mut row = rows(&rt, SUMS).pop().expect("summary");
+    store.delete(SUMS, row.id).expect("remove tracked summary");
+    row.id = EntityId::new(0);
+    let EntityData::TimeSeries(point) = &mut row.data else {
+        panic!("expected summary")
+    };
+    point.fields.clear();
+    store.insert_auto(SUMS, row).expect("unmarked summary");
+    drop(store);
+    rt.checkpoint().expect("save");
+    drop(rt);
+    let rt = open(&dir);
+    write(&rt, "b", &[(start, 4.0)]);
+    let contract = rt.db().collection_contract("sre").expect("contract");
+    let points = rows(&rt, "sre");
+    let tiers = rt
+        .changed_metrics(&contract, &points, true)
+        .expect("prepare sweep");
+    rt.refresh_metrics("sre", tiers, (start + HOUR) as u64 * 1_000_000)
+        .expect("retire migrated sum");
+    write(&rt, "a", &[(start + 1, 8.0)]);
+    assert_eq!(
+        values(&rt, SUMS),
+        [(start, "a".into(), 3.0), (start, "b".into(), 4.0)]
+    );
+}
+
+#[test]
+fn a_write_rebuilds_other_series_if_the_derived_collection_was_reset() {
+    for ddl in ["DROP COLLECTION", "TRUNCATE COLLECTION"] {
+        let dir = tempfile::tempdir().expect("dir");
+        let rt = open(&dir);
+        rt.execute_query("CREATE METRICS sre DOWNSAMPLE 1h:raw:sum")
+            .expect("create");
+        let start = hour(1);
+        write(&rt, "a", &[(start, 3.0)]);
+        rt.checkpoint().expect("save");
+        rt.execute_query(&format!("{ddl} {SUMS}"))
+            .expect("reset tier");
+        write(&rt, "b", &[(start, 4.0)]);
+        assert_eq!(
+            values(&rt, SUMS),
+            [(start, "a".into(), 3.0), (start, "b".into(), 4.0)],
+            "{ddl}"
+        );
+    }
+}
+
+#[test]
+fn rejected_metrics_truncate_preserves_raw_points_and_rollup_generation_after_reopen() {
+    let dir = tempfile::tempdir().expect("dir");
+    let options = RedDBOptions::persistent(dir.path().join("metrics.rdb"))
+        .with_storage_profile(
+            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+        )
+        .expect("primary profile")
+        .with_replication(crate::replication::ReplicationConfig::primary())
+        .with_auto_checkpoint(0);
+    assert_rejected_reset(options, true);
+}
+
+#[test]
+fn rejected_metrics_truncate_restores_checkpointed_rows_in_bounded_storage() {
+    let dir = tempfile::tempdir().expect("dir");
+    let options = RedDBOptions::persistent(dir.path().join("metrics.rdb"))
+        .with_bounded_disk_residency(true)
+        .with_auto_checkpoint(0);
+    assert_rejected_reset(options, false);
+}
+
+fn assert_rejected_reset(options: RedDBOptions, primary: bool) {
+    let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+    assert_eq!(rt.primary_replication().is_some(), primary);
+    create(&rt, "sum");
+    let start = hour(1);
+    write(&rt, "a", &[(start, 3.0), (start + 1, 8.0)]);
+    rt.checkpoint().expect("save original points");
+    let assert_original = |runtime: &RedDBRuntime| {
+        assert_eq!(
+            values(runtime, "sre"),
+            [(start, "a".into(), 3.0), (start + 1, "a".into(), 8.0)]
+        );
+        let target =
+            metrics_rollup_collection(&runtime.db().store(), "sre", "1h").expect("active rollup");
+        assert_eq!(target, SUMS);
+        assert_eq!(values(runtime, &target), [(start, "a".into(), 11.0)]);
+    };
+    assert_original(&rt);
+    let head = rt.primary_logical_head_lsn();
+    rt.db()
+        .store()
+        .test_fail_deferred_wal_append
+        .store(true, std::sync::atomic::Ordering::Release);
+    let error = rt
+        .execute_query("TRUNCATE METRICS sre")
+        .expect_err("injected publication failure");
+    assert_original(&rt);
+    assert_eq!(rt.primary_logical_head_lsn(), head);
+    assert!(
+        error
+            .to_string()
+            .contains("injected row publication failure"),
+        "{error}"
+    );
+    drop(rt);
+    let reopened = RedDBRuntime::with_options(options).expect("reopen");
+    assert_original(&reopened);
+}
+
+#[test]
+fn a_write_after_restart_repairs_an_interrupted_unrelated_series_without_ttl() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = open(&dir);
+    rt.execute_query("CREATE METRICS sre DOWNSAMPLE 1h:raw:sum")
+        .expect("create");
+    let start = hour(1);
+    write(&rt, "a", &[(start, 3.0)]);
+    let mut raw = rows(&rt, "sre").pop().expect("sample");
+    raw.id = EntityId::new(0);
+    let EntityData::TimeSeries(point) = &mut raw.data else {
+        panic!("expected a sample")
+    };
+    point.timestamp_ns += 1_000_000;
+    point.value = 8.0;
+    let contract = rt.db().collection_contract("sre").expect("contract");
+    rt.insert_metrics_samples(&contract, vec![raw])
+        .expect("commit before refresh");
+    rt.checkpoint().expect("save");
+    drop(rt);
+    let rt = open(&dir);
+    write(&rt, "b", &[(start, 4.0)]);
+    assert_eq!(
+        values(&rt, SUMS),
+        [(start, "a".into(), 11.0), (start, "b".into(), 4.0)]
+    );
+}
+
+#[test]
+fn v11_sweep_keeps_retired_points_across_reopen_without_upgrading_the_file() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("metrics.rdb");
+    {
+        let store = crate::storage::unified::UnifiedStore::open(&path).expect("create V11");
+        store.persist().expect("persist V11");
+        assert_eq!(store.format_version(), reddb_file::STORE_VERSION_V11);
+    }
+    let start = hour(6);
+    let rt = open(&dir);
+    assert_eq!(
+        rt.db().store().format_version(),
+        reddb_file::STORE_VERSION_V11
+    );
+    create(&rt, "avg");
+    write(&rt, "a", &[(start, 1.0), (start + 1, 5.0)]);
+    rt.apply_retention_policy().expect("expire V11 samples");
+    rt.checkpoint().expect("save V11");
+    drop(rt);
+    let rt = open(&dir);
+    assert_eq!(
+        rt.db().store().format_version(),
+        reddb_file::STORE_VERSION_V11
+    );
+    write(&rt, "a", &[(start + 2, 100.0)]);
+    rt.apply_retention_policy().expect("expire late sample");
+    assert!(values(&rt, "sre").is_empty());
+    assert_eq!(values(&rt, SUMS), [(start, "a".into(), 3.0)]);
+}
+
+#[test]
+fn a_refused_late_write_does_not_replace_the_final_summary() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = open(&dir);
+    create(&rt, "sum");
+    let start = hour(6);
+    write(&rt, "a", &[(start, 3.0)]);
+    let mut late = rows(&rt, "sre").pop().expect("raw");
+    rt.db().store().delete("sre", late.id).expect("old sweep");
+    let original_id = rows(&rt, SUMS)[0].id;
+    let contract = rt.db().collection_contract("sre").expect("contract");
+    late.id = EntityId::new(0);
+    rt.write_gate().set_read_only(true);
+    assert!(rt.insert_metrics_samples(&contract, vec![late]).is_err());
+    rt.write_gate().set_read_only(false);
+    assert!(values(&rt, "sre").is_empty());
+    assert_eq!(values(&rt, SUMS), [(start, "a".into(), 3.0)]);
+    assert_eq!(rows(&rt, SUMS)[0].id, original_id);
+}
+
+#[test]
+fn v11_average_metadata_still_counts_after_a_codec_upgrade() {
+    use crate::storage::{Metadata, MetadataValue};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = open(&dir);
+    create(&rt, "avg");
+    let start = hour(1);
+    write(&rt, "a", &[(start + 2, 12.0)]);
+    let store = rt.db().store();
+    assert!(store.format_version() >= reddb_file::STORE_VERSION_V12);
+    let mut summary = rows(&rt, SUMS).pop().expect("summary");
+    store.delete(SUMS, summary.id).expect("replace summary");
+    summary.id = EntityId::new(0);
+    let EntityData::TimeSeries(point) = &mut summary.data else {
+        panic!("expected summary")
+    };
+    point.fields.clear();
+    point.value = 6.0;
+    let mut meta = Metadata::new();
+    meta.set(
+        "retired_before",
+        MetadataValue::Timestamp((start + 2) as u64 * 1_000_000),
+    );
+    meta.set("retired_count", MetadataValue::Int(2));
+    meta.set("retired_value", MetadataValue::Float(6.0));
+    store
+        .insert_auto_with_metadata(SUMS, summary, Some(meta))
+        .expect("V11 representation");
+    drop(store);
+    rt.checkpoint().expect("save");
+    drop(rt);
+    let rt = open(&dir);
+    write(&rt, "a", &[(start + 3, 22.0)]);
+    assert_eq!(values(&rt, SUMS), [(start, "a".into(), 10.0)]);
+}
+
+#[test]
+fn invalid_tiers_are_rejected_before_creating_storage() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    for spec in ["0s:raw:avg", "1h:raw:sum, 1h:raw:avg"] {
+        let sql = format!("CREATE METRICS sre RETENTION 3 h DOWNSAMPLE {spec}");
+        assert!(rt.execute_query(&sql).is_err(), "{spec}");
+        assert!(rt.db().store().get_collection("sre").is_none(), "{spec}");
+        assert!(rt.db().collection_contract("sre").is_none(), "{spec}");
+    }
+    create(&rt, "sum");
 }
 
 #[test]

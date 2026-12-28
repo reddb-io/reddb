@@ -751,6 +751,11 @@ impl RedDBServer {
         let policy = self.runtime.validated_request_commit_policy(None)?;
         let collection = resolve_metrics_collection(&self.runtime, query)?;
         self.authorize_metrics_write_collection(caller.as_ref(), &scope, &collection)?;
+        let store = self.runtime.db().store();
+        let lock = store
+            .get_collection(&collection)
+            .ok_or_else(|| RedDBError::NotFound(collection.clone()))?
+            .row_constraint_lock();
         let contract = self
             .runtime
             .db()
@@ -784,21 +789,34 @@ impl RedDBServer {
         let decoded = decompress_remote_write(&body)?;
         self.runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        let store = self.runtime.db().store();
-        let lock = store
-            .get_collection(&collection)
-            .ok_or_else(|| RedDBError::NotFound(collection.clone()))?
-            .row_constraint_lock();
         let held = lock.lock();
+        if !self
+            .runtime
+            .db()
+            .store()
+            .get_collection(&collection)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(&lock, &current.row_constraint_lock()))
+        {
+            return Err(RedDBError::NotFound(collection));
+        }
         let publication = self
             .runtime
             .primary_replication()
             .is_some()
             .then(|| store.vault_publication_lock.lock());
         let replication_lsn = self.runtime.next_logical_transaction_lsn()?;
-        let receipt_key = replication_lsn.map(|_| {
-            prometheus_receipt_key(&collection, contract.created_at_unix_ms, &scope, &decoded)
-        });
+        let receipt_key = if replication_lsn.is_some() {
+            let generation = crate::runtime::metrics_sums::generation(&store, &collection)?;
+            Some(prometheus_receipt_key(
+                &collection,
+                contract.created_at_unix_ms,
+                generation,
+                &scope,
+                &decoded,
+            ))
+        } else {
+            None
+        };
         if let Some(key) = &receipt_key {
             if let Some(receipt) = lookup_receipt_by_digest(&self.runtime, key, unix_time_ms())? {
                 let bookmark = std::str::from_utf8(&receipt.body)
@@ -859,7 +877,7 @@ impl RedDBServer {
                 let transaction = BatchTransaction::begin(&self.runtime)?;
                 self.runtime.with_deferred_store_wal_if_transaction(|| {
                     self.runtime
-                        .insert_metrics_samples(&collection, batch.entities)?;
+                        .insert_prepared_metrics_samples(&collection, batch.entities)?;
                     let receipt = crate::replication::CausalBookmark::new(
                         self.runtime.current_replication_term(),
                         lsn,
@@ -895,7 +913,7 @@ impl RedDBServer {
                 commit_lsn = lsn;
             } else {
                 self.runtime
-                    .insert_metrics_samples(&collection, batch.entities)?;
+                    .insert_prepared_metrics_samples(&collection, batch.entities)?;
             }
             self.runtime.refresh_metrics(&collection, tiers, 0)?;
         }
@@ -991,7 +1009,7 @@ impl RedDBServer {
                     max_exclusive_ns: None,
                 }]
             } else {
-                metrics_range_sources(store.as_ref(), &contract, range)
+                metrics_range_sources(store.as_ref(), &contract, range)?
             };
             for source in sources {
                 for_each_visible_metrics_point(
@@ -1312,10 +1330,15 @@ impl RedDBServer {
 fn prometheus_receipt_key(
     collection: &str,
     collection_created_at_ms: u128,
+    generation: u64,
     scope: &MetricsRequestScope,
     payload: &[u8],
 ) -> String {
     let mut material = b"prometheus_remote_write".to_vec();
+    if generation != 0 {
+        material = b"prometheus_remote_write_generation_v1".to_vec();
+        material.extend_from_slice(&generation.to_be_bytes());
+    }
     material.extend_from_slice(&collection_created_at_ms.to_be_bytes());
     for part in [collection, scope.tenant.as_str(), scope.namespace.as_str()] {
         material.extend_from_slice(&(part.len() as u64).to_be_bytes());
@@ -2909,6 +2932,12 @@ impl RedDBRuntime {
         collection: &str,
         write: reddb_grpc_proto::supervisor::ClusterMetricsWrite,
     ) -> RedDBResult<Vec<EntityId>> {
+        let lock = self
+            .db()
+            .store()
+            .get_collection(collection)
+            .ok_or_else(|| RedDBError::NotFound(collection.to_owned()))?
+            .row_constraint_lock();
         let contract = self
             .db()
             .collection_contract(collection)
@@ -2928,15 +2957,18 @@ impl RedDBRuntime {
         let ids = if batch.entities.is_empty() {
             Vec::new()
         } else {
-            let lock = self
+            let _held = lock.lock();
+            if !self
                 .db()
                 .store()
                 .get_collection(collection)
-                .ok_or_else(|| RedDBError::NotFound(collection.to_owned()))?
-                .row_constraint_lock();
-            let _held = lock.lock();
-            let tiers = self.changed_metrics(&contract, &batch.entities, false)?;
-            let ids = self.insert_metrics_samples(collection, batch.entities)?;
+                .is_some_and(|current| {
+                    std::sync::Arc::ptr_eq(&lock, &current.row_constraint_lock())
+                })
+            {
+                return Err(RedDBError::NotFound(collection.to_owned()));
+            }
+            let (ids, tiers) = self.insert_metrics_samples(&contract, batch.entities)?;
             self.refresh_metrics(collection, tiers, 0)?;
             ids
         };
@@ -2944,7 +2976,17 @@ impl RedDBRuntime {
         Ok(ids)
     }
 
-    pub(crate) fn insert_metrics_samples(
+    fn insert_metrics_samples(
+        &self,
+        contract: &crate::physical::CollectionContract,
+        entities: Vec<UnifiedEntity>,
+    ) -> RedDBResult<(Vec<EntityId>, Vec<crate::runtime::metrics_sums::Rollups>)> {
+        let tiers = self.changed_metrics(contract, &entities, false)?;
+        let ids = self.insert_prepared_metrics_samples(&contract.name, entities)?;
+        Ok((ids, tiers))
+    }
+
+    fn insert_prepared_metrics_samples(
         &self,
         collection: &str,
         mut entities: Vec<UnifiedEntity>,
@@ -3051,32 +3093,33 @@ fn metrics_range_sources(
     store: &crate::storage::unified::UnifiedStore,
     contract: &crate::physical::CollectionContract,
     range: PromQueryRange,
-) -> Vec<MetricsRangeSource> {
-    let Some(policy) = metrics_rollup_policies(contract)
+) -> RedDBResult<Vec<MetricsRangeSource>> {
+    let Some(policy) = metrics_rollup_policies(&contract.metrics_rollup_policies)?
+        .into_iter()
         .filter(|policy| policy.bucket_ns <= range.step_ns)
         .max_by_key(|policy| policy.bucket_ns)
     else {
-        return vec![MetricsRangeSource {
+        return Ok(vec![MetricsRangeSource {
             collection: contract.name.clone(),
             min_inclusive_ns: None,
             max_exclusive_ns: None,
-        }];
+        }]);
     };
-    let rollup_collection = metrics_rollup_collection(&contract.name, &policy.target);
+    let rollup_collection = metrics_rollup_collection(store, &contract.name, &policy.target)?;
     if store.get_collection(&rollup_collection).is_none() {
-        return vec![MetricsRangeSource {
+        return Ok(vec![MetricsRangeSource {
             collection: contract.name.clone(),
             min_inclusive_ns: None,
             max_exclusive_ns: None,
-        }];
+        }]);
     }
 
     let Some(raw_retention_ms) = contract.metrics_raw_retention_ms else {
-        return vec![MetricsRangeSource {
+        return Ok(vec![MetricsRangeSource {
             collection: rollup_collection,
             min_inclusive_ns: None,
             max_exclusive_ns: None,
-        }];
+        }]);
     };
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3084,7 +3127,7 @@ fn metrics_range_sources(
         .as_nanos()
         .min(u128::from(u64::MAX)) as u64;
     let cutoff_ns = now_ns.saturating_sub(raw_retention_ms.saturating_mul(1_000_000));
-    vec![
+    Ok(vec![
         MetricsRangeSource {
             collection: rollup_collection,
             min_inclusive_ns: None,
@@ -3095,7 +3138,7 @@ fn metrics_range_sources(
             min_inclusive_ns: Some(cutoff_ns),
             max_exclusive_ns: None,
         },
-    ]
+    ])
 }
 
 fn metrics_series_key(metric: &str, tags: &HashMap<String, String>) -> String {

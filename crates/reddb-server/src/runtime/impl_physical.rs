@@ -297,9 +297,9 @@ impl RedDBRuntime {
             .snapshot()
             .enforce_retention_policy()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.enforce_metrics_raw_retention()?;
+        let result = self.enforce_metrics_raw_retention();
         self.invalidate_result_cache();
-        Ok(())
+        result
     }
 
     fn enforce_metrics_raw_retention(&self) -> RedDBResult<()> {
@@ -309,6 +309,7 @@ impl RedDBRuntime {
             .as_nanos()
             .min(u128::from(u64::MAX)) as u64;
         let store = self.inner.db.snapshot().store();
+        let mut first_error = None;
 
         for contract in self
             .inner
@@ -332,8 +333,23 @@ impl RedDBRuntime {
             };
             let lock = manager.row_constraint_lock();
             let _held = lock.lock();
+            let current = self.db();
+            if !current
+                .store()
+                .get_collection(&contract.name)
+                .is_some_and(|rows| std::sync::Arc::ptr_eq(&manager, &rows))
+                || current.collection_contract(&contract.name).as_ref() != Some(&contract)
+            {
+                continue;
+            }
             let mut expired = Vec::new();
-            let mut tiers = metrics_sums::Rollups::new(&contract);
+            let mut tiers = match metrics_sums::Rollups::new(&contract) {
+                Ok(tiers) => tiers,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
             if cutoff_ns > 0 {
                 metrics_sums::visit(&manager, 0, cutoff_ns - 1, |id, point| {
                     expired.push(id);
@@ -342,7 +358,16 @@ impl RedDBRuntime {
                     }
                 })?;
             }
-            self.refresh_metrics(&contract.name, tiers, cutoff_ns)?;
+            let holds = self.refresh_metrics(&contract.name, tiers, cutoff_ns)?;
+            let held = holds.error(&contract.name);
+            if held.is_some() {
+                expired.clear();
+                metrics_sums::visit(&manager, 0, cutoff_ns.saturating_sub(1), |id, point| {
+                    if !holds.contains(point) {
+                        expired.push(id);
+                    }
+                })?;
+            }
             for ids in expired.chunks(RETENTION_ROWS_PER_WRITE) {
                 let (removed, records) = self.remove_rows(&contract.name, "entity", ids)?;
                 for id in &removed {
@@ -350,11 +375,15 @@ impl RedDBRuntime {
                 }
                 self.announce_removed_rows(&contract.name, "entity", &removed, records)?;
             }
+            if let Some(error) = held {
+                first_error.get_or_insert(error);
+                continue;
+            }
             // Also retry projection cleanup if a prior sweep already removed the rows.
             self.prune_expired_sealed_timeseries(&contract.name, cutoff_ns)?;
         }
 
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     pub fn indexes(&self) -> Vec<crate::PhysicalIndexState> {

@@ -1,19 +1,37 @@
-use super::RedDBRuntime;
+use super::{lock_order::ThisCollection, RedDBRuntime};
 use crate::physical::CollectionContract;
 use crate::storage::timeseries::retention::DownsamplePolicy;
+use crate::storage::unified::UnifiedStore;
 use crate::storage::{
-    EntityData, EntityId, EntityKind, SegmentManager, TimeSeriesData, TimeSeriesPointKind,
-    UnifiedEntity,
+    EntityData, EntityId, EntityKind, Metadata, MetadataValue, SegmentManager, TimeSeriesData,
+    TimeSeriesPointKind, UnifiedEntity,
 };
 use crate::{RedDBError, RedDBResult};
 use reddb_engine::storage::metadata_codec::SealedTimeFilter;
 use reddb_types::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 const MAX_CACHED_TOTALS: usize = 1024;
 
+pub(super) struct Reconciled {
+    source: ThisCollection,
+    targets: Vec<(String, ThisCollection, u64)>,
+}
+
+impl Reconciled {
+    fn current(&self, store: &UnifiedStore, raw: &SegmentManager) -> bool {
+        self.source.has(raw)
+            && self.targets.iter().all(|(name, identity, truncations)| {
+                store
+                    .get_collection(name)
+                    .is_some_and(|rows| identity.has(&rows) && rows.truncations() == *truncations)
+            })
+    }
+}
+
 pub(super) struct LastRollups {
+    source: ThisCollection,
     revision: (u64, Vec<(u64, u64)>),
     backing: u64,
     rows: usize,
@@ -22,35 +40,123 @@ pub(super) struct LastRollups {
 
 impl LastRollups {
     fn current(&self, raw: &SegmentManager) -> bool {
-        self.rows == raw.count()
+        self.source.has(raw)
+            && self.rows == raw.count()
             && self.backing == raw.backing_revision()
             && self.revision == raw.content_revision()
     }
 }
 
-pub(crate) fn policies(
-    contract: &CollectionContract,
-) -> impl Iterator<Item = DownsamplePolicy> + '_ {
-    contract
-        .metrics_rollup_policies
-        .iter()
-        .filter_map(|spec| DownsamplePolicy::parse(spec))
-        .filter(|p| {
-            p.source == "raw"
-                && p.bucket_ns > 0
-                && matches!(
-                    p.aggregation.as_str(),
-                    "sum" | "min" | "max" | "count" | "avg"
-                )
-        })
+pub(crate) fn policies(specs: &[String]) -> RedDBResult<Vec<DownsamplePolicy>> {
+    let mut targets = HashMap::new();
+    let mut tiers = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let policy = DownsamplePolicy::parse(spec)
+            .ok_or_else(|| RedDBError::Query(format!("invalid metrics rollup policy '{spec}'")))?;
+        if policy.bucket_ns == 0 || policy.source != "raw" {
+            return Err(RedDBError::Query(format!(
+                "metrics rollup '{spec}' requires a positive duration and raw source"
+            )));
+        }
+        if !matches!(
+            policy.aggregation.as_str(),
+            "avg" | "sum" | "min" | "max" | "count"
+        ) {
+            return Err(RedDBError::Query(format!(
+                "invalid metrics rollup policy '{spec}': supported aggregations are avg, sum, min, max, count"
+            )));
+        }
+        let target = physical_name("", &policy.target, 0);
+        if let Some(previous) = targets.insert(target, spec) {
+            if previous == spec {
+                continue;
+            }
+            return Err(RedDBError::Query(format!(
+                "metrics rollups '{previous}' and '{spec}' share the same target"
+            )));
+        }
+        tiers.push(policy);
+    }
+    Ok(tiers)
 }
 
-pub(crate) fn collection(raw: &str, target: &str) -> String {
+fn physical_name(raw: &str, target: &str, generation: u64) -> String {
     let name = target.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
-    format!("red_metrics_rollup_{raw}_{name}")
+    if generation == 0 {
+        format!("red_metrics_rollup_{raw}_{name}")
+    } else {
+        format!("red_metrics_rollup_{raw}_{name}_g{generation}")
+    }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) fn generation_key(raw: &str) -> String {
+    format!("metrics.rollup_generation.{raw}")
+}
+
+fn saved_generation(store: &UnifiedStore, raw: &str) -> RedDBResult<Option<u64>> {
+    match store.try_get_storage_metadata(&generation_key(raw))? {
+        None => Ok(None),
+        Some(Value::UnsignedInteger(n)) => Ok(Some(n)),
+        _ => Err(RedDBError::Internal(format!(
+            "invalid rollup generation for {raw}"
+        ))),
+    }
+}
+
+pub(crate) fn generation(store: &UnifiedStore, raw: &str) -> RedDBResult<u64> {
+    Ok(saved_generation(store, raw)?.unwrap_or(0))
+}
+
+pub(crate) fn collection(store: &UnifiedStore, raw: &str, target: &str) -> RedDBResult<String> {
+    Ok(physical_name(raw, target, generation(store, raw)?))
+}
+
+pub(super) fn next_generation(
+    store: &UnifiedStore,
+    contract: &CollectionContract,
+    creating: bool,
+) -> RedDBResult<u64> {
+    let previous = saved_generation(store, &contract.name)?;
+    let advance = |n: u64| {
+        n.checked_add(1)
+            .ok_or_else(|| RedDBError::Internal("rollup generation exhausted".into()))
+    };
+    let mut next = if creating && previous.is_none() {
+        0
+    } else {
+        advance(previous.unwrap_or(0))?
+    };
+    let tiers = policies(&contract.metrics_rollup_policies)?;
+    while occupied(store, &contract.name, &tiers, next) {
+        next = advance(next)?;
+    }
+    Ok(next)
+}
+
+fn occupied(store: &UnifiedStore, raw: &str, tiers: &[DownsamplePolicy], next: u64) -> bool {
+    tiers.iter().any(|policy| {
+        store
+            .get_collection(&physical_name(raw, &policy.target, next))
+            .is_some()
+    })
+}
+
+pub(super) fn check_unused_targets(
+    store: &UnifiedStore,
+    contract: &CollectionContract,
+    next: u64,
+) -> RedDBResult<()> {
+    let tiers = policies(&contract.metrics_rollup_policies)?;
+    if occupied(store, &contract.name, &tiers, next) {
+        return Err(RedDBError::InvalidOperation(format!(
+            "occupied metrics target for {}",
+            contract.name
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     start: u64,
     metric: String,
@@ -113,6 +219,7 @@ impl Total {
 struct Bucket {
     previous: Vec<EntityId>,
     previous_value: f64,
+    tracked: bool,
     incoming: Total,
     retired_before: u64,
     retired: Total,
@@ -133,20 +240,63 @@ impl Bucket {
             fields.get("retired_count"),
             fields.get("retired_value"),
         ) {
-            if *before > self.retired_before {
-                self.retired_before = *before;
-                self.retired = Total {
-                    count: *count,
-                    value: *value,
-                };
-                self.total = self.retired;
-            }
+            self.restore(*before, *count, *value);
         }
     }
 
-    fn row(&self, key: Key, name: &str, op: &str) -> UnifiedEntity {
+    fn restore(&mut self, before: u64, count: u64, value: f64) {
+        self.tracked = true;
+        if before > self.retired_before {
+            self.retired_before = before;
+            self.retired = Total { count, value };
+            self.total = self.retired;
+        }
+    }
+
+    fn load_metadata(&mut self, sums: &SegmentManager) -> RedDBResult<()> {
+        for i in 0..self.previous.len() {
+            if let Some(meta) = sums.try_get_metadata(self.previous[i], usize::MAX)? {
+                if let (
+                    Some(MetadataValue::Timestamp(before)),
+                    Some(MetadataValue::Int(count)),
+                    Some(MetadataValue::Float(value)),
+                ) = (
+                    meta.get("retired_before"),
+                    meta.get("retired_count"),
+                    meta.get("retired_value"),
+                ) {
+                    self.restore(
+                        *before,
+                        u64::try_from(*count)
+                            .map_err(|_| RedDBError::Internal("negative retired count".into()))?,
+                        *value,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn metadata(&self) -> RedDBResult<Metadata> {
+        let mut meta = Metadata::new();
+        meta.set(
+            "retired_before",
+            MetadataValue::Timestamp(self.retired_before),
+        );
+        meta.set(
+            "retired_count",
+            MetadataValue::Int(
+                i64::try_from(self.retired.count)
+                    .map_err(|_| RedDBError::Internal("retired count overflow".into()))?,
+            ),
+        );
+        meta.set("retired_value", MetadataValue::Float(self.retired.value));
+        Ok(meta)
+    }
+
+    fn row(&self, key: Key, name: &str, op: &str, fields_supported: bool) -> UnifiedEntity {
         let mut fields = HashMap::new();
-        if self.retired.count != 0 {
+        if fields_supported {
             fields.insert(
                 "retired_before".into(),
                 Value::UnsignedInteger(self.retired_before),
@@ -179,19 +329,52 @@ pub(crate) struct Rollups {
     policy: DownsamplePolicy,
     buckets: BTreeMap<Key, Bucket>,
     recent: Option<Arc<HashMap<EntityId, Total>>>,
+    retention: bool,
     keep_from: u64,
 }
 
+enum Refresh {
+    BeforeWrite(u64),
+    Rebuild(u64),
+}
+
+#[derive(Default)]
+struct Refreshed {
+    totals: HashMap<EntityId, Total>,
+    holds: RetentionHolds,
+    targets: Vec<(String, ThisCollection, u64)>,
+}
+
+#[derive(Default)]
+pub(crate) struct RetentionHolds(BTreeMap<u64, BTreeSet<Key>>);
+
+impl RetentionHolds {
+    pub(super) fn contains(&self, point: &TimeSeriesData) -> bool {
+        self.0.iter().any(|(&width, keys)| {
+            keys.contains(&Key::of(point, Rollups::start(point.timestamp_ns, width)))
+        })
+    }
+
+    pub(super) fn error(&self, raw: &str) -> Option<RedDBError> {
+        self.0
+            .values()
+            .find_map(|keys| keys.first())
+            .map(|key| ambiguous(raw, key.start))
+    }
+}
+
 impl Rollups {
-    pub(crate) fn new(contract: &CollectionContract) -> Vec<Self> {
-        policies(contract)
+    pub(crate) fn new(contract: &CollectionContract) -> RedDBResult<Vec<Self>> {
+        Ok(policies(&contract.metrics_rollup_policies)?
+            .into_iter()
             .map(|policy| Self {
                 policy,
                 buckets: BTreeMap::new(),
                 recent: None,
+                retention: contract.metrics_raw_retention_ms.is_some(),
                 keep_from: 0,
             })
-            .collect()
+            .collect())
     }
 
     pub(crate) fn touch(&mut self, point: &TimeSeriesData) {
@@ -207,6 +390,34 @@ impl Rollups {
 
     fn start(timestamp: u64, width: u64) -> u64 {
         timestamp / width * width
+    }
+
+    fn touches_expired_period(&self) -> bool {
+        self.buckets
+            .first_key_value()
+            .is_some_and(|(key, _)| key.start < self.keep_from)
+    }
+
+    fn prepare_late(&self, runtime: &RedDBRuntime, raw: &str) -> RedDBResult<()> {
+        let keep_from = self.keep_from;
+        let pending = Self {
+            policy: self.policy.clone(),
+            buckets: self
+                .buckets
+                .keys()
+                .take_while(|k| k.start < keep_from)
+                .map(|key| (key.clone(), Bucket::default()))
+                .collect(),
+            recent: None,
+            retention: true,
+            keep_from,
+        };
+        pending.refresh(
+            runtime,
+            raw,
+            Refresh::BeforeWrite(keep_from),
+            &mut Refreshed::default(),
+        )
     }
 
     fn add_to_known_totals(&mut self) -> bool {
@@ -232,8 +443,8 @@ impl Rollups {
         mut self,
         runtime: &RedDBRuntime,
         raw: &str,
-        cutoff: u64,
-        next: &mut HashMap<EntityId, Total>,
+        mode: Refresh,
+        next: &mut Refreshed,
     ) -> RedDBResult<()> {
         let Some((first, _)) = self.buckets.first_key_value() else {
             return Ok(());
@@ -245,13 +456,16 @@ impl Rollups {
             .expect("touched bucket")
             .0
             .start;
-        let name = collection(raw, &self.policy.target);
         let db = runtime.db();
         let store = db.store();
+        let name = collection(&store, raw, &self.policy.target)?;
         let manager = store
             .get_collection(raw)
             .ok_or_else(|| RedDBError::NotFound(raw.to_owned()))?;
         if store.get_collection(&name).is_none() {
+            if matches!(mode, Refresh::BeforeWrite(_)) {
+                return Ok(());
+            }
             super::ddl::polymorphic_resolver::create_if_missing(
                 &db,
                 &name,
@@ -261,11 +475,39 @@ impl Rollups {
         let sums = store
             .get_collection(&name)
             .ok_or_else(|| RedDBError::NotFound(name.clone()))?;
+        if matches!(mode, Refresh::Rebuild(0)) {
+            let identity = ThisCollection::named(&store, &name)
+                .filter(|identity| identity.has(&sums))
+                .ok_or_else(|| RedDBError::NotFound(name.clone()))?;
+            next.targets
+                .push((name.clone(), identity, sums.truncations()));
+        }
         visit(&sums, first, last, |id, point| {
             if let Some(bucket) = self.buckets.get_mut(&Key::of(point, point.timestamp_ns)) {
                 bucket.load(id, point);
             }
         })?;
+        let metadata = self.retention && store.format_version() < reddb_file::STORE_VERSION_V12;
+        if self.retention {
+            for bucket in self
+                .buckets
+                .values_mut()
+                .filter(|bucket| !bucket.tracked || bucket.previous.len() > 1)
+            {
+                bucket.load_metadata(&sums)?;
+            }
+        }
+        let cutoff = match mode {
+            Refresh::BeforeWrite(_) => {
+                self.buckets
+                    .retain(|_, bucket| !bucket.previous.is_empty() && bucket.retired_before == 0);
+                if self.buckets.is_empty() {
+                    return Ok(());
+                }
+                0
+            }
+            Refresh::Rebuild(cutoff) => cutoff,
+        };
         let incremental = self.add_to_known_totals();
         let op = &self.policy.aggregation;
         if !incremental {
@@ -289,43 +531,88 @@ impl Rollups {
         let mut rows = Vec::new();
         let mut old = Vec::new();
         let mut totals = Vec::new();
-        let cacheable = cutoff == 0 && self.buckets.len() + next.len() <= MAX_CACHED_TOTALS;
+        let mut attributes = Vec::new();
+        let cacheable = matches!(mode, Refresh::Rebuild(0))
+            && self.buckets.len() + next.totals.len() <= MAX_CACHED_TOTALS;
         for (key, mut bucket) in self.buckets {
-            if bucket.total.count == 0 {
-                continue;
-            }
             let end = key.start.saturating_add(self.policy.bucket_ns);
             if bucket.retired_before >= end && bucket.previous.len() == 1 {
                 continue;
             }
-            if end <= self.keep_from
-                && bucket.previous.len() == 1
-                && bucket.retired.count == 0
-                && bucket.total.count == bucket.incoming.count
-            {
+            if let Refresh::BeforeWrite(keep_from) = mode {
+                if bucket.total.count != 0 && bucket.tracked {
+                    continue;
+                }
+                if bucket.total.count != 0 || end > keep_from || bucket.previous.len() != 1 {
+                    return Err(ambiguous(raw, key.start));
+                }
                 bucket.retired = Total {
                     count: 1,
                     value: bucket.previous_value,
                 };
                 bucket.total = bucket.retired;
                 bucket.retired_before = end;
+            } else if !bucket.tracked
+                && !bucket.previous.is_empty()
+                && key.start < cutoff.max(self.keep_from)
+            {
+                if cutoff > 0 {
+                    next.holds
+                        .0
+                        .entry(self.policy.bucket_ns)
+                        .or_default()
+                        .insert(key);
+                    continue;
+                }
+                if bucket.incoming.count == 0 {
+                    continue;
+                }
+                return Err(ambiguous(raw, key.start));
+            }
+            if bucket.total.count == 0 {
+                continue;
+            }
+            if bucket.incoming.count == 0
+                && cutoff == 0
+                && matches!(mode, Refresh::Rebuild(_))
+                && bucket.previous.len() == 1
+                && (!self.retention || bucket.tracked)
+                && bucket.previous_value.to_bits() == bucket.total.result(op).to_bits()
+            {
+                continue;
             }
             bucket.retired_before = bucket.retired_before.max(cutoff.min(end));
             if cacheable {
                 totals.push(bucket.total);
             }
-            rows.push(bucket.row(key, &name, op));
+            if metadata {
+                attributes.push(bucket.metadata()?);
+            }
+            rows.push(bucket.row(key, &name, op, self.retention && !metadata));
             old.extend(bucket.previous);
         }
         if !rows.is_empty() {
-            let ids = store.bulk_insert(&name, rows)?;
-            next.extend(ids.into_iter().zip(totals));
+            let ids = if metadata {
+                rows.into_iter()
+                    .zip(attributes)
+                    .map(|(row, meta)| store.insert_auto_with_metadata(&name, row, Some(meta)))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                store.bulk_insert(&name, rows)?
+            };
+            next.totals.extend(ids.into_iter().zip(totals));
             for ids in old.chunks(1024) {
                 store.delete_batch(&name, ids)?;
             }
         }
         Ok(())
     }
+}
+
+fn ambiguous(raw: &str, start: u64) -> RedDBError {
+    RedDBError::InvalidOperation(format!(
+        "legacy rollup for {raw} at {start} needs reconciliation before expiring or replacing samples"
+    ))
 }
 
 pub(crate) fn visit(
@@ -360,14 +647,16 @@ impl RedDBRuntime {
         if contract.metrics_rollup_policies.is_empty() || self.vcs_is_versioned(&contract.name)? {
             return Ok(Vec::new());
         }
-        let mut tiers = Rollups::new(contract);
-        let recent = if replay {
+        let mut tiers = Rollups::new(contract)?;
+        let store = self.db().store();
+        let raw = store
+            .get_collection(&contract.name)
+            .ok_or_else(|| RedDBError::NotFound(contract.name.clone()))?;
+        let prior = self.inner.reconciled_rollups.lock().remove(&contract.name);
+        let reconciled = prior.is_some_and(|state| state.current(&store, &raw));
+        let recent = if replay || !reconciled {
             None
         } else {
-            let store = self.db().store();
-            let raw = store
-                .get_collection(&contract.name)
-                .ok_or_else(|| RedDBError::NotFound(contract.name.clone()))?;
             let recent = self.inner.last_rollups.lock().take();
             recent.filter(|last| last.current(&raw))
         };
@@ -386,6 +675,26 @@ impl RedDBRuntime {
                 }
             }
         }
+        if !replay && tiers.iter().any(Rollups::touches_expired_period) {
+            self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+            let sizes = points
+                .iter()
+                .map(crate::storage::unified::memory_size::entity_bytes);
+            self.check_memory_line(&contract.name, sizes.sum::<usize>() as u64)?;
+            for tier in tiers.iter().filter(|tier| tier.touches_expired_period()) {
+                tier.prepare_late(self, &contract.name)?;
+            }
+        }
+        if !reconciled {
+            visit(&raw, 0, u64::MAX, |_, point| {
+                if point.value.is_finite() {
+                    for tier in &mut tiers {
+                        let start = Rollups::start(point.timestamp_ns, tier.policy.bucket_ns);
+                        tier.buckets.entry(Key::of(point, start)).or_default();
+                    }
+                }
+            })?;
+        }
         Ok(tiers)
     }
 
@@ -394,25 +703,40 @@ impl RedDBRuntime {
         raw: &str,
         tiers: Vec<Rollups>,
         cutoff: u64,
-    ) -> RedDBResult<()> {
+    ) -> RedDBResult<RetentionHolds> {
         if tiers.is_empty() {
-            return Ok(());
+            return Ok(RetentionHolds::default());
         }
-        let mut next = HashMap::new();
+        let tier_count = tiers.len();
+        let mut next = Refreshed::default();
         for tier in tiers {
-            tier.refresh(self, raw, cutoff, &mut next)?;
+            tier.refresh(self, raw, Refresh::Rebuild(cutoff), &mut next)?;
         }
-        if !next.is_empty() {
-            if let Some(manager) = self.db().store().get_collection(raw) {
+        if cutoff == 0 && next.targets.len() == tier_count {
+            let store = self.db().store();
+            let source = ThisCollection::named(&store, raw)
+                .ok_or_else(|| RedDBError::NotFound(raw.to_owned()))?;
+            self.inner.reconciled_rollups.lock().insert(
+                raw.to_owned(),
+                Reconciled {
+                    source: source.clone(),
+                    targets: next.targets,
+                },
+            );
+            if !next.totals.is_empty() {
+                let manager = store
+                    .get_collection(raw)
+                    .ok_or_else(|| RedDBError::NotFound(raw.to_owned()))?;
                 let last = LastRollups {
+                    source,
                     revision: manager.content_revision(),
                     backing: manager.backing_revision(),
                     rows: manager.count(),
-                    by_id: Arc::new(next),
+                    by_id: Arc::new(next.totals),
                 };
                 *self.inner.last_rollups.lock() = Some(last);
             }
         }
-        Ok(())
+        Ok(next.holds)
     }
 }
