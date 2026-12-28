@@ -290,7 +290,8 @@ function encodeQueryValue(value) {
     if (typeof value.$float === 'string') return doubleField(4, Number(value.$float))
     if (value.$ts != null) return int64Field(9, BigInt(value.$ts))
     if (typeof value.$uuid === 'string') return bytesField(10, uuidBytes(value.$uuid))
-    return stringField(8, JSON.stringify(value))
+    const json = JSON.stringify(value, (_, item) => typeof item === 'bigint' ? serializeJsonValue(item) : item)
+    return stringField(8, json)
   }
   throw new RedDBError('UNSUPPORTED_PARAM', `cannot encode gRPC query parameter of type ${typeof value}`)
 }

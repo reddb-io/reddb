@@ -50,7 +50,7 @@ export class TypedQueryBuilder {
       ? '*'
       : this.columns.map(sqlIdentifierPath).join(', ')
     const clauses = this.whereClauses.length > 1
-      ? this.whereClauses.map(clause => `(${clause})`)
+      ? this.whereClauses.map(clause => clause.includes('--') ? `(${clause}\n)` : `(${clause})`)
       : this.whereClauses
     const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''
     const sql = `SELECT ${projection} FROM ${sqlIdentifierPath(this.collection)}${where}`

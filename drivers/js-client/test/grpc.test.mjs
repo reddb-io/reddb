@@ -57,7 +57,7 @@ test('gRPC preserves integer tokens across rows without changing strings, decima
       statement: 'select',
       columns: ['n', 'extra'],
       result_json: '{"records":[' +
-        '{"n":9007199254740993,"extra":["9007199254740993",1.25,1e21]},' +
+        '{"n":9007199254740993,"extra":["9007199254740993",1.25,1e21,1e18,1000000000000000000]},' +
         '{"n":-9223372036854775808,"extra":[9007199254740991,9007199254740992.0,{"id":9223372036854775807}]}]}',
     })))
   })
@@ -69,7 +69,7 @@ test('gRPC preserves integer tokens across rows without changing strings, decima
     db = await connect(`grpc://127.0.0.1:${port}`, { routing: 'single-endpoint' })
     const result = await db.query('SELECT n, extra FROM samples')
     assert.deepEqual(result.rows, [
-      { n: 9007199254740993n, extra: ['9007199254740993', 1.25, 1e21] },
+      { n: 9007199254740993n, extra: ['9007199254740993', 1.25, 1e21, 1e18, 1000000000000000000n] },
       { n: -9223372036854775808n, extra: [9007199254740991, 9007199254740992.0, { id: 9223372036854775807n }] },
     ])
   } finally {
@@ -124,6 +124,16 @@ test(
         assert.equal(exact.rows[0].value, value)
       }
       await assert.rejects(db.query('SELECT $1 AS value', 1n << 63n), { code: 'UNSUPPORTED_PARAM' })
+
+      const [row] = (await db.query('SELECT $1 AS id', 9007199254740993n)).rows
+      const rebound = await db.query('SELECT $1 AS doc', { rows: [row] })
+      assert.deepEqual(rebound.rows, [{ doc: { rows: [{ id: 9007199254740993n }] } }])
+
+      const commented = await db.from('js_grpc_rows').select('id')
+        .where('id = 1 OR id = 2 -- candidates')
+        .where("name = 'Grace' -- filter")
+        .run()
+      assert.deepEqual(commented, [{ id: 2 }])
 
       const limits = db.kv('grpc_limits')
       const key = 'quoted "value":9007199254740999'

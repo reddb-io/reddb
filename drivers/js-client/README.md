@@ -76,6 +76,14 @@ RedWire and gRPC accept signed 64-bit integers. HTTP also accepts unsigned
 64-bit values through `18446744073709551615n`. A value above the signed
 maximum returns `UNSUPPORTED_PARAM` on RedWire and gRPC.
 
+On Node 22 and later, gRPC query rows return 64-bit integer tokens outside
+the safe range as `bigint`. To send these rows as JSON, convert each `bigint`
+to a decimal string, for example with
+`JSON.stringify(rows, (_, v) => typeof v === 'bigint' ? v.toString() : v)`.
+Upgrade the server first if you query large whole-valued floats. Servers
+through 1.63.0 can encode a float such as `1e18` and an integer with the
+same digits identically, so the client can read both as `bigint`.
+
 For `http://` and `https://` connections, `connect()` verifies readiness with
 a lightweight `SELECT 1` round-trip. `/health` states such as `degraded` are
 transient during boot and are not fatal as long as queries succeed.

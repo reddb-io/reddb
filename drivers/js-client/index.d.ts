@@ -439,7 +439,7 @@ export class RowReadable extends Readable implements AsyncIterable<Row> {
   readonly endInfo: StreamEndEnvelope | null
   /** Terminate the stream; rejects pending iterations with a cancellation error. */
   cancel(reason?: string): Promise<void>
-  [Symbol.asyncIterator](): AsyncIterableIterator<Row>
+  [Symbol.asyncIterator](): AsyncGenerator<Row, undefined, void>
 }
 
 /**
