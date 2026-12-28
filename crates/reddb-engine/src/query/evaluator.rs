@@ -78,7 +78,9 @@ use reddb_types::{DataType, Value};
 /// every consumer just provides a `Row` impl that resolves a
 /// `FieldRef` to a `Value`.
 pub trait Row {
-    fn source_record(&self) -> Option<&crate::query::unified::UnifiedRecord> {
+    fn document_source(
+        &self,
+    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
         None
     }
 
@@ -921,7 +923,7 @@ fn eval_cast(
 
 struct DocumentInputRow<'a> {
     row: &'a dyn Row,
-    source: &'a crate::query::unified::UnifiedRecord,
+    source: super::runtime::field_resolution::DocumentSource<'a>,
 }
 
 impl Row for DocumentInputRow<'_> {
@@ -993,9 +995,9 @@ fn eval_function(
 
     let sql_name = name.to_ascii_uppercase();
     let document_row;
-    let inputs = match row.source_record() {
+    let inputs = match row.document_source() {
         Some(source)
-            if !source.document_numbers().is_empty()
+            if !source.record.document_numbers().is_empty()
                 && super::runtime::sql_json::takes_document_input(&sql_name) =>
         {
             document_row = DocumentInputRow { row, source };

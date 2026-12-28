@@ -931,6 +931,59 @@ fn json_builders_keep_dotted_document_numbers_distinct_from_objects() {
 }
 
 #[test]
+fn json_types_and_builders_distinguish_qualified_numbers_from_tag_objects() {
+    for predicate in [
+        "JSONB_TYPEOF(body.n) = 'object'",
+        "JSON_TYPEOF(docs.body.n) = 'object'",
+        "JSONB_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(docs.body.n),'0','$decimal') IS NOT NULL",
+    ] {
+        let rt = runtime();
+        exec(&rt, "CREATE DOCUMENT docs");
+        exec(
+            &rt,
+            r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"docs":0,"n":18446744073709551615})"#,
+        );
+        exec(
+            &rt,
+            r#"INSERT INTO docs DOCUMENT VALUES ({"id":2,"docs":0,"n":{"$decimal":"18446744073709551615"}})"#,
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                "SELECT JSONB_TYPEOF(body.n) AS value FROM docs WHERE id = 1"
+            ),
+            Value::text("number")
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                &format!("SELECT id AS value FROM docs WHERE {predicate}")
+            ),
+            Value::Integer(2),
+        );
+        assert_eq!(
+            exec(&rt, &format!("UPDATE docs SET id = 9 WHERE {predicate}")).affected_rows,
+            1
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                "SELECT id AS value FROM docs WHERE JSONB_TYPEOF(docs.body.n) = 'object'"
+            ),
+            Value::Integer(9)
+        );
+        assert_eq!(
+            exec(&rt, &format!("DELETE FROM docs WHERE {predicate}")).affected_rows,
+            1
+        );
+        assert_eq!(
+            scalar(&rt, "SELECT id AS value FROM docs"),
+            Value::Integer(1)
+        );
+    }
+}
+
+#[test]
 fn every_catalog_function_has_a_public_sql_contract() {
     let catalog = FUNCTION_CATALOG
         .iter()

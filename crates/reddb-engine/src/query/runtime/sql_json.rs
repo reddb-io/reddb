@@ -12,34 +12,56 @@ pub(in crate::query) fn takes_document_input(name: &str) -> bool {
             | "JSONB_EXTRACT_PATH_TEXT"
             | "JSON_BUILD_ARRAY"
             | "JSON_BUILD_OBJECT"
+            | "JSON_TYPEOF"
+            | "JSONB_TYPEOF"
     )
 }
 
 pub(in crate::query) fn document_input(
-    source: &crate::query::unified::UnifiedRecord,
+    context: super::field_resolution::DocumentSource<'_>,
     field: &reddb_rql::ast::FieldRef,
     mut value: Value,
 ) -> Value {
+    use super::field_resolution::runtime_table_context_matches;
     use reddb_rql::ast::FieldRef;
+    let source = context.record;
     let numbers = source.document_numbers();
     let FieldRef::TableColumn { table, column } = field else {
         return value;
     };
-    if numbers.is_empty() || (column == "body" && source.get("body") != Some(&value)) {
+    if numbers.is_empty() {
+        return value;
+    }
+    if !table.is_empty() && source.contains_column(&format!("{table}.{column}")) {
+        return value;
+    }
+    let qualified = table.is_empty()
+        || runtime_table_context_matches(table, context.table_name, context.table_alias);
+    let direct = qualified
+        || (context.table_name.is_none()
+            && context.table_alias.is_none()
+            && source.contains_column(column));
+    if direct && column == "body" && source.get("body") != Some(&value) {
         return value;
     }
     let Value::Json(bytes) = &mut value else {
         return value;
     };
-    if column != "body" {
-        let key = match (table.as_str(), column.strip_prefix("body.")) {
-            ("body", _) => column.as_str(),
-            (_, Some(key)) if !source.contains_column(table) && !source.contains_column(column) => {
-                key
+    if !direct || column != "body" {
+        let key = if direct {
+            let Some(key) = column.strip_prefix("body.") else {
+                return value;
+            };
+            if source.contains_column(column) {
+                return value;
             }
-            _ => return value,
+            key
+        } else if table == "body" {
+            column.as_str()
+        } else {
+            return value;
         };
-        if key.contains(['.', '[']) || source.contains_column(&format!("{table}.{column}")) {
+        if key.contains(['.', '[']) {
             return value;
         }
         let number = numbers.iter().find(|(name, _)| name == key).or_else(|| {
@@ -60,7 +82,7 @@ pub(in crate::query) fn document_input(
         });
         if let Some((_, number)) = number {
             if bytes.as_slice() == number.to_json().to_string_compact().as_bytes() {
-                return number.clone();
+                *bytes = number.to_stored_json().to_string_compact().into_bytes();
             }
         }
         return value;

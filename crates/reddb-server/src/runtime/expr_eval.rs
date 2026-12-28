@@ -324,8 +324,16 @@ pub(super) fn has_odd_value(
 impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
     for NativeExpressionHost<'_>
 {
-    fn source_record(&self) -> Option<&UnifiedRecord> {
-        Some(self.record)
+    fn document_source(
+        &self,
+    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
+        Some(
+            reddb_engine::query::runtime::field_resolution::DocumentSource {
+                record: self.record,
+                table_name: self.table_name,
+                table_alias: self.table_alias,
+            },
+        )
     }
     type Error = crate::RedDBError;
     fn unevaluated(
@@ -548,8 +556,16 @@ struct NativeExpressionHost<'a> {
     wrong_type: Cell<bool>,
 }
 impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeExpressionHost<'_> {
-    fn source_record(&self) -> Option<&UnifiedRecord> {
-        Some(self.record)
+    fn document_source(
+        &self,
+    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
+        Some(
+            reddb_engine::query::runtime::field_resolution::DocumentSource {
+                record: self.record,
+                table_name: self.table_name,
+                table_alias: self.table_alias,
+            },
+        )
     }
 
     fn secret_query_input(&self, value: Value) -> Option<Value> {
