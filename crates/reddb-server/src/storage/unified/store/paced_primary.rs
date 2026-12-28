@@ -1528,7 +1528,16 @@ impl UnifiedStore {
                 let reason = match manager.checkpoint_mutations_since(before) {
                     None => "the mutation journal no longer reaches the previous checkpoint",
                     Some(ids) if ids.len() <= CHECKPOINT_BATCH_ROWS => continue,
-                    Some(ids) => match self.delta_not_ready(&name, &manager, &ids) {
+                    Some(ids) => match self.delta_not_ready(
+                        &name,
+                        &manager,
+                        &ids,
+                        &excluded,
+                        &pending,
+                        versions
+                            .get(&name)
+                            .is_some_and(CheckpointVersion::has_deferred_rows),
+                    ) {
                         None => {
                             if manager.has_backing() {
                                 sparse_candidates.push((name, manager));
@@ -1617,6 +1626,17 @@ impl UnifiedStore {
         // 16,384 changed-ID final cut window (`M-14` Stage 1).
         let mut prepared_collections = HashMap::with_capacity(candidates.len());
         for candidate in candidates {
+            // The checkpoint leaves it for later too, or it is refused.
+            let last = self
+                .btree_indices
+                .read()
+                .get(&candidate.collection)
+                .cloned();
+            if last.is_some_and(|last| {
+                !self.disk_has_room_for_copy(&candidate.collection, &candidate.manager, &last)
+            }) {
+                continue;
+            }
             if let Some(staged) = self.stage_candidate_off_lock(
                 pager,
                 candidate,

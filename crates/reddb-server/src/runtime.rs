@@ -1372,6 +1372,7 @@ struct RuntimeInner {
     pub(crate) memory_line: memory_line::MemoryLine,
     memory_count: memory_accounting::LastCount,
     probe_answers: probe_answers::ProbeAnswers,
+    room_on_disk: room_on_disk::RoomOnDisk,
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
@@ -1741,6 +1742,9 @@ struct RuntimeInner {
     /// runtime-local; persistent accounting belongs in catalog stats.
     kv_stats: KvStatsCounters,
     metrics_ingest_stats: MetricsIngestCounters,
+    last_rollups: parking_lot::Mutex<Option<metrics_sums::LastRollups>>,
+    reconciled_rollups:
+        parking_lot::Mutex<std::collections::HashMap<String, metrics_sums::Reconciled>>,
     metrics_tenant_activity_stats: MetricsTenantActivityCounters,
     /// Issue #1457 — Concurrent claim counters rendered onto `/metrics`.
     /// Process-local; counters reset on restart by design.
@@ -2352,7 +2356,7 @@ mod impl_timeseries;
 mod table_projection;
 pub(crate) use impl_timeseries::{
     intern_timeseries_series, load_timeseries_series_tags_map, resolve_timeseries_series_tags,
-    TimeseriesBatchInterner, TimeseriesSeriesCache,
+    TimeseriesBatchInterner, TimeseriesSeriesCache, TimeseriesTagCache,
 };
 #[cfg(test)]
 mod failed_write_tests;
@@ -2444,6 +2448,8 @@ pub(crate) mod memory_buffers;
 mod memory_count_tests;
 pub(crate) mod memory_line;
 pub(crate) mod metric_descriptor_catalog;
+mod metrics_reset;
+pub(crate) mod metrics_sums;
 pub(crate) mod mutation;
 #[cfg(test)]
 mod mutation_index_topology_tests;
@@ -2506,7 +2512,10 @@ pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
 pub mod repair_secrets;
+#[cfg(not(target_family = "wasm"))]
+mod replica_saves;
 pub(crate) mod request_connection;
+mod room_on_disk;
 mod tree_writer;
 pub(crate) use red_schema::{
     render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection, view_names,

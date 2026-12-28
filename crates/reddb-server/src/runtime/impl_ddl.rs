@@ -412,7 +412,8 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let replicate_kv =
             query.collection_model == CollectionModel::KV && self.primary_replication().is_some();
-        let _publication = replicate_kv.then(|| store.vault_publication_lock.lock());
+        let metrics = query.collection_model == CollectionModel::METRICS;
+        let _publication = (replicate_kv || metrics).then(|| store.vault_publication_lock.lock());
         let label = polymorphic_resolver::model_name(query.collection_model);
         if store.get_collection(&query.name).is_some() {
             if query.if_not_exists {
@@ -429,6 +430,17 @@ impl RedDBRuntime {
         }
         self.refuse_name_of_a_view(&query.name)?;
 
+        let metrics_contract = if metrics {
+            let contract = metrics_collection_contract(query);
+            let next = metrics_sums::next_generation(&store, &contract, true)?;
+            store.try_set_storage_metadata_value(
+                &metrics_sums::generation_key(&query.name),
+                Value::UnsignedInteger(next),
+            )?;
+            Some(contract)
+        } else {
+            None
+        };
         if query.collection_model == CollectionModel::VAULT {
             self.reject_vault_transaction()?;
             self.provision_vault_key_material(&query.name, query.vault_own_master_key)?;
@@ -454,27 +466,6 @@ impl RedDBRuntime {
             );
         }
         if query.collection_model == CollectionModel::METRICS {
-            for spec in &query.metrics_rollup_policies {
-                let policy = crate::storage::timeseries::retention::DownsamplePolicy::parse(spec)
-                    .ok_or_else(|| {
-                    RedDBError::Query(format!("invalid metrics rollup policy '{}'", spec))
-                })?;
-                if policy.source != "raw" {
-                    return Err(RedDBError::Query(format!(
-                        "invalid metrics rollup policy '{}': metrics v0 rollups must use raw as source",
-                        spec
-                    )));
-                }
-                if !matches!(
-                    policy.aggregation.as_str(),
-                    "avg" | "sum" | "min" | "max" | "count"
-                ) {
-                    return Err(RedDBError::Query(format!(
-                        "invalid metrics rollup policy '{}': supported aggregations are avg, sum, min, max, count",
-                        spec
-                    )));
-                }
-            }
             if let Some(raw_retention_ms) = query.default_ttl_ms {
                 self.inner
                     .db
@@ -511,8 +502,8 @@ impl RedDBRuntime {
                 );
             }
         }
-        let mut contract = if query.collection_model == CollectionModel::METRICS {
-            metrics_collection_contract(query)
+        let mut contract = if let Some(contract) = metrics_contract {
+            contract
         } else {
             keyed_collection_contract(
                 &query.name,
@@ -902,7 +893,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropTableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
@@ -1107,7 +1098,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropCollectionQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
@@ -2132,7 +2123,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropVcsRefQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         match query.kind {
             VcsRefKind::Branch => self.vcs_branch_delete(&query.name)?,
             VcsRefKind::Tag => self.vcs_tag_delete(&query.name)?,
@@ -2175,7 +2166,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropForkQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         if !self.drop_fork_store(&query.name)? && !query.if_exists {
             return Err(RedDBError::NotFound(format!("store fork '{}'", query.name)));
         }
@@ -3009,7 +3000,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         if self.current_xid().is_some() {
             return Err(RedDBError::InvalidOperation(
                 "DROP INDEX is not supported inside an explicit transaction".to_string(),
@@ -3074,7 +3065,7 @@ impl RedDBRuntime {
         expected_model: CollectionModel,
         label: &str,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         if is_system_schema_name(name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
@@ -3156,7 +3147,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &TruncateQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         self.check_legacy_uuid_writable(&query.name)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
@@ -3216,7 +3207,15 @@ impl RedDBRuntime {
         }
 
         // Count before wiping so we can emit the aggregated truncate event.
-        let affected = self.truncate_collection_entities(&query.name)?;
+        let affected = if actual == CollectionModel::METRICS {
+            self.with_locks_of(&query.name, || {
+                self.vcs_reject_destructive_ddl(&query.name)?;
+                self.refuse_referenced_table_ddl(&query.name)?;
+                super::metrics_reset::truncate(&self.db(), Some(self), &query.name, None)
+            })?
+        } else {
+            self.truncate_collection_entities(&query.name)?
+        };
         // Emit 1 truncate event (not N delete events) for event-enabled collections.
         crate::runtime::mutation::emit_truncate_event_for_collection(self, &query.name, affected)?;
         self.inner
@@ -3275,16 +3274,16 @@ impl RedDBRuntime {
                 }
             }
         }
-        if ids.is_empty() {
-            return Ok(0);
+        let mut affected = 0;
+        if !ids.is_empty() {
+            let deleted_ids = self.delete_all_rows(name, &ids)?;
+            self.snapshot_manager().forget_closed(name);
+            for id in &deleted_ids {
+                store.context_index().remove_entity(*id);
+            }
+            affected = deleted_ids.len() as u64;
         }
-
-        let deleted_ids = self.delete_all_rows(name, &ids)?;
-        self.snapshot_manager().forget_closed(name);
-        for id in &deleted_ids {
-            store.context_index().remove_entity(*id);
-        }
-        Ok(deleted_ids.len() as u64)
+        Ok(affected)
     }
 
     fn drop_collection_storage(
@@ -3338,6 +3337,7 @@ impl RedDBRuntime {
         store
             .drop_collection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        self.inner.reconciled_rollups.lock().remove(name);
         self.forget_dropped_table_rls(name)?;
         self.inner.db.snapshot().invalidate_vector_index(name);
         self.inner

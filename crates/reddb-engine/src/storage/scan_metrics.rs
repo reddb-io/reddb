@@ -18,6 +18,16 @@ pub struct ScanMetrics {
     pub projection_rows_checked: u64,
     /// Totals for observed, ungrouped count scans on this statement thread.
     pub count_scan: Option<CountScan>,
+    pub document_scan: Option<DocumentScan>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct DocumentScan {
+    pub borrowed: bool,
+    pub scanned: u64,
+    pub materialized: u64,
+    pub fully_decoded: Option<u64>,
+    pub rejected_before_materialization: u64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -73,5 +83,22 @@ pub fn record_count(scan: CountScan) {
         total.resident += scan.resident;
         total.decoded += scan.decoded;
         total.matched += scan.matched;
+    });
+}
+
+pub fn record_document_scan(scan: DocumentScan) {
+    record(|metrics| {
+        let Some(total) = metrics.document_scan.as_mut() else {
+            metrics.document_scan = Some(scan);
+            return;
+        };
+        total.borrowed |= scan.borrowed;
+        total.scanned += scan.scanned;
+        total.materialized += scan.materialized;
+        total.fully_decoded = total
+            .fully_decoded
+            .zip(scan.fully_decoded)
+            .map(|(a, b)| a + b);
+        total.rejected_before_materialization += scan.rejected_before_materialization;
     });
 }

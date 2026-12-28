@@ -779,15 +779,16 @@ impl RedDBRuntime {
 
         // A MATCH leaves out the properties that the caller may not read. The
         // statement gate has refused a MATCH that names one of them.
-        let readable = |denied: &Option<super::authz::denied_columns::DeniedColumns>,
-                        properties: &HashMap<String, reddb_types::Value>| {
-            let mut properties = properties.clone();
-            if let Some(denied) = denied {
+        let readable =
+            |denied: &Option<super::authz::denied_columns::DeniedColumns>,
+             mut properties: HashMap<String, reddb_types::Value>| {
+                if let Some(denied) = denied {
+                    properties.retain(|name, value| {
+                        denied.check_fields([(name.as_str(), &*value)]).is_ok()
+                    });
+                }
                 properties
-                    .retain(|name, value| denied.check_fields([(name.as_str(), &*value)]).is_ok());
-            }
-            properties
-        };
+            };
 
         // First pass — gather nodes.
         for collection in &collections {
@@ -844,9 +845,8 @@ impl RedDBRuntime {
                         .map_err(|err| RedDBError::Query(err.to_string()))?;
                     allowed_nodes.insert(id_str.clone());
                     if collect_properties {
-                        if let EntityData::Node(node_data) = &entity.data {
-                            node_properties
-                                .insert(id_str, readable(&denied, &node_data.properties));
+                        if let EntityData::Node(node_data) = entity.data {
+                            node_properties.insert(id_str, readable(&denied, node_data.properties));
                         }
                     }
                     Ok(())
@@ -923,10 +923,10 @@ impl RedDBRuntime {
                         .add_edge_with_label(from_node, to_node, &edge_label, weight)
                         .map_err(|err| RedDBError::Query(err.to_string()))?;
                     if collect_properties {
-                        if let EntityData::Edge(edge_data) = &entity.data {
+                        if let EntityData::Edge(edge_data) = entity.data {
                             edge_properties.insert(
                                 (from_node.to_string(), edge_label, to_node.to_string()),
-                                readable(&denied, &edge_data.properties),
+                                readable(&denied, edge_data.properties),
                             );
                         }
                     }

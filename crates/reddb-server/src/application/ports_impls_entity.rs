@@ -410,7 +410,8 @@ fn document_body_from_row(
         Some(Value::Json(bytes)) => {
             // The stored body may be the native binary container (PRD-1398) or
             // plain JSON; decode either form back to JSON.
-            if let Some(body) = crate::document_body::decode_container_to_json(bytes) {
+            // The caller changes some fields and stores all of them.
+            if let Some(body) = crate::document_body::decode_container_to_stored_json(bytes) {
                 Ok(body)
             } else {
                 crate::json::from_slice(bytes).map_err(|err| {
@@ -450,7 +451,7 @@ fn document_body_set_operation(column: &str, value: Value) -> PatchEntityOperati
     PatchEntityOperation {
         op: PatchEntityOperationType::Set,
         path: field.split('.').map(str::to_string).collect(),
-        value: Some(value.to_json()),
+        value: Some(value.to_stored_json()),
     }
 }
 
@@ -3018,7 +3019,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
         crate::runtime::impl_kv::KvAtomicOps::new(self).delete(
             crate::catalog::CollectionModel::KV,
             collection,
@@ -3413,7 +3414,7 @@ impl RedDBRuntime {
         input: DeleteEntityInput,
         reviewed: Option<&crate::storage::UnifiedEntity>,
     ) -> RedDBResult<DeleteEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
         let _row_policies = self
             .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Delete])?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;

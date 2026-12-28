@@ -414,6 +414,12 @@ fn eval_binary(
     if op == BinOp::Eq {
         if let Some(array) = rhs.any_array_operand() {
             let array = evaluate_with_literal_decoder(array, row, decode_literal)?;
+            let array = match &array {
+                Value::Json(bytes) => {
+                    super::runtime::values::decode_json_array(bytes).unwrap_or(array)
+                }
+                _ => array,
+            };
             if !matches!(array, Value::Null | Value::Array(_)) {
                 return Err(EvalError::OperatorMismatch {
                     op,

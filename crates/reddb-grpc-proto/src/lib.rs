@@ -70,9 +70,9 @@ pub use client::RedDBClient;
 // bytes the RedWire HelloAck embeds base64-wrapped. (Issue #166)
 pub use reddb_wire::topology as topology_schema;
 pub use reddb_wire::{
-    decode_topology, encode_topology, Endpoint as TopologyEndpoint, ReplicaInfo as TopologyReplica,
-    Topology, TopologyError, MAX_KNOWN_TOPOLOGY_VERSION, TOPOLOGY_HEADER_SIZE,
-    TOPOLOGY_WIRE_VERSION_V1,
+    decode_topology, encode_topology, grpc_max_message_bytes, Endpoint as TopologyEndpoint,
+    ReplicaInfo as TopologyReplica, Topology, TopologyError, MAX_KNOWN_TOPOLOGY_VERSION,
+    TOPOLOGY_HEADER_SIZE, TOPOLOGY_WIRE_VERSION_V1,
 };
 
 #[cfg(test)]

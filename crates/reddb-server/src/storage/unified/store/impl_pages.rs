@@ -1,7 +1,7 @@
 use super::*;
 use parking_lot::RwLock;
 
-const CHECKPOINT_BATCH_BYTES: usize = 1024 * 1024;
+pub(super) const CHECKPOINT_BATCH_BYTES: usize = 1024 * 1024;
 // Spread large tree writes over the build instead of pushing the entire
 // collection to the device just before publishing the catalog.
 const CHECKPOINT_WRITEBACK_BYTES: usize = 16 * CHECKPOINT_BATCH_BYTES;
@@ -1951,6 +1951,7 @@ impl UnifiedStore {
             range_cursor_ids: parking_lot::RwLock::default(),
             versioned_reads: parking_lot::RwLock::default(),
             timeseries_series_cache: parking_lot::RwLock::default(),
+            timeseries_tag_cache: parking_lot::RwLock::default(),
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
@@ -1964,6 +1965,7 @@ impl UnifiedStore {
             snapshot_manager: std::sync::OnceLock::new(),
             checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
+            disk_room: Default::default(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -2231,6 +2233,7 @@ impl UnifiedStore {
             range_cursor_ids: parking_lot::RwLock::default(),
             versioned_reads: parking_lot::RwLock::default(),
             timeseries_series_cache: parking_lot::RwLock::default(),
+            timeseries_tag_cache: parking_lot::RwLock::default(),
             retired_btrees: parking_lot::Mutex::new(Vec::new()),
             ownership_catalog_epoch: AtomicU64::new(0),
             ownership_active_epoch: AtomicU64::new(0),
@@ -2244,6 +2247,7 @@ impl UnifiedStore {
             snapshot_manager: std::sync::OnceLock::new(),
             checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
+            disk_room: Default::default(),
             #[cfg(test)]
             test_fail_deferred_wal_append: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -3752,6 +3756,19 @@ impl UnifiedStore {
             self.full_compact_clean.store(false, Ordering::Release);
         }
         self.ensure_pager_writeback_available()?;
+        // A save that fails in the middle ends all writes until a restart. One in
+        // the middle of the replay keeps the log, so the next start repeats it,
+        // and without a start nobody could delete anything.
+        if truncate_wal {
+            self.check_disk_room_for_save(deferral, |name| match repack_scope {
+                RepackScope::All => Some(true),
+                RepackScope::Collection(target) if target == name => Some(true),
+                // Its copy is on the disk already.
+                _ => prepared
+                    .is_some_and(|copies| copies.get(name).is_some())
+                    .then_some(false),
+            })?;
+        }
         // When invoked directly without a caller-supplied `PreparedPrimary`
         // (for example `store.persist()`) and the caller does not already hold
         // `vault_publication_lock`, run the off-lock staging phase before
@@ -4158,8 +4175,19 @@ impl UnifiedStore {
                     let copy_waits_for_reader = !by_reader
                         && backing_wait()
                             .is_some_and(|wait| manager.reserve_backing(wait).is_none());
-                    if may_defer && (by_reader || copy_waits_for_reader) {
-                        let reason = if copy_waits_for_reader {
+                    // A copy that uses up the disk ends all writes until a
+                    // restart. Without room it waits like one for a reader.
+                    let no_room = deferral == super::checkpoint_delta::ReaderDeferral::Allowed
+                        && self.commit.is_some()
+                        && !by_reader
+                        && !copy_waits_for_reader
+                        && btree_indices
+                            .get(name)
+                            .is_some_and(|tree| !self.disk_has_room_for_copy(name, manager, tree));
+                    if no_room || may_defer && (by_reader || copy_waits_for_reader) {
+                        let reason = if no_room {
+                            "the disk has no room for a copy"
+                        } else if copy_waits_for_reader {
                             "installing a copy would wait for a reader of the base"
                         } else {
                             reason
@@ -4939,6 +4967,151 @@ mod checkpoint_work_tests {
             assert_eq!(row.get("id"), Some(&Value::BigInt(id)));
             assert_eq!(row.get("amount"), Some(&Value::BigInt(amount)));
         }
+    }
+
+    #[test]
+    fn disk_preflight_checks_pending_and_deferred_points_before_counting_on_an_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = open_bounded(&dir.path().join("preflight.rdb"));
+        rt.execute_query("CREATE TIMESERIES ticks").unwrap();
+        let append = |time| {
+            rt.execute_query(&format!(
+                "INSERT INTO ticks (metric, value, tags, timestamp) VALUES ('cpu', 1.0, {{host: 's'}}, {time})"
+            ))
+            .unwrap();
+        };
+        append(1_700_000_000_000_000_000u64);
+        rt.checkpoint().unwrap();
+        append(1_700_000_000_000_000_001u64);
+        let db = rt.db();
+        let store = db.store();
+        let manager = store.get_collection("ticks").unwrap();
+        let id = {
+            let versions = store.checkpoint_versions.read();
+            let changed = manager
+                .checkpoint_mutations_since(&versions["ticks"].segments)
+                .unwrap();
+            assert_eq!(changed.len(), 1);
+            changed[0]
+        };
+        assert_eq!(store.why_next_save_copies("ticks"), None);
+        let reason = Some("point changes are not an append above the published IDs");
+        assert!(store.pending_vault_versions.write().insert(id));
+        assert_eq!(store.why_next_save_copies("ticks"), reason);
+        assert!(store.pending_vault_versions.write().remove(&id));
+        assert_eq!(store.why_next_save_copies("ticks"), None);
+        let previous = store
+            .checkpoint_versions
+            .write()
+            .get_mut("ticks")
+            .unwrap()
+            .deferred_rows
+            .take();
+        assert_eq!(store.why_next_save_copies("ticks"), reason);
+        store
+            .checkpoint_versions
+            .write()
+            .get_mut("ticks")
+            .unwrap()
+            .deferred_rows = previous;
+        assert_eq!(store.why_next_save_copies("ticks"), None);
+    }
+
+    #[test]
+    fn point_checkpoints_append_bounded_batches_and_recover_a_crash() {
+        const CHILD: &str = "REDDB_TEST_POINT_CHECKPOINT_PATH";
+        const END: u64 = 1_700_000_000_000_000_000;
+        let append = |rt: &crate::RedDBRuntime, rows: std::ops::Range<u64>| {
+            let values = rows
+                .map(|n| format!("('cpu', {n}.0, {{host: 's'}}, {})", END - n))
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!(
+                "INSERT INTO ticks (metric, value, tags, timestamp) VALUES {values}"
+            ))
+            .unwrap();
+        };
+        let verify = |rt: &crate::RedDBRuntime, count: usize| {
+            let rows = rt
+                .execute_query(
+                    "SELECT value FROM ticks WHERE tags.host = 's' ORDER BY timestamp DESC",
+                )
+                .unwrap()
+                .result
+                .records;
+            assert_eq!(rows.len(), count);
+            for (n, row) in rows.iter().enumerate() {
+                assert_eq!(row.get("value"), Some(&Value::Float(n as f64)));
+            }
+        };
+        if let Some(path) = std::env::var_os(CHILD) {
+            let rt = open_bounded(Path::new(&path));
+            verify(&rt, 514);
+            append(&rt, 514..523);
+            let mut compared = false;
+            at_checkpoint_points(Some(Box::new(move |point| {
+                compared |= point == "compared:ticks";
+                if point == "collections" && compared {
+                    std::process::exit(74);
+                }
+            })));
+            rt.checkpoint().unwrap();
+            panic!("point append did not reach the sparse checkpoint");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ticks.rdb");
+        {
+            let rt = open_bounded(&path);
+            rt.execute_query("CREATE TIMESERIES ticks").unwrap();
+            append(&rt, 0..1);
+            rt.checkpoint().unwrap();
+            append(&rt, 1..513);
+            append(&rt, 513..514);
+            take_republished_collections();
+            rt.checkpoint().unwrap();
+            let copies = take_republished_collections();
+            assert!(
+                !copies.iter().any(|s| s.starts_with("ticks:")),
+                "{copies:?}"
+            );
+            let capabilities = rt
+                .db()
+                .store()
+                .pager
+                .as_ref()
+                .unwrap()
+                .required_capabilities();
+            assert_ne!(
+                capabilities & reddb_file::file_format::FILE_CAPABILITY_SEALED_SERIES,
+                0
+            );
+            verify(&rt, 514);
+            assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+        }
+        scrub_reopened(&path);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, &path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(74),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        {
+            let rt = open_bounded(&path);
+            verify(&rt, 523);
+            assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+        }
+        scrub_reopened(&path);
+        verify(&open_bounded(&path), 523);
     }
 
     #[test]

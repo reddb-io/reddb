@@ -14,3 +14,8 @@
 # carry a crate-level `#![allow(clippy::too_many_lines)]` so the gate bites
 # on new/changed code rather than the pre-existing tree.
 too-many-lines-threshold = 200
+
+[[disallowed-methods]]
+path = "reddb_grpc_proto::supervisor::red_db_supervisor_client::RedDbSupervisorClient::new"
+reason = "it refuses answers above 4 MiB; use replication::supervisor::supervisor_client"
+allow-invalid = true
