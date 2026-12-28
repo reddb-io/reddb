@@ -4970,6 +4970,54 @@ mod checkpoint_work_tests {
     }
 
     #[test]
+    fn disk_preflight_checks_pending_and_deferred_points_before_counting_on_an_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = open_bounded(&dir.path().join("preflight.rdb"));
+        rt.execute_query("CREATE TIMESERIES ticks").unwrap();
+        let append = |time| {
+            rt.execute_query(&format!(
+                "INSERT INTO ticks (metric, value, tags, timestamp) VALUES ('cpu', 1.0, {{host: 's'}}, {time})"
+            ))
+            .unwrap();
+        };
+        append(1_700_000_000_000_000_000u64);
+        rt.checkpoint().unwrap();
+        append(1_700_000_000_000_000_001u64);
+        let db = rt.db();
+        let store = db.store();
+        let manager = store.get_collection("ticks").unwrap();
+        let id = {
+            let versions = store.checkpoint_versions.read();
+            let changed = manager
+                .checkpoint_mutations_since(&versions["ticks"].segments)
+                .unwrap();
+            assert_eq!(changed.len(), 1);
+            changed[0]
+        };
+        assert_eq!(store.why_next_save_copies("ticks"), None);
+        let reason = Some("point changes are not an append above the published IDs");
+        assert!(store.pending_vault_versions.write().insert(id));
+        assert_eq!(store.why_next_save_copies("ticks"), reason);
+        assert!(store.pending_vault_versions.write().remove(&id));
+        assert_eq!(store.why_next_save_copies("ticks"), None);
+        let previous = store
+            .checkpoint_versions
+            .write()
+            .get_mut("ticks")
+            .unwrap()
+            .deferred_rows
+            .take();
+        assert_eq!(store.why_next_save_copies("ticks"), reason);
+        store
+            .checkpoint_versions
+            .write()
+            .get_mut("ticks")
+            .unwrap()
+            .deferred_rows = previous;
+        assert_eq!(store.why_next_save_copies("ticks"), None);
+    }
+
+    #[test]
     fn point_checkpoints_append_bounded_batches_and_recover_a_crash() {
         const CHILD: &str = "REDDB_TEST_POINT_CHECKPOINT_PATH";
         const END: u64 = 1_700_000_000_000_000_000;
