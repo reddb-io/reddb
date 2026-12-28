@@ -484,6 +484,42 @@ fn num_lt(kind: NumKind, a: &[u8; 8], b: &[u8; 8]) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GaugeEncoding {
+    Adaptive,
+    Xor,
+}
+
+fn encode_column_stream(
+    column: &ColumnInput<'_>,
+    gauge_encoding: GaugeEncoding,
+) -> Result<(u8, Vec<u8>), CodecError> {
+    const MAX_TRIAL_BYTES: usize = 64 * 1024;
+
+    let codecs = select_codecs(column.logical_type, column.semantics);
+    let tag = codecs.first().unwrap_or(&ColumnCodec::None).tag();
+    let stream = encode_bytes(&codecs, column.data)?;
+    if column.semantics != ColumnSemantics::Gauge
+        || gauge_encoding == GaugeEncoding::Xor
+        || column.data.len() > MAX_TRIAL_BYTES
+        || stream.len() <= column.data.len() / 2
+    {
+        return Ok((tag, stream));
+    }
+
+    let mut best = (tag, stream);
+    for codec in [ColumnCodec::Lz4, ColumnCodec::None] {
+        if codec == ColumnCodec::None && best.1.len() <= column.data.len() {
+            break;
+        }
+        let candidate = encode_bytes(std::slice::from_ref(&codec), column.data)?;
+        if candidate.len() < best.1.len() {
+            best = (codec.tag(), candidate);
+        }
+    }
+    Ok(best)
+}
+
 /// Serialize `columns` into the v1 `RDCC` layout. Each column's raw bytes
 /// run through the codec chain [`select_codecs`] picks from its
 /// [`ColumnSemantics`]; the directory records the *leading* (semantic)
@@ -497,6 +533,26 @@ pub fn write_column_block(
     max_ts_ns: u64,
     granule_size: u32,
     columns: &[ColumnInput<'_>],
+) -> Result<Vec<u8>, ColumnBlockError> {
+    write_column_block_with_gauge_encoding(
+        chunk_id,
+        schema_ref,
+        row_count,
+        (min_ts_ns, max_ts_ns),
+        granule_size,
+        columns,
+        GaugeEncoding::Adaptive,
+    )
+}
+
+pub(crate) fn write_column_block_with_gauge_encoding(
+    chunk_id: u64,
+    schema_ref: u64,
+    row_count: u64,
+    (min_ts_ns, max_ts_ns): (u64, u64),
+    granule_size: u32,
+    columns: &[ColumnInput<'_>],
+    gauge_encoding: GaugeEncoding,
 ) -> Result<Vec<u8>, ColumnBlockError> {
     let column_count = columns.len();
 
@@ -513,9 +569,9 @@ pub fn write_column_block(
     let mut granule_blobs: Vec<Vec<u8>> = Vec::with_capacity(column_count);
     let mut bloom_blobs: Vec<Vec<u8>> = Vec::with_capacity(column_count);
     for col in columns {
-        let codecs = select_codecs(col.logical_type, col.semantics);
-        codec_tags.push(codecs.first().unwrap_or(&ColumnCodec::None).tag());
-        streams.push(encode_bytes(&codecs, col.data)?);
+        let (tag, stream) = encode_column_stream(col, gauge_encoding)?;
+        codec_tags.push(tag);
+        streams.push(stream);
         granule_blobs.push(
             build_granule_index(col.logical_type, granule_size, col.data)
                 .map(|gi| gi.serialize())
@@ -792,6 +848,35 @@ mod tests {
             u64::from_le_bytes(ts_gi.granules[3].max.clone().try_into().unwrap()),
             *ts.last().unwrap()
         );
+    }
+
+    #[test]
+    fn gauge_trials_respect_the_size_limit_and_reject_ragged_input() -> Result<(), CodecError> {
+        let data: Vec<u8> = (0..8193u64)
+            .flat_map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes())
+            .collect();
+        let mut column = ColumnInput {
+            column_id: 1,
+            logical_type: 3,
+            semantics: ColumnSemantics::Gauge,
+            data: &data,
+        };
+        let previous = encode_column_stream(&column, GaugeEncoding::Xor)?;
+        assert!(previous.1.len() > data.len());
+        assert_eq!(
+            encode_column_stream(&column, GaugeEncoding::Adaptive)?,
+            previous
+        );
+        column.data = &data[..8192 * 8];
+        let (tag, stream) = encode_column_stream(&column, GaugeEncoding::Adaptive)?;
+        assert_eq!(tag, ColumnCodec::None.tag());
+        assert_eq!(decode_bytes(&stream)?, column.data);
+        column.data = &data[..7];
+        assert!(matches!(
+            encode_column_stream(&column, GaugeEncoding::Adaptive),
+            Err(CodecError::InvalidPayload(_))
+        ));
+        Ok(())
     }
 
     #[test]

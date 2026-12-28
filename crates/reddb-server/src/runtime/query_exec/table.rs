@@ -243,6 +243,123 @@ fn matches_tag_series(
     true
 }
 
+fn latest_tagged_series(
+    query: &TableQuery,
+    projections: &[Projection],
+    candidates: Option<&std::collections::HashSet<u64>>,
+) -> Option<u64> {
+    let candidates = candidates?;
+    let [order] = query.order_by.as_slice() else {
+        return None;
+    };
+    if candidates.len() != 1
+        || query.as_of.is_some()
+        || query.limit != Some(1)
+        || query.offset.unwrap_or_default() != 0
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || query.sessionize.is_some()
+        || order.ascending
+        || order.expr.is_some()
+        || !matches!(&order.field, FieldRef::TableColumn { table, column }
+            if column == "timestamp" && table.is_empty())
+        || projections.iter().any(|projection| {
+            matches!(projection, Projection::Alias(_, alias) | Projection::Field(_, Some(alias))
+                if alias.eq_ignore_ascii_case("timestamp"))
+        })
+        || std::env::var_os("REDDB_DISABLE_TOPK").is_some()
+    {
+        return None;
+    }
+    candidates.iter().next().copied()
+}
+
+fn resident_series_maximum(
+    manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
+    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+    series: u64,
+) -> RedDBResult<Option<(UnifiedEntity, SegmentScanStats)>> {
+    use crate::storage::{EntityId, SegmentManager};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Weak};
+
+    struct Maxima {
+        owner: Weak<SegmentManager>,
+        revisions: Vec<(u64, u64)>,
+        points: HashMap<u64, (u64, Option<EntityId>)>,
+    }
+    static CACHE: parking_lot::Mutex<Option<Maxima>> = parking_lot::Mutex::new(None);
+    const SERIES_LIMIT: usize = 4096;
+    let revisions = manager.checkpoint_revisions();
+    if revisions.len() > 1024 || manager.has_backing() {
+        return Ok(None);
+    }
+    let cached = CACHE
+        .lock()
+        .as_ref()
+        .filter(|index| {
+            index.owner.as_ptr() == Arc::as_ptr(manager) && index.revisions == revisions
+        })
+        .map(|index| index.points.get(&series).copied());
+    let mut stats = SegmentScanStats::default();
+    let maximum = if let Some(point) = cached {
+        point
+    } else {
+        let mut points = HashMap::new();
+        let Some(scanned) = crate::runtime::function_budget::scan(
+            |visit| manager.scan_resident_if_all_visible(snapshot, visit),
+            |entity| {
+                let EntityData::TimeSeries(point) = &entity.data else {
+                    return true;
+                };
+                let Some(id) = point.series_id else {
+                    return true;
+                };
+                if let Some((time, winner)) = points.get_mut(&id) {
+                    if point.timestamp_ns > *time {
+                        *time = point.timestamp_ns;
+                        *winner = Some(entity.id);
+                    } else if point.timestamp_ns == *time {
+                        *winner = None;
+                    }
+                } else if points.len() < SERIES_LIMIT {
+                    points.insert(id, (point.timestamp_ns, Some(entity.id)));
+                }
+                true
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        stats = scanned;
+        if manager.has_backing() || revisions != manager.checkpoint_revisions() {
+            return Ok(None);
+        }
+        let point = points.get(&series).copied();
+        *CACHE.lock() = Some(Maxima {
+            owner: Arc::downgrade(manager),
+            revisions: revisions.clone(),
+            points,
+        });
+        point
+    };
+    let Some((timestamp, Some(id))) = maximum else {
+        return Ok(None);
+    };
+    let Some(entity) = manager.get(id) else {
+        return Ok(None);
+    };
+    if !matches!(&entity.data, EntityData::TimeSeries(point)
+        if point.series_id == Some(series) && point.timestamp_ns == timestamp)
+        || entity.id != id
+        || manager.has_backing()
+        || revisions != manager.checkpoint_revisions()
+    {
+        return Ok(None);
+    }
+    Ok(Some((entity, stats)))
+}
+
 /// Lazy 256-row physical-block Top-K acceleration for filtered `ORDER BY <time_column> DESC LIMIT K`
 /// queries on backed Hypertables (`B-79b`).
 ///
@@ -339,8 +456,7 @@ fn try_scan_hypertable_filtered_top_k_records(
         .and_then(|f| ht_cache::necessary_i64_time_window(f, &spec.time_column, table_alias));
     let stored = StoredRows::of(db, table_name);
 
-    let materialize = |entity: &crate::storage::UnifiedEntity| -> Option<UnifiedRecord> {
-        let hydrated = stored.read(entity);
+    let materialize = |hydrated: std::borrow::Cow<'_, UnifiedEntity>| -> Option<UnifiedRecord> {
         if !select_cols.is_empty() {
             if let Some(idx_map) = schema_col_indices {
                 super::super::record_search::runtime_table_record_with_col_indices(
@@ -355,10 +471,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     )
                 })
                 .or_else(|| {
-                    runtime_table_record_from_entity_projected(
-                        hydrated.as_ref().clone(),
-                        select_cols,
-                    )
+                    runtime_table_record_from_entity_projected(hydrated.into_owned(), select_cols)
                 })
             } else {
                 super::super::record_search::runtime_table_record_from_entity_ref_projected(
@@ -366,19 +479,16 @@ fn try_scan_hypertable_filtered_top_k_records(
                     select_cols,
                 )
                 .or_else(|| {
-                    runtime_table_record_from_entity_projected(
-                        hydrated.as_ref().clone(),
-                        select_cols,
-                    )
+                    runtime_table_record_from_entity_projected(hydrated.into_owned(), select_cols)
                 })
             }
         } else if lean_select_star {
             super::super::record_search::runtime_table_record_lean_in_collection(
-                hydrated.as_ref().clone(),
+                hydrated.into_owned(),
                 &query.table,
             )
         } else {
-            runtime_table_record_from_entity(hydrated.as_ref().clone())
+            runtime_table_record_from_entity(hydrated.into_owned())
         }
     };
 
@@ -489,7 +599,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     resident_ok = false;
                     return false;
                 };
-                if let Some(rec) = materialize(entity) {
+                if let Some(rec) = materialize(hydrated) {
                     push_match(&mut top_ts, &mut candidates, top_k, ts, entity.id, rec);
                 }
                 true
@@ -617,7 +727,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     if !matched {
                         continue;
                     }
-                    if let Some(rec) = materialize(&entity) {
+                    if let Some(rec) = materialize(hydrated) {
                         push_match(&mut top_ts, &mut candidates, top_k, ts, entity.id, rec);
                     }
                 }
@@ -4093,8 +4203,46 @@ fn execute_runtime_canonical_table_query_inner(
             }
             if !bitmap_handled && !borrowed_doc_handled {
                 let mut rejected = 0;
+                let maximum = if residual_filter.is_none()
+                    && !db.collection_has_timed_visibility(table_name)
+                    && !scatter_scoped
+                    && !lean_select_star
+                    && !manager.has_backing()
+                    && !crate::runtime::function_budget::stored_function_active()
+                    && !crate::runtime::masking::any_active_masking()
+                    && !snapshot.as_ref().is_some_and(|ctx| {
+                        ctx.branch.is_some()
+                            || ctx.serializable_reader.is_some()
+                            || !ctx.own_xids.is_empty()
+                            || ctx.index_is_behind(table_name)
+                    }) {
+                    match latest_tagged_series(
+                        query,
+                        &effective_projections,
+                        tag_series_candidates.as_ref(),
+                    ) {
+                        Some(id) => resident_series_maximum(&manager, snapshot.as_ref(), id)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let scan_stats = crate::runtime::function_budget::try_scan_result(
                     |visit| {
+                        if let Some((entity, stats)) = &maximum {
+                            if crate::storage::SegmentManager::scan_entity_visible(
+                                snapshot.as_ref(),
+                                entity,
+                            ) && db
+                                .store()
+                                .get_collection(table_name)
+                                .is_some_and(|current| std::sync::Arc::ptr_eq(&manager, &current))
+                                && db.entity_visible_at_read(table_name, entity)
+                            {
+                                visit(entity);
+                                return Ok(*stats);
+                            }
+                        }
                         manager.try_scan_for_each_zoned_with_stats(
                             snapshot.as_ref(),
                             &zone_preds,

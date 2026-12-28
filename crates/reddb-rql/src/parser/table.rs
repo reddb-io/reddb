@@ -870,6 +870,7 @@ impl<'a> Parser<'a> {
                 || (matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
                     && !self.is_clause_keyword()
                     && !self.is_latest_on()?
+                    && !self.unaliased_asof_join()?
                     && !self.is_fetch_clause()?)
             {
                 Some(self.expect_ident()?)
@@ -931,7 +932,8 @@ impl<'a> Parser<'a> {
             }
         };
 
-        if self.is_join_keyword() {
+        let asof = self.at_asof_join()?;
+        if self.is_join_keyword() || asof {
             if !query.distinct_on.is_empty() {
                 return Err(ParseError::new(
                     "DISTINCT ON across JOIN inputs is not supported",
@@ -950,6 +952,10 @@ impl<'a> Parser<'a> {
                 }
                 join.return_items = return_items;
                 join.return_ = return_;
+            }
+            if asof {
+                super::joined_select::project_asof_lookup(&mut expr)
+                    .map_err(|message| ParseError::new(message, self.position()))?;
             }
             return self.with_checked_selects(expr);
         }
@@ -1250,6 +1256,9 @@ impl<'a> Parser<'a> {
         if contains_nested_aggregate(&expr)
             && !is_plain_aggregate_expr(&expr)
             && !is_computed_array_aggregate(&expr)
+            && !matches!(&expr, Expr::FunctionCall { name, args, .. }
+                if (name.eq_ignore_ascii_case("LOCF") || name.eq_ignore_ascii_case("INTERPOLATE"))
+                    && matches!(args.as_slice(), [arg] if is_plain_aggregate_expr(arg)))
             && conditional_max_condition(&expr).is_none_or(contains_nested_aggregate)
         {
             return Err(ParseError::new(

@@ -18,6 +18,33 @@ LATEST ON timestamp PARTITION BY tags.sensor;</code></pre>
 <p>The filter runs first. Each sensor contributes one row, ordered by sensor. Missing sensor tags form one group. Use <code>PARTITION BY metric, tags.sensor</code> for one row per metric and sensor. Apply <code>LIMIT</code> and <code>OFFSET</code> to page through the groups.</p>
 <p>If timestamps tie, either sample can be returned. To choose a specific row, use <code>SELECT DISTINCT ON (tags.sensor) *</code> with <code>ORDER BY tags.sensor, timestamp DESC, rid DESC</code>.</p>
 
+<h2 id="gapfill">Fill gaps between samples</h2>
+<pre><code class="language-sql">INSERT INTO readings (metric, value, tags, timestamp)
+VALUES ('temperature_c', 22, {"sensor":"s1"}, 1704067320000000000);
+SELECT tags.sensor AS sensor, time_bucket_gapfill(1m) AS minute,
+       AVG(value) AS observed, LOCF(AVG(value)) AS carried,
+       INTERPOLATE(AVG(value)) AS estimated
+FROM readings
+WHERE metric = 'temperature_c'
+  AND timestamp &gt;= 1704067200000000000 AND timestamp &lt; 1704067380000000000
+GROUP BY tags.sensor, minute
+ORDER BY sensor, minute;</code></pre>
+<p>The middle minute has no sample. Its observed average is <code>NULL</code>. <code>LOCF</code> carries 18 forward and <code>INTERPOLATE</code> estimates 20 between 18 and 22. Interpolation needs a reading on both sides. Each sensor is filled independently.</p>
+<p>Give every output an alias and specify both time bounds in nanoseconds. Buckets align with the Unix epoch and include partial minutes at either edge of the window. The query fills gaps before applying <code>ORDER BY</code>, <code>OFFSET</code> and <code>LIMIT</code>. The materialization limit applies to the full grid, up to 100,000 rows and one million cells.</p>
+
+<h2 id="asof">Find the price in effect at each trade</h2>
+<p>Use the same metric name for an instrument in the trade and quote collections. An <code>ASOF LEFT JOIN</code> keeps every trade and finds the most recent quote at or before its timestamp.</p>
+<pre><code class="language-sql">SELECT t.value AS trade, q.value AS quote
+FROM ticks t ASOF LEFT JOIN quotes q
+ON t.timestamp &gt;= q.timestamp AND t.metric = q.metric
+ORDER BY t.timestamp;</code></pre>
+<p>When quotes have equal timestamps, the highest row ID wins. To omit trades without a match, use <code>ASOF JOIN</code>. Use qualified columns and at most one equality key. Each left row performs a lookup on the right.</p>
+
+<h2 id="late-samples">Refresh recent buckets after a late arrival</h2>
+<pre><code class="language-sql">SELECT CA_REGISTER('total', 'ticks', '1m', 's', 'sum', 'value', '5s', '150s');
+SELECT CA_REFRESH('total', '2m');</code></pre>
+<p>Run the refresh after committing new data. The duration requests a lookback over previously closed buckets. The job reserves space for forward progress and replaces the overlapping sums, so a repeat refresh can pick up late points without counting them twice. The per-job time limit must fit a full bucket. Registrations persist across restart. Refresh again to rebuild the in-memory results.</p>
+
 <h2 id="operational-data">Choose what to record</h2>
 <p>Use the <a href="{{page:collections/api-metrics}}">metrics profile</a> for Prometheus samples and service dashboards. For a timestamped row with several fields and explicit time partitions, consider a <a href="{{page:collections/api-metrics}}#chunks">hypertable</a>.</p>
 <p>If you need the message or trace ID behind an individual failure, keep that event in a <a href="{{page:collections/streams}}">stream</a>.</p>

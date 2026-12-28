@@ -2277,6 +2277,9 @@ impl RedDBRuntime {
                     tests::after_batch_insert(inserted_count);
                 }
             } else {
+                let mut batch_tags = (matches!(query.entity_type, InsertEntityType::Row)
+                    && effective_rows.len() > 1)
+                    .then(super::impl_timeseries::TimeseriesInsertBatch::default);
                 for row_values in &effective_rows {
                     if row_values.len() != query.columns.len() {
                         return Err(RedDBError::Query(format!(
@@ -2307,7 +2310,12 @@ impl RedDBRuntime {
                                 query.expires_at_ms,
                                 &query.with_metadata,
                             );
-                            self.insert_timeseries_point(&query.table, fields, metadata)?;
+                            self.insert_timeseries_point_in_batch(
+                                &query.table,
+                                fields,
+                                metadata,
+                                batch_tags.as_mut(),
+                            )?;
                             #[cfg(test)]
                             tests::after_batch_insert(inserted_count + 1);
                         }
@@ -2875,14 +2883,24 @@ impl RedDBRuntime {
         fields: Vec<(String, Value)>,
         metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<EntityId> {
+        self.insert_timeseries_point_in_batch(collection, fields, metadata, None)
+    }
+
+    fn insert_timeseries_point_in_batch(
+        &self,
+        collection: &str,
+        fields: Vec<(String, Value)>,
+        metadata: Vec<(String, MetadataValue)>,
+        batch: Option<&mut super::impl_timeseries::TimeseriesInsertBatch>,
+    ) -> RedDBResult<EntityId> {
         if self.vcs_is_versioned(collection)? {
             let store = self.db().store();
             let _publication = store.vault_publication_lock.lock();
             self.with_versioned_graph_insert(|| {
-                self.insert_timeseries_point_inner(collection, fields, metadata)
+                self.insert_timeseries_point_inner(collection, fields, metadata, batch)
             })
         } else {
-            self.insert_timeseries_point_inner(collection, fields, metadata)
+            self.insert_timeseries_point_inner(collection, fields, metadata, batch)
         }
     }
 
@@ -2891,6 +2909,7 @@ impl RedDBRuntime {
         collection: &str,
         mut fields: Vec<(String, Value)>,
         mut metadata: Vec<(String, MetadataValue)>,
+        batch: Option<&mut super::impl_timeseries::TimeseriesInsertBatch>,
     ) -> RedDBResult<EntityId> {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         crate::runtime::mutation::enforce_tenant_fields(self, collection, &mut fields)?;
@@ -2942,15 +2961,25 @@ impl RedDBRuntime {
         let value = find_timeseries_value(&columns, &values, &metric)?.unwrap_or(1.0);
         let timestamp_ns =
             find_timeseries_timestamp_ns(&columns, &values)?.unwrap_or_else(current_unix_ns);
-        let mut tags = find_timeseries_tags(&columns, &values)?;
-        if let Some(ref name) = event_name_opt {
-            tags.entry("event_name".to_string())
-                .or_insert_with(|| name.clone());
-        }
-        if let Some(ref payload) = payload_opt {
-            tags.entry("payload".to_string())
-                .or_insert_with(|| payload.clone());
-        }
+        let prepared = match batch {
+            Some(batch) if event_name_opt.is_none() && payload_opt.is_none() => {
+                batch.prepare(fields)?
+            }
+            _ => None,
+        };
+        let mut row_tags;
+        let (tags, key) = if let Some(prepared) = prepared {
+            (&prepared.tags, Some(&mut prepared.key))
+        } else {
+            row_tags = find_timeseries_tags(&columns, &values)?;
+            if let Some(name) = event_name_opt {
+                row_tags.entry("event_name".to_string()).or_insert(name);
+            }
+            if let Some(payload) = payload_opt {
+                row_tags.entry("payload".to_string()).or_insert(payload);
+            }
+            (&row_tags, None)
+        };
         let fields = extract_remaining_properties(
             &columns,
             &values,
@@ -2967,7 +2996,7 @@ impl RedDBRuntime {
         );
         let mut index_fields = fields.clone();
         let growth = crate::runtime::memory_admission::estimate_timeseries_point_growth(
-            &metric, &tags, &fields,
+            &metric, tags, &fields,
         );
         self.check_memory_line(collection, growth)?;
         let _segment_reservation = self.admit_non_evictable_growth(
@@ -3006,11 +3035,12 @@ impl RedDBRuntime {
                 ),
             )?)
         };
-        let series_id = super::impl_timeseries::intern_timeseries_series(
+        let series_id = super::impl_timeseries::intern_timeseries_insert(
             self.inner.db.snapshot().store().as_ref(),
             collection,
             &metric,
-            &tags,
+            tags,
+            key,
         )?;
 
         let mut entity = UnifiedEntity::new(

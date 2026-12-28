@@ -74,6 +74,28 @@ const METRICS_ROUTES: &[RouteEntry] = &[RouteEntry::with_aliases(
 
 const PROMETHEUS_ROUTES: &[RouteEntry] = &[
     RouteEntry::with_aliases(
+        "prometheus.labels.get",
+        RouteMethod::Get,
+        "/api/v1/labels",
+        &[RouteAlias::canonical(
+            RouteMethod::Get,
+            "/prometheus/api/v1/labels",
+            "explicit Prometheus adapter namespace",
+        )],
+        prometheus_labels,
+    ),
+    RouteEntry::with_aliases(
+        "prometheus.label_values.get",
+        RouteMethod::Get,
+        "/api/v1/label/:name/values",
+        &[RouteAlias::canonical(
+            RouteMethod::Get,
+            "/prometheus/api/v1/label/:name/values",
+            "explicit Prometheus adapter namespace",
+        )],
+        prometheus_labels,
+    ),
+    RouteEntry::with_aliases(
         "prometheus.query.get",
         RouteMethod::Get,
         "/api/v1/query",
@@ -120,6 +142,11 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 
 fn metrics_scrape(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.metrics_for_probe(crate::runtime::probe_answers::METRICS_WAIT))
+}
+
+fn prometheus_labels(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let label = req.matched.params.get("name").map(String::as_str);
+    Some(server.handle_prometheus_labels(req.headers, req.query, label))
 }
 
 fn prometheus_query_get(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

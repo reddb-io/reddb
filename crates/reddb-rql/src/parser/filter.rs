@@ -579,7 +579,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse comparison operator
-    fn parse_compare_op(&mut self) -> Result<CompareOp, ParseError> {
+    pub(super) fn parse_compare_op(&mut self) -> Result<CompareOp, ParseError> {
         let op = match self.peek() {
             Token::Eq => CompareOp::Eq,
             Token::Ne => CompareOp::Ne,
