@@ -780,18 +780,12 @@ impl RedDBServer {
             .unwrap_or(100)
             .clamp(1, 1000);
 
-        let (watch_key, prefix) = key
-            .strip_suffix(".*")
-            .or_else(|| key.strip_suffix(".%2A"))
-            .or_else(|| key.strip_suffix(".%2a"))
-            .map(|prefix| (prefix, true))
-            .unwrap_or((key, false));
-        let batch = if prefix {
+        let batch = if let Some(prefix) = key.strip_suffix(".*") {
             self.runtime
-                .kv_watch_batch_since_prefix(collection, watch_key, since_lsn, limit)
+                .kv_watch_batch_since_prefix(collection, prefix, since_lsn, limit)
         } else {
             self.runtime
-                .kv_watch_batch_since(collection, watch_key, since_lsn, limit)
+                .kv_watch_batch_since(collection, key, since_lsn, limit)
         };
         let (events, scanned_through) = match batch {
             Ok(batch) => batch,
@@ -819,6 +813,11 @@ impl RedDBServer {
             body: body.into(),
             content_type: "text/event-stream",
             extra_headers: vec![
+                (
+                    "Cache-Control",
+                    HeaderEscapeGuard::header_value("no-store")
+                        .expect("static cache-control header is safe"),
+                ),
                 (
                     NEXT_LSN,
                     HeaderEscapeGuard::header_value(&scanned_through.to_string())
@@ -1542,16 +1541,17 @@ mod tests {
         let end = server.runtime.cdc_current_lsn();
         assert!(start < middle && middle < end);
 
-        let page = |key: &str, since: u64| {
-            let query = BTreeMap::from([
-                ("since_lsn".to_string(), since.to_string()),
-                ("limit".to_string(), limit.to_string()),
-            ]);
+        let page = |key: &str, since: Option<u64>| {
+            let mut query = BTreeMap::from([("limit".to_string(), limit.to_string())]);
+            if let Some(lsn) = since {
+                query.insert("since_lsn".to_string(), lsn.to_string());
+            }
             let response = server.handle_watch_kv("prices", key, &query);
             assert_eq!(response.status, 200);
             assert_eq!(response.content_type, "text/event-stream");
             let wire = String::from_utf8(response.to_http_bytes()).expect("UTF-8 response");
             let (head, body) = wire.split_once("\r\n\r\n").expect("HTTP headers");
+            assert!(head.contains("Cache-Control: no-store"));
             assert!(head.contains("Access-Control-Expose-Headers: X-RedDB-Next-LSN"));
             let cursor = head
                 .lines()
@@ -1562,18 +1562,44 @@ mod tests {
             (cursor, body.to_owned())
         };
         for key in ["fare42", "fare.*"] {
+            assert_eq!(page(key, None), (end, String::new()));
             for invalid in ["-1", "18446744073709551616", ""] {
                 let query = BTreeMap::from([("since_lsn".to_owned(), invalid.to_owned())]);
                 assert_eq!(server.handle_watch_kv("prices", key, &query).status, 400);
             }
-            let (cursor, body) = page(key, start);
+            let (cursor, body) = page(key, Some(start));
             assert_eq!(cursor, middle);
             assert!(body.is_empty());
-            let (cursor, body) = page(key, cursor);
+            let (cursor, body) = page(key, Some(cursor));
             assert_eq!(cursor, end);
             assert_eq!(body.matches("event: kv\n").count(), 1);
             assert!(body.contains(r#""key":"fare42""#));
-            assert_eq!(page(key, cursor), (end, String::new()));
+            assert_eq!(page(key, Some(cursor)), (end, String::new()));
+        }
+    }
+
+    #[test]
+    fn kv_watch_decodes_the_prefix_marker_once() {
+        let server = make_server();
+        for sql in ["CREATE KV prices", "KV PUT prices.fare42 = 95"] {
+            server.runtime.execute_query(sql).expect(sql);
+        }
+        for route in ["/collections/prices/kv", "/v1/kv/prices"] {
+            for (key, matches) in [("fare.%2A", true), ("fare.%252A", false)] {
+                let response = server.route(HttpRequest {
+                    method: "GET".to_string(),
+                    path: format!("{route}/{key}/watch"),
+                    query: BTreeMap::from([("since_lsn".to_string(), "0".to_string())]),
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                });
+                assert_eq!(response.status, 200);
+                assert_eq!(
+                    String::from_utf8_lossy(&response.body).contains(r#""key":"fare42""#),
+                    matches,
+                    "{route}/{key}"
+                );
+            }
         }
     }
 

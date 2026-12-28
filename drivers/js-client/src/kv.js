@@ -108,8 +108,10 @@ export class KvClient {
       if (!client.baseUrl || !client.attachAuth) {
         throw new RedDBError('UNSUPPORTED_TRANSPORT', 'kv.watch requires the HTTP transport')
       }
-      const response = await fetch(client.baseUrl + path, client.attachAuth({ method: 'GET', redirect: 'error' }))
-      if (!response.ok) {
+      const init = client.attachAuth({ method: 'GET', redirect: 'error', cache: 'no-store' })
+      const response = await fetch(client.baseUrl + path, init)
+      if (response.status !== 200) {
+        await response.body?.cancel().catch(() => {})
         const code = response.status === 401 && this.client.kvWatchPage ? 'HTTP_401' : 'HTTP_ERROR'
         throw new RedDBError(code, `kv.watch failed with HTTP ${response.status}`)
       }
@@ -130,9 +132,17 @@ export class KvClient {
       }
     }
     const text = (await response.text()).replace(/\r\n?/g, '\n')
-    for (const block of text.split('\n\n')) {
-      const data = block.split('\n').filter(line => line.startsWith('data:'))
-      if (data.length) yield JSON.parse(data.map(line => line.slice(5)).join('\n'))
+    const blocks = text.split('\n\n')
+    for (const [index, block] of blocks.entries()) {
+      const lines = block.split('\n').filter(line => line && !line.startsWith(':'))
+      if (!lines.length) continue
+      const data = lines.filter(line => line.startsWith('data:'))
+      if (!data.length) throw new RedDBError('INVALID_RESPONSE', 'kv.watch event is missing data')
+      const event = JSON.parse(data.map(line => line.slice(5)).join('\n'))
+      if (index === blocks.length - 1) {
+        throw new RedDBError('INVALID_RESPONSE', 'kv.watch event ended before its blank line')
+      }
+      yield event
     }
     if (nextLsn != null) await onCursor(nextLsn)
   }

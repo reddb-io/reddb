@@ -120,6 +120,7 @@ test('kv.watch resumes exact and prefix reads after a fully filtered page', asyn
     if (pathname === '/query') return Response.json({ ok: true, rows: [{ value: 1 }] })
     assert.equal(init.method, 'GET')
     assert.equal(init.redirect, 'error')
+    assert.equal(init.cache, 'no-store')
     assert.equal(init.headers.get('x-reddb-read-only'), 'true')
     seen.push(pathname + search)
     const empty = search === '?since_lsn=0&limit=2'
@@ -230,4 +231,68 @@ test('kv.watch leaves a failed page unacknowledged and propagates persistence er
   await assert.rejects(first.next(), SyntaxError)
   const retry = kv.watch('x', { onCursor: async () => { throw new Error('checkpoint failed') } })
   await assert.rejects(retry.next(), /checkpoint failed/)
+})
+
+test('kv.watch never checkpoints partial HTTP or unfinished SSE pages', async t => {
+  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const headers = { 'X-RedDB-Next-LSN': '2' }
+  const request = t.mock.method(globalThis, 'fetch')
+  const event = 'event: kv\ndata: {"lsn":1}\n\n'
+  for (const [status, body, code] of [
+    [206, event, 'HTTP_ERROR'],
+    [200, event + 'event: kv\n\n', 'INVALID_RESPONSE'],
+    [200, event + 'event: kv\ndata: {"lsn":2}\n', 'INVALID_RESPONSE'],
+  ]) {
+    request.mock.mockImplementationOnce(async () => new Response(body, { status, headers }))
+    const page = kv.watch('x', { onCursor: () => assert.fail('incomplete page') })
+    if (status === 200) assert.equal((await page.next()).value.lsn, 1)
+    await assert.rejects(page.next(), { code })
+  }
+})
+
+test('kv.watch renews a rejected session once on the same HTTP page', async t => {
+  let logins = 0
+  const tokens = []
+  const cursors = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const { pathname, search, host } = new URL(url)
+    assert.equal(host, 'unit.invalid:5555')
+    if (pathname === '/auth/login') return Response.json({ token: `session-${++logins}` })
+    if (pathname === '/query') return Response.json({ ok: true, rows: [{ value: 1 }] })
+    assert.equal(pathname + search, '/collections/prices/kv/fare.*/watch?since_lsn=9&limit=2')
+    assert.equal(init.redirect, 'error')
+    tokens.push(init.headers.get('authorization'))
+    if (tokens.length !== 2) return new Response('', { status: 401 })
+    return new Response('', { headers: { 'X-RedDB-Next-LSN': '11' } })
+  })
+  const db = await connectBrowser('https://unit.invalid:5555', {
+    routing: 'single-endpoint', auth: { username: 'reader', password: 'test' },
+  })
+  t.after(() => db.close())
+  const watch = () => db.kv('prices').watchPrefix('fare', {
+    sinceLsn: 9n, limit: 2, onCursor: n => { cursors.push(n) },
+  })
+  assert.deepEqual(await Array.fromAsync(watch()), [])
+  assert.deepEqual(cursors, [11n])
+  await assert.rejects(watch().next(), { code: 'HTTP_401' })
+  assert.equal(logins, 3)
+  assert.deepEqual(tokens, ['Bearer session-1', 'Bearer session-2', 'Bearer session-2', 'Bearer session-3'])
+  assert.deepEqual(cursors, [11n])
+})
+
+test('kv.watch reports a rejected static token without retrying or saving a cursor', async t => {
+  const attempts = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const { pathname } = new URL(url)
+    if (pathname === '/query') return Response.json({ ok: true, rows: [{ value: 1 }] })
+    attempts.push([pathname, init.headers.get('authorization')])
+    return new Response('', { status: 401 })
+  })
+  const db = await connect('https://unit.invalid', {
+    routing: 'single-endpoint', auth: { token: 'test-token' },
+  })
+  t.after(() => db.close())
+  const page = db.kv.watch('x', { onCursor: () => assert.fail('rejected page') })
+  await assert.rejects(page.next(), { code: 'HTTP_401' })
+  assert.deepEqual(attempts, [['/collections/kv_default/kv/x/watch', 'Bearer test-token']])
 })
