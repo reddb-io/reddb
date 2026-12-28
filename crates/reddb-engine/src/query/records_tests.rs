@@ -3,6 +3,43 @@ use crate::storage::entity::{EntityId, RowData};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[test]
+fn timeseries_tags_match_canonical_json_bytes() {
+    use std::collections::HashMap;
+
+    let mut tags = HashMap::new();
+    let check = |tags: &HashMap<String, String>| {
+        let expected = crate::json::Value::Object(
+            tags.iter()
+                .map(|(key, value)| (key.clone(), decode_stored_tag_value(value)))
+                .collect(),
+        );
+        assert_eq!(
+            timeseries_tags_value(tags),
+            Value::Json(crate::json::to_vec(&expected).unwrap())
+        );
+    };
+    check(&tags);
+    for (name, raw) in [
+        ("region", "\x01\"r0\""),
+        ("host", "\x01\"h17\""),
+        ("ação", "\x01\"São Paulo\""),
+        ("", "\x01\"\""),
+        ("a\n\"b", "42"),
+        ("quoted", "\"plain\""),
+        ("text", "a\\b\t\n\x00"),
+        ("escape", "\x01\"\\u0061\\n\\\"\\\\\""),
+        ("count", "\x011.2300"),
+        ("nested", "\x01{\"z\":false,\"a\":[1,null]}"),
+        ("malformed", "\x01\"a\"b\""),
+        ("control", "\x01\"a\nb\""),
+        ("missing", "\x01"),
+    ] {
+        tags.insert(name.to_owned(), raw.to_owned());
+        check(&tags);
+    }
+}
+
 fn entity(row: RowData) -> UnifiedEntity {
     let mut entity = UnifiedEntity::table_row(EntityId::new(7), "things", 7, vec![]);
     entity.data = EntityData::Row(row);
