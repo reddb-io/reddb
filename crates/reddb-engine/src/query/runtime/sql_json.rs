@@ -22,15 +22,49 @@ pub(in crate::query) fn document_input(
 ) -> Value {
     use reddb_rql::ast::FieldRef;
     let numbers = source.document_numbers();
-    if numbers.is_empty()
-        || !matches!(field, FieldRef::TableColumn { column, .. } if column == "body")
-        || source.get("body") != Some(&value)
-    {
+    let FieldRef::TableColumn { table, column } = field else {
+        return value;
+    };
+    if numbers.is_empty() || (column == "body" && source.get("body") != Some(&value)) {
         return value;
     }
     let Value::Json(bytes) = &mut value else {
         return value;
     };
+    if column != "body" {
+        let key = match (table.as_str(), column.strip_prefix("body.")) {
+            ("body", _) => column.as_str(),
+            (_, Some(key)) if !source.contains_column(table) && !source.contains_column(column) => {
+                key
+            }
+            _ => return value,
+        };
+        if key.contains(['.', '[']) || source.contains_column(&format!("{table}.{column}")) {
+            return value;
+        }
+        let number = numbers.iter().find(|(name, _)| name == key).or_else(|| {
+            if !numbers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(key))
+            {
+                return None;
+            }
+            let Json::Object(fields) = value_to_json(source.get("body")?)? else {
+                return None;
+            };
+            if fields.contains_key(key) {
+                return None;
+            }
+            let actual = fields.keys().find(|name| name.eq_ignore_ascii_case(key))?;
+            numbers.iter().find(|(name, _)| name == actual)
+        });
+        if let Some((_, number)) = number {
+            if bytes.as_slice() == number.to_json().to_string_compact().as_bytes() {
+                return number.clone();
+            }
+        }
+        return value;
+    }
     let Ok(Json::Object(mut fields)) = crate::json::from_slice(bytes) else {
         return value;
     };

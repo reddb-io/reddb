@@ -894,6 +894,43 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
 }
 
 #[test]
+fn json_builders_keep_dotted_document_numbers_distinct_from_objects() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"n":18446744073709551615,"obj":{"$decimal":"18446744073709551615"}})"#,
+    );
+    let delete_tag = "DELETE FROM docs WHERE \
+        JSONB_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(body.n),'0','$decimal') IS NOT NULL";
+    assert_eq!(exec(&rt, delete_tag).affected_rows, 0);
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT JSON_BUILD_ARRAY(body.n,body.obj) AS value FROM docs"
+        ),
+        Value::Json(br#"[18446744073709551615,{"$decimal":"18446744073709551615"}]"#.to_vec())
+    );
+    let delete_number = "DELETE FROM docs WHERE \
+        JSON_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT('v',docs.body.n),'v') = '18446744073709551615' \
+        AND JSONB_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(body.obj),'0','$decimal') = '18446744073709551615'";
+    assert_eq!(exec(&rt, delete_number).affected_rows, 1);
+
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"N":18446744073709551615,"OBJ":18446744073709551615,"obj":{"$decimal":"18446744073709551615"}})"#,
+    );
+    assert_eq!(exec(&rt, delete_tag).affected_rows, 0);
+    assert_eq!(exec(&rt, delete_number).affected_rows, 1);
+
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"n":18446744073709551615,"body.n":{"$decimal":"18446744073709551615"}})"#,
+    );
+    assert_eq!(exec(&rt, delete_tag).affected_rows, 1);
+}
+
+#[test]
 fn every_catalog_function_has_a_public_sql_contract() {
     let catalog = FUNCTION_CATALOG
         .iter()
