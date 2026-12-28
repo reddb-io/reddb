@@ -797,13 +797,11 @@ impl RedDBServer {
 
         let mut body = Vec::new();
         for event in events {
-            body.extend_from_slice(b"event: kv\n");
-            body.extend_from_slice(b"data: ");
-            body.extend_from_slice(
-                crate::json::to_string(&event.to_json_value())
-                    .unwrap_or_else(|_| "{}".to_string())
-                    .as_bytes(),
-            );
+            let Ok(encoded) = crate::json::to_string(&event.to_json_value()) else {
+                return json_error(500, "failed to encode KV watch event");
+            };
+            body.extend_from_slice(b"event: kv\ndata: ");
+            body.extend_from_slice(encoded.as_bytes());
             body.extend_from_slice(b"\n\n");
         }
 
@@ -1575,6 +1573,37 @@ mod tests {
             assert_eq!(body.matches("event: kv\n").count(), 1);
             assert!(body.contains(r#""key":"fare42""#));
             assert_eq!(page(key, Some(cursor)), (end, String::new()));
+        }
+    }
+
+    #[test]
+    fn kv_watch_encoding_failure_discards_the_page_and_cursor() {
+        let server = make_server();
+        let runtime = &server.runtime;
+        runtime
+            .execute_query("CREATE KV prices")
+            .expect("create KV");
+        let since = runtime.cdc_current_lsn();
+        runtime
+            .execute_query("KV PUT prices.fare42 = 95")
+            .expect("put");
+        runtime.cdc_emit_kv(
+            crate::replication::cdc::ChangeOperation::Update,
+            "prices",
+            "fare42",
+            1,
+            Some(JsonValue::Number(95.0)),
+            Some(JsonValue::Number(f64::NAN)),
+        );
+        let query = BTreeMap::from([("since_lsn".to_string(), since.to_string())]);
+        for key in ["fare42", "fare.*"] {
+            let response = server.handle_watch_kv("prices", key, &query);
+            assert_eq!(response.status, 500);
+            assert_eq!(response.content_type, "application/json");
+            let wire = String::from_utf8(response.to_http_bytes()).expect("UTF-8 response");
+            assert!(wire.contains("failed to encode KV watch event"));
+            assert!(!wire.contains("event: kv"));
+            assert!(!wire.contains("X-RedDB-Next-LSN"));
         }
     }
 

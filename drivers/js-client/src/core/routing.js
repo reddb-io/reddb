@@ -493,17 +493,21 @@ export class RoutingClient {
    * the token once (shared by concurrent failures) and retries once. The
    * request was rejected before execution, so even writes are safe to retry.
    */
-  async authed(client, run) {
+  async authed(client, run, signal) {
+    signal?.throwIfAborted()
     const credentials = credentialsOf(client)
     if (!credentials?.renewable || typeof client.setToken !== 'function') return run()
     const token = await credentials.token()
+    signal?.throwIfAborted()
     if (client.token !== token) client.setToken(token)
     let result
     try {
       result = await run()
     } catch (error) {
+      signal?.throwIfAborted()
       if (!isAuthFailure(error)) throw error
       const renewed = await credentials.renew(token, error)
+      signal?.throwIfAborted()
       if (client.token !== renewed) client.setToken(renewed)
       result = await run()
       credentials.accepted(renewed)
@@ -1053,7 +1057,12 @@ export class RoutingClient {
     }
   }
 
-  async kvWatchPage(read) {
+  get kvWatchSignal() {
+    this.watchClose ??= new AbortController()
+    return this.watchClose.signal
+  }
+
+  async kvWatchPage(read, signal) {
     if (this.closed) throw new RedDBError('CLOSED', 'connection is closed')
     if (this.sessionError) throw this.sessionError
     if (this.protocol !== 'http' && this.protocol !== 'https') {
@@ -1067,7 +1076,7 @@ export class RoutingClient {
       throw new RedDBError('ROUTING_PINNED', 'kv.watch needs a stable HTTP endpoint. Use routing=single-endpoint')
     }
     const client = await this.endpoint(this.seed)
-    return this.authed(client, () => read(client))
+    return this.authed(client, () => read(client), signal)
   }
 
   async streamSelect(options) {
@@ -1200,6 +1209,7 @@ export class RoutingClient {
 
   async close() {
     this.closed = true
+    this.watchClose?.abort(new RedDBError('CLOSED', 'connection is closed'))
     const results = await Promise.allSettled([...this.streams].map((stop) => stop()).concat([...this.clients.values()].map(async (pending) => {
       const client = await pending
       await client.close()

@@ -89,7 +89,60 @@ export class KvClient {
     return result.affected ?? result.affected_rows ?? result.rows?.[0]?.invalidated ?? 0
   }
 
-  async *watch(key, options = {}) {
+  watch(key, options = {}) {
+    const controller = new AbortController()
+    const page = this.#watchPage(key, options, controller.signal)
+    return {
+      [Symbol.asyncIterator]() { return this },
+      next: value => page.next(value),
+      return(value) {
+        controller.abort()
+        return page.return(value)
+      },
+      throw(error) {
+        controller.abort()
+        return page.throw(error)
+      },
+    }
+  }
+
+  async *#watchPage(key, options, cancel) {
+    const closed = this.client.kvWatchSignal
+    const signal = closed ? AbortSignal.any([closed, cancel]) : cancel
+    const { promise: aborted, resolve: onAbort } = Promise.withResolvers()
+    signal.addEventListener('abort', onAbort, { once: true })
+    let page
+    try {
+      page = await Promise.race([this.#readWatchPage(key, options, signal), aborted])
+    } catch (error) {
+      if (!signal.aborted) throw error
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+    if (cancel.aborted) return
+    signal.throwIfAborted()
+    const { text, nextLsn, onCursor } = page
+    const blocks = text.split('\n\n')
+    for (const [index, block] of blocks.entries()) {
+      const lines = block.split('\n').filter(line => line && !line.startsWith(':'))
+      if (!lines.length) continue
+      const data = lines.filter(line => line.startsWith('data:'))
+      if (!data.length) throw new RedDBError('INVALID_RESPONSE', 'kv.watch event is missing data')
+      const event = JSON.parse(data.map(line => line.slice(5)).join('\n'))
+      if (index === blocks.length - 1) {
+        throw new RedDBError('INVALID_RESPONSE', 'kv.watch event ended before its blank line')
+      }
+      if (!isWatchEvent(event)) {
+        throw new RedDBError('INVALID_RESPONSE', 'kv.watch expected a KV change event')
+      }
+      yield event
+      if (cancel.aborted) return
+      signal.throwIfAborted()
+    }
+    if (nextLsn != null) await onCursor(nextLsn)
+  }
+
+  async #readWatchPage(key, options, signal) {
     const collection = options.collection ?? this.collection
     const params = new URLSearchParams()
     const { sinceLsn, onCursor } = options
@@ -108,8 +161,9 @@ export class KvClient {
       if (!client.baseUrl || !client.attachAuth) {
         throw new RedDBError('UNSUPPORTED_TRANSPORT', 'kv.watch requires the HTTP transport')
       }
-      const init = client.attachAuth({ method: 'GET', redirect: 'error', cache: 'no-store' })
+      const init = client.attachAuth({ method: 'GET', redirect: 'error', cache: 'no-store', signal })
       const response = await fetch(client.baseUrl + path, init)
+      signal.throwIfAborted()
       if (response.status !== 200) {
         await response.body?.cancel().catch(() => {})
         const code = response.status === 401 && this.client.kvWatchPage ? 'HTTP_401' : 'HTTP_ERROR'
@@ -118,8 +172,9 @@ export class KvClient {
       return response
     }
     const response = this.client.kvWatchPage
-      ? await this.client.kvWatchPage(read)
+      ? await this.client.kvWatchPage(read, signal)
       : await read(this.client)
+    signal.throwIfAborted()
     const cursor = onCursor ? response.headers.get('X-RedDB-Next-LSN') : null
     let nextLsn
     if (cursor != null) {
@@ -132,24 +187,25 @@ export class KvClient {
       }
     }
     const text = (await response.text()).replace(/\r\n?/g, '\n')
-    const blocks = text.split('\n\n')
-    for (const [index, block] of blocks.entries()) {
-      const lines = block.split('\n').filter(line => line && !line.startsWith(':'))
-      if (!lines.length) continue
-      const data = lines.filter(line => line.startsWith('data:'))
-      if (!data.length) throw new RedDBError('INVALID_RESPONSE', 'kv.watch event is missing data')
-      const event = JSON.parse(data.map(line => line.slice(5)).join('\n'))
-      if (index === blocks.length - 1) {
-        throw new RedDBError('INVALID_RESPONSE', 'kv.watch event ended before its blank line')
-      }
-      yield event
-    }
-    if (nextLsn != null) await onCursor(nextLsn)
+    return { text, nextLsn, onCursor }
   }
 
   watchPrefix(prefix, options = {}) {
     return this.watch(`${prefix}.*`, options)
   }
+}
+
+function isWatchEvent(event) {
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return false
+  if ('key' in event || 'op' in event) {
+    if (typeof event.key !== 'string' || !['insert', 'update', 'delete'].includes(event.op)) return false
+  }
+  for (const name of ['lsn', 'committed_at', 'dropped_event_count']) {
+    if (!(name in event)) continue
+    const value = event[name]
+    if (!Number.isInteger(value) || value < 0 || value > Number(MAX_LSN)) return false
+  }
+  return 'lsn' in event || 'before' in event || 'after' in event
 }
 
 function kvPath(collection, key) {

@@ -296,3 +296,135 @@ test('kv.watch reports a rejected static token without retrying or saving a curs
   await assert.rejects(page.next(), { code: 'HTTP_401' })
   assert.deepEqual(attempts, [['/collections/kv_default/kv/x/watch', 'Bearer test-token']])
 })
+
+test('kv.watch rejects malformed events without yielding or checkpointing them', async t => {
+  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const request = t.mock.method(globalThis, 'fetch')
+  const cursors = []
+  for (const invalid of [
+    null, [], {}, 'change', 1, { error: 'failed' }, { lsn: -1 }, { lsn: '2' },
+    { key: 1, op: 'update', lsn: 2 }, { key: 'x', op: 'other', after: 2 },
+    { key: 'x', lsn: 2 }, { lsn: 2, committed_at: null }, { lsn: 2, dropped_event_count: 1.5 },
+  ]) {
+    const body = `data: {"lsn":1}\n\ndata: ${JSON.stringify(invalid)}\n\n`
+    request.mock.mockImplementationOnce(async () => new Response(body, {
+      headers: { 'X-RedDB-Next-LSN': '2' },
+    }))
+    const page = kv.watch('x', { onCursor: n => cursors.push(n) })
+    assert.deepEqual(await page.next(), { value: { lsn: 1 }, done: false })
+    await assert.rejects(page.next(), { code: 'INVALID_RESPONSE' })
+  }
+  assert.deepEqual(cursors, [])
+})
+
+test('kv.watch close during an empty response body prevents checkpointing', async t => {
+  const reading = Promise.withResolvers()
+  const body = Promise.withResolvers()
+  const cursors = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).pathname === '/query') return Response.json({ ok: true, rows: [{ value: 1 }] })
+    const response = new Response('', { headers: { 'X-RedDB-Next-LSN': '7' } })
+    response.text = () => {
+      reading.resolve(init.signal)
+      return body.promise
+    }
+    return response
+  })
+  const db = await connect('https://unit.invalid', { routing: 'single-endpoint' })
+  const page = db.kv.watch('x', { onCursor: n => cursors.push(n) })
+  const pending = assert.rejects(page.next(), { code: 'CLOSED' })
+  const signal = await reading.promise
+  await db.close()
+  assert.equal(signal.aborted, true)
+  body.resolve('')
+  await pending
+  assert.deepEqual(cursors, [])
+})
+
+test('kv.watch close after a yield prevents further events and the final checkpoint', async t => {
+  const cursors = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (new URL(url).pathname === '/query') return Response.json({ ok: true, rows: [{ value: 1 }] })
+    return new Response('data: {"lsn":1}\n\ndata: {"lsn":2}\n\n', {
+      headers: { 'X-RedDB-Next-LSN': '2' },
+    })
+  })
+  for (const count of [1, 2]) {
+    const db = await connectBrowser('https://unit.invalid', { routing: 'single-endpoint' })
+    const page = db.kv.watchPrefix('x', { onCursor: n => cursors.push(n) })
+    for (let i = 1; i <= count; i++) assert.equal((await page.next()).value.lsn, i)
+    await db.close()
+    await assert.rejects(page.next(), { code: 'CLOSED' })
+  }
+  assert.deepEqual(cursors, [])
+})
+
+for (const delay of ['401', '401 body cancellation', 'renewal']) {
+  test(`kv.watch close during a delayed ${delay} prevents further logins and retries`, async t => {
+    const started = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    let logins = 0
+    let watches = 0
+    const cursors = []
+    t.mock.method(globalThis, 'fetch', async url => {
+      const { pathname } = new URL(url)
+      if (pathname === '/query') return Response.json({ ok: true, rows: [{ value: 1 }] })
+      if (pathname === '/auth/login') {
+        logins++
+        if (logins === 2 && delay === 'renewal') {
+          started.resolve()
+          await resume.promise
+        }
+        return Response.json({ token: `session-${logins}` })
+      }
+      watches++
+      if (delay === '401') {
+        started.resolve()
+        await resume.promise
+      }
+      if (delay === '401 body cancellation') {
+        return new Response(new ReadableStream({
+          cancel() {
+            started.resolve()
+            return resume.promise
+          },
+        }), { status: 401 })
+      }
+      return new Response('', { status: 401 })
+    })
+    const db = await connectBrowser('https://unit.invalid', {
+      routing: 'single-endpoint', auth: { username: 'reader', password: 'test' },
+    })
+    const page = db.kv.watch('x', { onCursor: n => cursors.push(n) })
+    const pending = assert.rejects(page.next(), { code: 'CLOSED' })
+    await started.promise
+    await db.close()
+    resume.resolve()
+    await pending
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(logins, delay === 'renewal' ? 2 : 1)
+    assert.equal(watches, 1)
+    assert.deepEqual(cursors, [])
+  })
+}
+
+test('kv.watch return cancels a pending next without waiting for a response or checkpointing', async t => {
+  const started = Promise.withResolvers()
+  const response = Promise.withResolvers()
+  const cursors = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    started.resolve(init.signal)
+    return response.promise
+  })
+  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const page = kv.watch('x', { onCursor: n => cursors.push(n) })
+  const pending = page.next()
+  const signal = await started.promise
+  const stopped = page.return('stopped')
+  assert.equal(signal.aborted, true)
+  assert.deepEqual(await pending, { value: undefined, done: true })
+  assert.deepEqual(await stopped, { value: 'stopped', done: true })
+  response.resolve(new Response('', { headers: { 'X-RedDB-Next-LSN': '7' } }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(cursors, [])
+})
