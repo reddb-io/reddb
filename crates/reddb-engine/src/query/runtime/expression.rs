@@ -156,6 +156,9 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                     negate_value(value).or_else(|NumericOverflow| host.numeric_overflow("Neg"))?
                 }
                 (UnaryOp::Not, Value::Boolean(value)) => Some(Value::Boolean(!value)),
+                (UnaryOp::Not, Value::Null) if super::filter::contains_json_function(operand) => {
+                    Some(Value::Null)
+                }
                 (UnaryOp::Not, _) => None,
             };
             if result.is_some() || value.is_null() {
@@ -183,6 +186,26 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             let right = resolved!(evaluate(rhs)?);
             let types = (left.data_type(), right.data_type());
             let has_null = left.is_null() || right.is_null();
+            if has_null
+                && matches!(
+                    op,
+                    BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::And
+                        | BinOp::Or
+                )
+                && super::filter::contains_json_function(expr)
+            {
+                return Ok(Some(match (op, right) {
+                    (BinOp::And, Value::Boolean(false)) => Value::Boolean(false),
+                    (BinOp::Or, Value::Boolean(true)) => Value::Boolean(true),
+                    _ => Value::Null,
+                }));
+            }
             let result = match op {
                 BinOp::And | BinOp::Or => match (left, right) {
                     (Value::Boolean(left), Value::Boolean(right)) => {

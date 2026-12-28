@@ -932,6 +932,32 @@ fn missing_json_paths_stay_unknown_in_negated_ranges_and_assignments() {
     );
     assert_eq!(deleted.affected_rows, 0);
 
+    for (predicate, expected) in [
+        ("JSON_EXTRACT_PATH_TEXT(p,'9') <> 'a'", Value::Null),
+        ("'a' = JSON_EXTRACT_PATH_TEXT(p,'9')", Value::Null),
+        ("NOT (JSON_EXTRACT_PATH_TEXT(p,'9') = 'a')", Value::Null),
+        (
+            "JSON_EXTRACT_PATH_TEXT(p,'9') = 'a' OR TRUE",
+            Value::Boolean(true),
+        ),
+        (
+            "JSON_EXTRACT_PATH_TEXT(p,'9') <> 'a' AND FALSE",
+            Value::Boolean(false),
+        ),
+        (
+            "JSON_EXTRACT_PATH_TEXT(p,'9') IS DISTINCT FROM 'a'",
+            Value::Boolean(true),
+        ),
+    ] {
+        let sql = format!("UPDATE t SET flag = {predicate}");
+        exec(&rt, &sql);
+        let rows = exec(&rt, "SELECT flag FROM t");
+        assert_eq!(rows.result.records.len(), 2, "{sql}");
+        for row in &rows.result.records {
+            assert_eq!(row.get("flag"), Some(&expected), "{sql}");
+        }
+    }
+
     exec(
         &rt,
         r#"INSERT INTO t (id,p,flag) VALUES (3,'["abc"]',TRUE)"#,
