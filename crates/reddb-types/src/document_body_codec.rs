@@ -47,6 +47,22 @@ pub fn decode_container_to_json(bytes: &[u8]) -> Option<JsonValue> {
     Some(JsonValue::Object(map))
 }
 
+/// Decode a binary document body to change it and store it again. Every field
+/// that isn't changed comes back as the same value, see
+/// [`Value::to_stored_json`].
+pub fn decode_container_to_stored_json(bytes: &[u8]) -> Option<JsonValue> {
+    if !bytes.starts_with(MAGIC) {
+        return None;
+    }
+    let fields = decode(bytes).ok()?;
+    Some(JsonValue::Object(
+        fields
+            .into_iter()
+            .map(|(key, value)| (key, value.to_stored_json()))
+            .collect(),
+    ))
+}
+
 /// Magic bytes at the start of every document body container.
 pub const MAGIC: &[u8; 4] = b"RDOC";
 

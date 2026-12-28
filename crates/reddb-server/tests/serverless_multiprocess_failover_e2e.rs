@@ -748,7 +748,9 @@ fn serverless_delayed_stale_publication_child() -> ExitCode {
         Err(err) => panic!("unexpected stale publication error: {err}"),
         Ok(()) => "published",
     };
-    fs::write(root.join("stale-upload-result"), outcome).expect("publish stale upload result");
+    let pending = root.join("stale-upload-result.tmp");
+    fs::write(&pending, outcome).expect("write stale upload result");
+    fs::rename(pending, root.join("stale-upload-result")).expect("publish stale upload result");
     ExitCode::SUCCESS
 }
 
