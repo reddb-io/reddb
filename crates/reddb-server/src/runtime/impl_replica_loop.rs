@@ -5220,15 +5220,21 @@ impl RedDBRuntime {
                             let mut sync_progress_error: Option<String> = None;
                             {
                                 let applier = shared_applier.lock();
+                            let mut replay_count = chunk.records.len();
                             if !chunk.records.is_empty() {
-                                let decoded: Option<Vec<ChangeRecord>> = chunk
+                                let changes: Vec<ChangeRecord> = chunk
                                     .records
                                     .iter()
-                                    .map(|record| ChangeRecord::decode(&record.data).ok())
+                                    .map_while(|record| ChangeRecord::decode(&record.data).ok())
                                     .collect();
-                                if let Some(changes) = decoded {
-                                    let all_plain = changes.iter().all(is_plain_dml_change);
-                                    if all_plain {
+                                let all_plain = changes.len() == chunk.records.len()
+                                    && changes.iter().all(is_plain_dml_change);
+                                match all_plain {
+                                    false => {
+                                        replay_count = super::access_rules::metrics_replay_limit(&changes)
+                                            .unwrap_or(chunk.records.len());
+                                    }
+                                    true => {
                                         let range_authority = self
                                             .inner
                                             .write_gate
@@ -5315,7 +5321,7 @@ impl RedDBRuntime {
                                 }
                             }
                             if !batch_fast_applied {
-                            for record in &chunk.records {
+                            for record in chunk.records.iter().take(replay_count) {
                                 let Ok(change) = ChangeRecord::decode(&record.data) else {
                                     self.inner.replica_apply_metrics.record(
                                         crate::replication::logical::ApplyErrorKind::Decode,
