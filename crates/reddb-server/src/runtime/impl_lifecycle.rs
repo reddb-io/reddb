@@ -435,7 +435,13 @@ impl RedDBRuntime {
         if defer_scratch {
             scratch_dir = claim_scratch()?;
         }
+        if let Some(bytes) = resource_limits.disk_reserve_bytes {
+            raw_db.store().set_disk_reserve(bytes);
+        }
         let initial_primary = raw_db.replication.take();
+        if let Some(primary) = &initial_primary {
+            primary.tell_the_disk_room(&raw_db.store());
+        }
         let initial_quorum = raw_db.quorum.take();
         let db = Arc::new(raw_db);
         let env_config_overrides = crate::runtime::config_overlay::collect_env_overrides();
@@ -584,6 +590,7 @@ impl RedDBRuntime {
                 memory_line: Default::default(),
                 memory_count: super::memory_accounting::LastCount::default(),
                 probe_answers: Default::default(),
+                room_on_disk: Default::default(),
                 last_accounting_fingerprint: AtomicU64::new(0),
                 accounting_has_pending_reservations: std::sync::atomic::AtomicBool::new(false),
                 mvcc_maintenance: parking_lot::Mutex::new(Default::default()),
@@ -906,6 +913,8 @@ impl RedDBRuntime {
                 ),
                 kv_stats: crate::runtime::KvStatsCounters::default(),
                 metrics_ingest_stats: crate::runtime::MetricsIngestCounters::default(),
+                last_rollups: parking_lot::Mutex::new(None),
+                reconciled_rollups: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 metrics_tenant_activity_stats:
                     crate::runtime::MetricsTenantActivityCounters::default(),
                 claim_telemetry: Arc::new(

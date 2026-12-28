@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use reddb_engine::query::runtime::field_resolution::resolve_runtime_document_path;
-use reddb_rql::ast::{Expr, JoinQuery, Projection, QueryExpr, TableQuery, TableSource};
+use reddb_rql::ast::{Expr, FieldRef, JoinQuery, Projection, QueryExpr, TableQuery, TableSource};
 use reddb_types::Value;
 
 use super::authz::denied_columns::is_path;
@@ -306,11 +306,35 @@ fn own_columns(
     for (_, source) in sources {
         let (table, alias) = (source.table.as_str(), source.alias.as_deref());
         let mut read = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        let mut collect_path = |field: &FieldRef| {
+            let FieldRef::TableColumn {
+                table: owner,
+                column,
+            } = field
+            else {
+                return;
+            };
+            if (owner == table || Some(owner.as_str()) == alias) && is_path(column) {
+                paths.insert(column.clone());
+            }
+        };
         for projection in &projections {
             collect_projection_columns_for_table(projection, table, alias, &mut read);
+            super::join_filter::visit_projection_fields(projection, &mut collect_path);
         }
         for join in &joins {
             collect_join_clause_columns(join, table, alias, &mut read);
+            if let Some(filter) = &join.filter {
+                super::join_filter::visit_filter_fields(filter, &mut collect_path);
+            }
+            for order in &join.order_by {
+                if let Some(expr) = &order.expr {
+                    super::join_filter::visit_expr_fields(expr, &mut collect_path);
+                } else {
+                    collect_path(&order.field);
+                }
+            }
         }
         let stored = stored_columns(db, source);
         let can_lack = |column: &String| match &source.source {
@@ -318,13 +342,14 @@ fn own_columns(
             _ => !is_row_field(column) && !stored.contains(column),
         };
         for column in read {
-            if is_path(&column) || column == "*" {
+            let nested = paths.contains(&column);
+            if column == "*" || (is_path(&column) && !nested) {
                 continue;
             }
             let denied = denied.iter().any(|(other, denied)| {
                 !std::ptr::eq(*other, *source) && denied.may_deny(runtime, &column)
             });
-            if !(denied || can_lack(&column) && elsewhere(db, sources, source, &column)) {
+            if !(nested || denied || can_lack(&column) && elsewhere(db, sources, source, &column)) {
                 continue;
             }
             // Beside `people p`, the name `people` is that of another relation.
@@ -367,6 +392,10 @@ pub(super) fn values<'a>(
                         .find(|(name, _)| name.eq_ignore_ascii_case(&own.column))
                         .map(|(_, value)| value.clone())
                 } else {
+                    let (root, _) = own.column.split_once(['.', '['])?;
+                    if root != "body" && !row.contains_column(root) {
+                        return None;
+                    }
                     resolve_runtime_document_path(row, &own.column)
                 }
             });

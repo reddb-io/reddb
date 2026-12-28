@@ -162,6 +162,47 @@ impl Value {
     }
 }
 
+impl Value {
+    /// The JSON that gives this value back when it is stored again.
+    ///
+    /// `to_json` is for answers: there a number with many digits is an object
+    /// such as `{"$decimal": "..."}`, so that no client rounds it. Stored, that
+    /// object would take the place of the number.
+    pub fn to_stored_json(&self) -> JsonValue {
+        match self {
+            Value::Integer(value)
+            | Value::BigInt(value)
+            | Value::Timestamp(value)
+            | Value::TimestampMs(value)
+            | Value::Duration(value) => JsonValue::Integer(*value),
+            Value::UnsignedInteger(value) | Value::Phone(value) => match i64::try_from(*value) {
+                Ok(value) => JsonValue::Integer(value),
+                Err(_) => JsonValue::Decimal(value.to_string()),
+            },
+            Value::Decimal(_) => stored_decimal(self.display_string(), self),
+            Value::DecimalText(value) => stored_decimal(value.clone(), self),
+            Value::Array(values) => {
+                JsonValue::Array(values.iter().map(Value::to_stored_json).collect())
+            }
+            Value::Json(bytes) => {
+                crate::document_body_codec::decode_container_to_stored_json(bytes)
+                    .unwrap_or_else(|| json_bytes_to_json(bytes))
+            }
+            other => other.to_json(),
+        }
+    }
+}
+
+/// A text that is no JSON number would make the whole document unwritable. It
+/// keeps the form of an answer.
+fn stored_decimal(digits: String, value: &Value) -> JsonValue {
+    if crate::utils::json::valid_number(&digits) {
+        JsonValue::Decimal(digits)
+    } else {
+        value.to_json()
+    }
+}
+
 fn exact_i64_to_json(value: i64) -> JsonValue {
     if (-MAX_JSON_SAFE_INTEGER..=MAX_JSON_SAFE_INTEGER).contains(&value) {
         JsonValue::Integer(value)

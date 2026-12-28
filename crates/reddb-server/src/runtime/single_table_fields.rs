@@ -54,6 +54,13 @@ pub(super) fn own_fields<'q>(
         let FieldRef::TableColumn { table, column } = field else {
             return None;
         };
+        if !table.is_empty()
+            && table != &query.table
+            && table != label
+            && (table.eq_ignore_ascii_case(&query.table) || table.eq_ignore_ascii_case(label))
+        {
+            return Some(FieldRef::column(label, column));
+        }
         names_nested_field(db, &query.table, label, field)
             .then(|| FieldRef::column(label, &format!("{table}.{column}")))
     };

@@ -1841,6 +1841,92 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_field_without_its_table() {
     }
 }
 
+#[test]
+fn sorting_by_a_case_variant_of_the_source_keeps_the_key() {
+    let runtime = RedDBRuntime::in_memory().unwrap();
+    runtime.execute_query("CREATE DOCUMENT docs").unwrap();
+    runtime.execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"deep":{"n":30}}), ({"id":2,"deep":{"n":10}}), ({"id":3,"deep":{"n":20}})"#).unwrap();
+    for (from, key) in [("docs", "DOCS.deep.n"), ("docs d", "D.deep.n")] {
+        for (direction, expected) in [("ASC", 2), ("DESC", 1)] {
+            let sql = format!("SELECT id FROM {from} ORDER BY {key} {direction} LIMIT 1");
+            assert_eq!(integers(&runtime, &sql, "id"), [expected], "{sql}");
+        }
+    }
+}
+
+#[test]
+fn joined_paths_keep_nulls_before_and_after_adding_a_projection() {
+    let runtime = RedDBRuntime::in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE old_rows (id INT, n INT)",
+        "INSERT INTO old_rows (id,n) VALUES (1,5)",
+        "ALTER TABLE old_rows ADD COLUMN deep JSON",
+        r#"INSERT INTO old_rows (id,n,deep) VALUES (2,7,{"n":30})"#,
+        "CREATE TABLE links (ref INT)",
+        "INSERT INTO links (ref) VALUES (1),(2),(3)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    for fields in ["i.ref AS id", "i.ref AS id, d.deep.n + 1 AS value"] {
+        for (condition, expected) in [
+            ("d.deep.n IS NULL", vec![1, 3]),
+            ("d.deep.n <> 10", vec![2]),
+            ("d.deep.n NOT IN (10,20)", vec![2]),
+            ("i.ref = 3 AND d.deep.n <> 10", vec![]),
+            ("i.ref = 3 AND d.deep.n <> i.ref + 0", vec![]),
+            ("i.ref = 3 AND COALESCE(d.deep.n, 7) <> i.ref + 0", vec![3]),
+        ] {
+            let sql = format!("SELECT {fields} FROM links i LEFT JOIN old_rows d ON i.ref = d.id WHERE {condition}");
+            assert_eq!(integers(&runtime, &sql, "id"), expected, "{sql}");
+        }
+    }
+    let sql = "SELECT d.deep.n + 1 AS n FROM links i LEFT JOIN old_rows d ON i.ref = d.id WHERE i.ref = 1";
+    let result = runtime.execute_query(sql).expect(sql);
+    assert_eq!(result.result.records.len(), 1);
+    assert_eq!(result.result.records[0].get("n"), Some(&Value::Null));
+}
+
+#[test]
+fn joined_expressions_read_nested_fields_from_the_qualified_side() {
+    let runtime = RedDBRuntime::in_memory().unwrap();
+    for sql in [
+        "CREATE DOCUMENT docs",
+        "CREATE TABLE items (ref INT, deep JSON)",
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"deep":{"n":10},"n":5}), ({"id":2,"n":6})"#,
+        r#"INSERT INTO items (ref, deep) VALUES (1, {"n":30}), (2, {"n":40}), (3, {"n":50})"#,
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    for select in ["i.ref AS id", "i.ref AS id, d.deep.n + 1 AS a"] {
+        for sort in ["d.deep.n", "d.deep.n + 0"] {
+            let sql = format!("SELECT {select} FROM items i JOIN docs d ON i.ref = d.id ORDER BY {sort} DESC NULLS LAST LIMIT 1");
+            assert_eq!(integers(&runtime, &sql, "id"), [1], "{sql}");
+        }
+    }
+    for from in [
+        "docs d JOIN items i ON i.ref = d.id",
+        "items i JOIN docs d ON i.ref = d.id",
+        "items i LEFT JOIN docs d ON i.ref = d.id",
+    ] {
+        let sql = format!("SELECT d.deep.n + 1 AS a, i.deep.n + 1 AS b FROM {from} ORDER BY i.ref");
+        let rows = runtime.execute_query(&sql).expect(&sql).result.records;
+        assert_eq!(rows.len(), if from.contains("LEFT") { 3 } else { 2 });
+        for (index, row) in rows.iter().enumerate() {
+            let expected = if index == 0 {
+                Value::Integer(11)
+            } else {
+                Value::Null
+            };
+            assert_eq!(row.get("a"), Some(&expected), "{sql}");
+            assert_eq!(
+                row.get("b"),
+                Some(&Value::Integer(31 + 10 * index as i64)),
+                "{sql}"
+            );
+        }
+    }
+}
+
 /// For `deep.n` or `D.n` a JOIN finds no value, or takes the column `n`, so NOT
 /// IN and IS NULL accept every row.
 #[test]

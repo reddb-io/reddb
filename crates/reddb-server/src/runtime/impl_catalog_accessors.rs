@@ -269,6 +269,15 @@ impl RedDBRuntime {
         is_volume_delta: bool,
         on_cut_complete: impl FnOnce(),
     ) -> RedDBResult<()> {
+        // Before anything is written: a save that fails in the middle ends all
+        // writes until a restart.
+        self.inner
+            .db
+            .snapshot()
+            .store()
+            .check_disk_room_for_save(deferral, |name| {
+                (repack_collection == Some(name)).then_some(true)
+            })?;
         let started = std::time::Instant::now();
         if !is_volume_delta {
             checkpoint_phase(started, "seal_hypertable_chunks");

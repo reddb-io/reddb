@@ -258,6 +258,127 @@ fn acknowledged_cross_model_writes_survive_one_process_death() {
     }
 }
 
+type Gauge = (&'static str, &'static str, u64, f64);
+
+const TAIL: [Gauge; 6] = [
+    ("cpu", "a", 1030, 11.125),
+    ("cpu", "c", 1027, 21.25),
+    ("cpu", "a", 1, 12.25),
+    ("mem", "c", 1031, 22.25),
+    ("cpu", "b", 1026, 33.25),
+    ("cpu", "c", 1029, 23.25),
+];
+
+fn timestamp(second: u64) -> u64 {
+    1_796_601_600_000_000_000 + second * 1_000_000_000
+}
+
+fn insert_gauges(runtime: &RedDBRuntime, points: &[Gauge]) {
+    let rows = points
+        .iter()
+        .map(|&(metric, host, second, value)| {
+            format!(
+                r#"('{metric}',{value},{{"host":"{host}"}},{})"#,
+                timestamp(second)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("INSERT INTO gauges (metric,value,tags,timestamp) VALUES {rows}");
+    assert_eq!(execute(runtime, &sql).affected_rows as usize, points.len());
+}
+
+#[test]
+fn timeseries_batch_survives_a_kill_after_compaction() {
+    let open = |path: &Path| {
+        let db =
+            RedDBRuntime::with_options(options(path).with_auto_checkpoint(0)).expect("open gauges");
+        execute(&db, "SET CONFIG runtime.result_cache.enabled = false");
+        db
+    };
+    let latest = |host: &str| {
+        format!("SELECT timestamp,value,tags FROM gauges WHERE tags.host='{host}' ORDER BY timestamp DESC LIMIT 1")
+    };
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let path = Path::new(&path);
+        let db = open(path);
+        assert_eq!(
+            only_value(&db, &latest("a"), "value"),
+            Value::Float(-98765.125)
+        );
+        assert!(execute(&db, &latest("c")).result.records.is_empty());
+        insert_gauges(&db, &TAIL);
+        wait_for_kill(path);
+    }
+
+    let directory = tempfile::tempdir().expect("isolated gauge database");
+    let path = directory.path().join("gauges.rdb");
+    let seed: Vec<Gauge> = (0..1024_u64)
+        .map(|i| {
+            let host = if i % 2 == 0 { "a" } else { "b" };
+            (
+                "cpu",
+                host,
+                i,
+                [0.1, 9001.25, -98765.125, -0.2][i as usize % 4],
+            )
+        })
+        .collect();
+    {
+        let db = open(&path);
+        execute(&db, "CREATE TIMESERIES gauges");
+        for batch in seed.chunks(128) {
+            insert_gauges(&db, batch);
+        }
+        assert_eq!(
+            only_value(&db, &latest("a"), "value"),
+            Value::Float(-98765.125)
+        );
+        assert!(db.seal_timeseries_blocks("gauges").expect("seal gauges") > 0);
+        db.compact_timeseries_history("gauges")
+            .expect("compact gauge history");
+        db.graceful_shutdown(false).expect("baseline shutdown");
+    }
+    kill_after_ack(&path, "timeseries_batch_survives_a_kill_after_compaction");
+
+    for reopen in 0..2 {
+        let db = open(&path);
+        assert_eq!(
+            execute(&db, "SELECT timestamp FROM gauges")
+                .result
+                .records
+                .len(),
+            seed.len() + TAIL.len(),
+            "reopen {reopen}"
+        );
+        for host in ["a", "b", "c"] {
+            let mut expected: Vec<_> = seed
+                .iter()
+                .chain(&TAIL)
+                .copied()
+                .filter(|point| point.1 == host)
+                .collect();
+            expected.sort_by_key(|point| point.2);
+            let sql = format!("SELECT metric,timestamp,value FROM gauges WHERE tags.host='{host}' ORDER BY timestamp");
+            let rows = execute(&db, &sql).result.records;
+            assert_eq!(rows.len(), expected.len(), "{host} reopen {reopen}");
+            for (row, &(metric, _, second, value)) in rows.iter().zip(&expected) {
+                assert_eq!(row.get("metric"), Some(&Value::text(metric)));
+                assert_eq!(
+                    row.get("timestamp"),
+                    Some(&Value::UnsignedInteger(timestamp(second)))
+                );
+                assert_eq!(row.get("value"), Some(&Value::Float(value)));
+            }
+            assert_eq!(
+                only_value(&db, &latest(host), "value"),
+                Value::Float(expected.last().unwrap().3)
+            );
+        }
+        db.checkpoint().expect("publish recovered gauges");
+    }
+}
+
 fn check_reservations(runtime: &RedDBRuntime, reader: u64, cancelled: bool) -> Option<Vec<u8>> {
     set_current_connection_id(reader);
     let rows = execute(runtime, "SELECT id, route FROM reservations ORDER BY id")

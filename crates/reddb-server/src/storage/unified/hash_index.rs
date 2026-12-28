@@ -666,14 +666,14 @@ impl CompactPostings<TailBoundedPostings> {
 /// `Vec<u8>`, zero heap allocation for every key ≤ 22 bytes — covering all
 /// integer, bigint, float, timestamp, UUID and short-text PKs).
 #[derive(Debug, Clone)]
-enum InlineIndexKey {
+pub(crate) enum InlineIndexKey {
     Inline { len: u8, bytes: [u8; 22] },
     Heap(Box<[u8]>),
 }
 
 impl InlineIndexKey {
     #[inline]
-    fn from_vec(key: Vec<u8>) -> Self {
+    pub(crate) fn from_vec(key: Vec<u8>) -> Self {
         if key.len() <= 22 {
             let mut bytes = [0u8; 22];
             bytes[..key.len()].copy_from_slice(&key);
@@ -687,7 +687,7 @@ impl InlineIndexKey {
     }
 
     #[inline]
-    fn from_slice(key: &[u8]) -> Self {
+    pub(crate) fn from_slice(key: &[u8]) -> Self {
         if key.len() <= 22 {
             let mut bytes = [0u8; 22];
             bytes[..key.len()].copy_from_slice(key);

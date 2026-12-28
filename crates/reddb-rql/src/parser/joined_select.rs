@@ -9,6 +9,72 @@ use crate::sql_lowering::filter_to_expr;
 /// a view or of WITH has another one.
 pub const JOINED_SELECT: &str = "__subq_joined_";
 
+pub(super) fn project_asof_lookup(query: &mut QueryExpr) -> Result<(), String> {
+    let QueryExpr::Join(join) = query else {
+        return Err("expected ASOF JOIN".into());
+    };
+    let (QueryExpr::Table(left), QueryExpr::Table(right)) = (&*join.left, &mut *join.right) else {
+        return Err("ASOF JOIN needs two named inputs".into());
+    };
+    let Some(TableSource::Subquery(inner)) = &mut right.source else {
+        return Err("ASOF JOIN needs a lookup".into());
+    };
+    let QueryExpr::Table(lookup) = &mut **inner else {
+        return Err("ASOF JOIN needs a table lookup".into());
+    };
+    if join.return_items.is_empty() || join.return_items.contains(&SelectItem::Wildcard) {
+        lookup.select_items.push(SelectItem::Wildcard);
+        return Ok(());
+    }
+    let left_name = left.alias.as_deref().unwrap_or(&left.table);
+    let right_name = lookup.alias.as_deref().unwrap_or(&lookup.table);
+    let mut columns = std::collections::BTreeSet::new();
+    let mut unsupported = false;
+    let mut collect = |part: Part<'_>| {
+        let Part::Field(field) = part else {
+            unsupported = true;
+            return;
+        };
+        match qualified(field) {
+            Some((table, column))
+                if table == right_name && !column.contains('.') && column != "*" =>
+            {
+                columns.insert(column.to_string());
+            }
+            Some((table, column))
+                if table == left_name && !column.contains('.') && column != "*" => {}
+            _ => unsupported = true,
+        }
+    };
+    let filter = join.filter.as_ref().map(filter_to_expr);
+    visit_exprs(
+        [&lookup.where_expr, &filter].into_iter().flatten(),
+        &mut collect,
+    );
+    for item in &join.return_items {
+        if let SelectItem::Expr { expr, .. } = item {
+            visit_exprs([expr], &mut collect);
+        }
+    }
+    for order in lookup.order_by.iter().chain(&join.order_by) {
+        match &order.expr {
+            Some(expr) => visit_exprs([expr], &mut collect),
+            None => collect(Part::Field(&order.field)),
+        }
+    }
+    if unsupported {
+        return Err("ASOF JOIN needs qualified columns without nested paths or subqueries".into());
+    }
+    lookup.select_items = columns
+        .into_iter()
+        .map(|column| SelectItem::Expr {
+            expr: Expr::col(FieldRef::column(right_name, &column)),
+            alias: None,
+        })
+        .collect();
+    Ok(())
+}
+
 /// One input of a join: its name, and the SELECT if it is written after JOIN.
 struct Input<'a> {
     name: &'a str,

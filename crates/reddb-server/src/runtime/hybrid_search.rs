@@ -11,6 +11,13 @@ struct Candidate {
     vector: f32,
 }
 
+struct RankedHit<'a> {
+    entity: &'a UnifiedEntity,
+    score: f32,
+    components: MatchComponents,
+    path: Option<Vec<EntityId>>,
+}
+
 fn matches_node(entity: &UnifiedEntity, pattern: &RuntimeGraphPattern) -> bool {
     matches!(&entity.kind, EntityKind::GraphNode(node)
         if pattern.node_label.as_ref().is_none_or(|label| *label == node.label)
@@ -167,7 +174,7 @@ impl RedDBRuntime {
                 if !self.search_entity_allowed(&collection, &entity, &snapshot, &mut policies) {
                     continue;
                 }
-                let accepted = {
+                let accepted = filters.is_empty() || {
                     let row = stored.read(&entity);
                     filters.iter().all(|filter| {
                         let value = search_field_value(&row, columns, &filter.field);
@@ -195,7 +202,7 @@ impl RedDBRuntime {
                 });
             }
         }
-        let mut matches: HashMap<EntityId, ScoredMatch> = HashMap::new();
+        let mut matches = HashMap::new();
         for candidate in &candidates {
             let graph = if !relations
                 && vector.is_some()
@@ -217,8 +224,8 @@ impl RedDBRuntime {
             if score > 0.0 {
                 matches.insert(
                     candidate.entity.id,
-                    ScoredMatch {
-                        entity: candidate.entity.clone(),
+                    RankedHit {
+                        entity: &candidate.entity,
                         score,
                         path: None,
                         components: MatchComponents {
@@ -240,17 +247,36 @@ impl RedDBRuntime {
                 &mut matches,
             )?;
         }
+        let mut hits: Vec<_> = matches
+            .into_values()
+            .filter(|item| {
+                item.score >= min_score
+                    && !filtered_out.contains(&item.entity.id)
+                    && graph_pattern.as_ref().is_none_or(|pattern| {
+                        // Legacy vector patterns boost nodes; relation patterns and
+                        // text-only patterns constrain the returned node types.
+                        (!relations && vector.is_some()) || matches_node(item.entity, pattern)
+                    })
+            })
+            .collect();
+        if entity_types.is_none() && capabilities.is_none() && hits.len() > limit {
+            hits.select_nth_unstable_by(limit, |left, right| {
+                right
+                    .score
+                    .partial_cmp(&left.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| left.entity.id.raw().cmp(&right.entity.id.raw()))
+            });
+            hits.truncate(limit);
+        }
         let mut result = DslQueryResult {
-            matches: matches
-                .into_values()
-                .filter(|item| {
-                    item.score >= min_score
-                        && !filtered_out.contains(&item.entity.id)
-                        && graph_pattern.as_ref().is_none_or(|pattern| {
-                            // Legacy vector patterns boost nodes; relation patterns and
-                            // text-only patterns constrain the returned node types.
-                            (!relations && vector.is_some()) || matches_node(&item.entity, pattern)
-                        })
+            matches: hits
+                .into_iter()
+                .map(|hit| ScoredMatch {
+                    entity: hit.entity.clone(),
+                    score: hit.score,
+                    components: hit.components,
+                    path: hit.path,
                 })
                 .collect(),
             scanned: candidates.len(),
@@ -274,12 +300,12 @@ impl RedDBRuntime {
     }
 }
 
-fn expand_relations(
-    candidates: &[Candidate],
+fn expand_relations<'a>(
+    candidates: &'a [Candidate],
     labels: &[String],
     seed_limit: usize,
     weight: f32,
-    matches: &mut HashMap<EntityId, ScoredMatch>,
+    matches: &mut HashMap<EntityId, RankedHit<'a>>,
 ) -> RedDBResult<()> {
     let mut seeds: Vec<_> = candidates
         .iter()
@@ -341,8 +367,8 @@ fn expand_relations(
                         continue;
                     };
                     let path = vec![source.id, candidate.entity.id, target.id];
-                    let item = matches.entry(target.id).or_insert_with(|| ScoredMatch {
-                        entity: target.clone(),
+                    let item = matches.entry(target.id).or_insert_with(|| RankedHit {
+                        entity: target,
                         score: 0.0,
                         components: MatchComponents::default(),
                         path: None,
@@ -367,6 +393,72 @@ fn expand_relations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_top_k_keeps_the_full_ranking_prefix_and_applies_filters_first() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
+            directory.path().join("top-k.rdb"),
+        ))
+        .expect("runtime");
+        for sql in [
+            "CREATE TABLE notes (id INTEGER, value TEXT)",
+            "INSERT INTO notes (id, value) VALUES (1, 'needle thread')",
+            "CREATE VECTOR articles DIM 2 METRIC cosine",
+            "INSERT INTO articles VECTOR (dense, content) VALUES ([1,0], 'needle'), ([0,1], 'needle'), ([1,0], 'needle'), ([1,0], 'needle'), ([1,0], 'needle')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let search = |vector, limit, types, capabilities| {
+            runtime
+                .search_hybrid(
+                    vector,
+                    Some("needle thread".into()),
+                    None,
+                    Some(vec!["notes".into(), "articles".into()]),
+                    types,
+                    capabilities,
+                    None,
+                    vec![],
+                    None,
+                    None,
+                    Some(limit),
+                )
+                .expect("hybrid search")
+        };
+        for _ in 0..2 {
+            let all = search(Some(vec![1.0, 0.0]), 100, None, None);
+            assert_eq!(all.matches.len(), 6);
+            assert!(all.matches[..4].windows(2).all(|pair| {
+                pair[0].score == pair[1].score && pair[0].entity.id.raw() < pair[1].entity.id.raw()
+            }));
+            for limit in 1..=all.matches.len() {
+                let best = search(Some(vec![1.0, 0.0]), limit, None, None);
+                assert_eq!(best.scanned, all.scanned);
+                assert_eq!(best.matches.len(), limit);
+                for (actual, expected) in best.matches.iter().zip(&all.matches) {
+                    assert_eq!(actual.entity, expected.entity);
+                    assert_eq!(actual.score, expected.score);
+                    assert_eq!(actual.components.final_score, Some(expected.score));
+                }
+            }
+            let first = search(None, 1, None, None);
+            assert_eq!(first.matches[0].score, 1.0);
+            for (types, capabilities) in [
+                (Some(vec!["vector".into()]), None),
+                (None, Some(vec!["similarity".into()])),
+            ] {
+                let filtered = search(None, 1, types, capabilities);
+                assert_eq!(filtered.matches.len(), 1);
+                assert_eq!(filtered.matches[0].score, 0.5);
+                assert!(matches!(
+                    filtered.matches[0].entity.kind,
+                    EntityKind::Vector { .. }
+                ));
+            }
+            runtime.checkpoint().expect("checkpoint");
+        }
+    }
 
     fn found(
         runtime: &RedDBRuntime,

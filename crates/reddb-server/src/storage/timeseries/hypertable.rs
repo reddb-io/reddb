@@ -712,6 +712,23 @@ impl HypertableRegistry {
         }
     }
 
+    pub(crate) fn count_window_hint(&self, name: &str, start: u64, end: u64) -> Option<u64> {
+        let guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let mut rows = 0u64;
+        for (_, chunk) in guard
+            .chunks
+            .range((name.to_owned(), 0)..=(name.to_owned(), u64::MAX))
+        {
+            if chunk.ttl_override_ns.is_some() {
+                return None;
+            }
+            if start <= chunk.min_ts_ns && chunk.max_ts_ns <= end {
+                rows = rows.saturating_add(chunk.row_count);
+            }
+        }
+        Some(rows)
+    }
+
     /// Return every chunk for `hypertable`, oldest-first.
     pub fn show_chunks(&self, hypertable: &str) -> Vec<ChunkMeta> {
         let guard = match self.inner.lock() {

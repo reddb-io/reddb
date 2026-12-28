@@ -1,0 +1,21 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:${env:OTLP_PORT}
+
+exporters:
+  prometheus_remote_write:
+    http:
+      endpoint: http://127.0.0.1:${env:REDDB_HTTP_PORT}/api/v1/write?collection=telemetry
+      headers:
+        Authorization: Bearer ${env:REDDB_TOKEN}
+
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [prometheus_remote_write]

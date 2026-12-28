@@ -480,6 +480,7 @@ pub(super) struct RuntimeBtreeIndex {
     /// proving that 100% of entities in the immutable published `data_root` emitted
     /// a valid non-`SCAN_REQUIRED` posting in `index_root` (`B-71b`).
     certified_complete_root: parking_lot::RwLock<Option<(u32, u32, bool)>>,
+    equality_proof: parking_lot::RwLock<Option<EqualityProof>>,
     /// Strictly in-RAM opt-in adjunct subtree aggregation summary (`B-74a`).
     /// `None` by default (`0 B` overhead until explicitly attached). Never persisted.
     subtree_summary: parking_lot::Mutex<Option<subtree_summary::SubtreeSummaryTree>>,
@@ -3949,6 +3950,328 @@ impl RuntimeBtreeIndex {
     }
 }
 
+pub(super) enum CoveringCount {
+    Candidates,
+    Sparse(HashCandidates),
+    Scan,
+    Count(u64),
+}
+
+pub(super) const COUNT_CANDIDATE_SELECTIVITY: usize = 32;
+
+#[derive(Clone, Copy)]
+struct CountVisibility {
+    live: u64,
+    min_xid: u64,
+    max_xid: u64,
+}
+
+impl CountVisibility {
+    fn accepts_row(entity: &mut UnifiedEntity, schema: &Option<Arc<Vec<String>>>) -> bool {
+        let EntityData::Row(row) = &mut entity.data else {
+            return false;
+        };
+        if row.named.is_none() && row.schema.is_none() {
+            row.schema = schema.clone();
+            if row.schema.is_none() {
+                return false;
+            }
+        }
+        !matches!(row.get_field("body"), Some(Value::Json(_)))
+            && !reddb_engine::storage::visibility::entity_moderation_hidden(entity)
+    }
+
+    fn certify(
+        runtime: &RedDBRuntime,
+        manager: &crate::storage::unified::SegmentManager,
+        source: &dyn reddb_engine::storage::collection_read::CollectionRead,
+        total: u64,
+        limit: usize,
+    ) -> crate::RedDBResult<Option<Self>> {
+        use crate::runtime::query_budget::charge;
+        let Some(_workspace) = runtime.try_reserve_query_buffer(limit + 64 * 1024) else {
+            return Ok(None);
+        };
+        let mut base = Self {
+            live: 0,
+            min_xid: u64::MAX,
+            max_xid: 0,
+        };
+        let format = runtime.db().store().format_version();
+        let mut seen = 0u64;
+        let schema = manager.column_schema();
+        let mut cursor = source.cursor()?;
+        loop {
+            let record = match cursor.next_record(limit) {
+                Ok(Some(record)) => record,
+                Ok(None) => break,
+                Err(StoreError::ReadLimitExceeded { .. }) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let mut entity = match record.decode_with_budget(format, limit) {
+                Ok((entity, _)) => entity,
+                Err(StoreError::ReadLimitExceeded { .. }) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if !Self::accepts_row(&mut entity, &schema) {
+                return Ok(None);
+            }
+            for xid in [entity.xmin, entity.xmax] {
+                if xid != 0 {
+                    base.min_xid = base.min_xid.min(xid);
+                    base.max_xid = base.max_xid.max(xid);
+                }
+            }
+            base.live += u64::from(entity.xmax == 0);
+            seen += 1;
+            if (seen & 255) == 0 {
+                charge(256)?;
+            }
+        }
+        charge(seen % 256)?;
+        Ok((seen == total).then_some(base))
+    }
+}
+
+#[derive(Clone)]
+struct EqualityProof {
+    generation: u64,
+    index_root: u32,
+    family: u8,
+    manager: Weak<crate::storage::unified::SegmentManager>,
+    revision: u64,
+    schema_epoch: u64,
+    postings: u64,
+    visibility: Option<CountVisibility>,
+}
+
+impl IndexStore {
+    pub(super) fn covering_btree_eq_count(
+        &self,
+        runtime: &RedDBRuntime,
+        manager: &crate::storage::unified::SegmentManager,
+        table: &str,
+        column: &str,
+        value: &Value,
+        snapshot: &crate::runtime::impl_core::SnapshotContext,
+    ) -> crate::RedDBResult<CoveringCount> {
+        use crate::runtime::query_budget::charge;
+        if covering_btree_agg_disabled()
+            || !self.has_paged_btrees.load(Ordering::Acquire)
+            || !manager.has_backing()
+            || manager.count() as u64 > COVERING_CERTIFY_MAX_BASE_ROWS
+            || runtime.inner.transaction_state.has_active_transactions()
+        {
+            return Ok(CoveringCount::Candidates);
+        }
+        let Some(key) = encode_bound(value) else {
+            return Ok(CoveringCount::Candidates);
+        };
+        let Some(provider) = self
+            .paged_btrees
+            .read()
+            .values()
+            .find(|provider| {
+                provider.collection == table
+                    && matches!(provider.projection.columns.as_slice(), [name] if name == column)
+                    && !provider
+                        .projection
+                        .uuid_columns
+                        .iter()
+                        .any(|name| name == column)
+            })
+            .cloned()
+        else {
+            return Ok(CoveringCount::Candidates);
+        };
+        let store = runtime.db().store();
+        let Some(fence) = store.lock_for_saved_answer(manager.count()) else {
+            return Ok(CoveringCount::Scan);
+        };
+        let generation = provider.generation.load(Ordering::Acquire);
+        let revision = manager.backing_revision();
+        let schema_epoch = manager.column_schema_epoch();
+        let dirty = || {
+            let overlay = provider.overlay.read();
+            !overlay.touched.is_empty()
+                || !overlay.postings.is_empty()
+                || !overlay.scan_required.is_empty()
+        };
+        if dirty() {
+            return Ok(CoveringCount::Candidates);
+        }
+        let Some(current) = store
+            .get_collection(table)
+            .filter(|m| std::ptr::eq(manager, m.as_ref()))
+        else {
+            return Ok(CoveringCount::Scan);
+        };
+        let Some(_pin) = manager.clean_backing_cut() else {
+            return Ok(CoveringCount::Scan);
+        };
+        let Some(source) = manager.backing_source() else {
+            return Ok(CoveringCount::Scan);
+        };
+        let Some(index) =
+            store.secondary_index_unfenced(table, &provider.name, &provider.published_identity())
+        else {
+            return Ok(CoveringCount::Scan);
+        };
+        let total = manager.count() as u64;
+        let available = manager.backing_read_bytes_max().unwrap_or(0);
+        drop(fence);
+        if !index.covers_source(source.as_ref()) || total > COVERING_CERTIFY_MAX_BASE_ROWS {
+            return Ok(CoveringCount::Scan);
+        }
+        charge(0)?;
+        let index_root = index.root_page_id();
+        let same_base = |p: &EqualityProof| {
+            p.revision == revision
+                && p.schema_epoch == schema_epoch
+                && std::ptr::eq(p.manager.as_ptr(), manager)
+        };
+        let cached = provider.equality_proof.read().clone();
+        let mut rows = 0u64;
+        let mut scratch = [0; SECONDARY_KEY_BYTES_MAX];
+        let mut proof = if let Some(proof) = cached.filter(|proof| {
+            same_base(proof)
+                && proof.generation == generation
+                && proof.index_root == index_root
+                && proof.family == key[0]
+        }) {
+            let mut cursor = index.ordered_range(Included(&key), Included(&key))?;
+            while cursor.next_posting(&mut scratch)?.is_some() {
+                rows += 1;
+                if (rows & 255) == 0 {
+                    charge(256)?;
+                }
+            }
+            charge(rows % 256)?;
+            proof
+        } else {
+            let mut postings = 0u64;
+            let mut all = index.ordered_range(Unbounded, Unbounded)?;
+            while let Some((len, _)) = all.next_posting(&mut scratch)? {
+                if len == 0 || (scratch[0] != 0 && scratch[0] != key[0]) {
+                    return Ok(CoveringCount::Scan);
+                }
+                rows += u64::from(scratch[..len] == key[..]);
+                postings += 1;
+                if (postings & 255) == 0 {
+                    charge(256)?;
+                }
+            }
+            charge(postings % 256)?;
+            EqualityProof {
+                generation,
+                index_root,
+                family: key[0],
+                manager: Arc::downgrade(&current),
+                revision,
+                schema_epoch,
+                postings,
+                visibility: None,
+            }
+        };
+        let still_current = || {
+            provider.generation.load(Ordering::Acquire) == generation
+                && manager.backing_revision() == revision
+                && manager.column_schema_epoch() == schema_epoch
+                && !dirty()
+                && !runtime.inner.transaction_state.has_active_transactions()
+        };
+        let base = if let Some(base) = proof.visibility {
+            base
+        } else {
+            let shared = self
+                .paged_btrees
+                .read()
+                .values()
+                .filter(|p| p.collection == table)
+                .find_map(|p| {
+                    let entry = p.equality_proof.read();
+                    entry
+                        .as_ref()
+                        .filter(|p| same_base(p))
+                        .and_then(|p| p.visibility)
+                });
+            let base = if let Some(base) = shared {
+                base
+            } else if proof.postings == total && rows < total / COUNT_CANDIDATE_SELECTIVITY as u64 {
+                if manager.has_observed_row_field("body")
+                    || runtime.db().collection_contract(table).is_none_or(|c| {
+                        c.schema_mode == crate::catalog::SchemaMode::Dynamic
+                            || c.declared_columns.iter().any(|col| col.name == "body")
+                    })
+                    || !matches!(
+                        store.try_get_storage_metadata(&format!("table_custom_fields.{table}")),
+                        Ok(None)
+                    )
+                {
+                    return Ok(CoveringCount::Scan);
+                }
+                let expected = rows as usize;
+                let Some(reservation) =
+                    runtime.try_reserve_query_buffer(expected * std::mem::size_of::<EntityId>())
+                else {
+                    return Ok(CoveringCount::Scan);
+                };
+                let mut ids = Vec::with_capacity(expected);
+                let mut cursor = index.ordered_range(Included(&key), Included(&key))?;
+                while let Some((_, id)) = cursor.next_posting(&mut scratch)? {
+                    if ids.len() >= expected {
+                        return Ok(CoveringCount::Scan);
+                    }
+                    ids.push(id);
+                    if (ids.len() & 255) == 0 {
+                        charge(256)?;
+                    }
+                }
+                charge(rows % 256)?;
+                if ids.len() != expected || !still_current() {
+                    return Ok(CoveringCount::Scan);
+                }
+                *provider.equality_proof.write() = Some(proof);
+                return Ok(CoveringCount::Sparse(HashCandidates::owned(
+                    ids,
+                    Box::new(reservation),
+                )));
+            } else if let Some(base) = CountVisibility::certify(
+                runtime,
+                manager,
+                source.as_ref(),
+                total,
+                available.min(1024 * 1024),
+            )? {
+                base
+            } else {
+                return Ok(CoveringCount::Scan);
+            };
+            if base.live != proof.postings {
+                record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
+                return Ok(CoveringCount::Scan);
+            }
+            proof.visibility = Some(base);
+            *provider.equality_proof.write() = Some(proof);
+            base
+        };
+        if base.max_xid != 0
+            && !snapshot.manager.snapshot_covers_count(
+                &snapshot.snapshot,
+                base.min_xid,
+                base.max_xid,
+            )
+        {
+            return Ok(CoveringCount::Scan);
+        }
+        if !still_current() {
+            return Ok(CoveringCount::Scan);
+        }
+        record_covering_btree_hit(rows);
+        Ok(CoveringCount::Count(rows))
+    }
+}
+
 impl IndexStore {
     /// Stream ordered `GROUP BY <group_col>` numeric aggregates directly from
     /// an EXISTING covering paged BTREE index (`B-71b`) with zero automatic
@@ -5487,6 +5810,7 @@ impl RedDBRuntime {
                 overlay: parking_lot::RwLock::new(overlay),
                 generation: AtomicU64::new(0),
                 certified_complete_root: parking_lot::RwLock::new(None),
+                equality_proof: parking_lot::RwLock::new(None),
                 subtree_summary: parking_lot::Mutex::new(None),
                 ends_in_vain: Default::default(),
             }),
@@ -5517,6 +5841,26 @@ mod tests {
     use reddb_rql::ast::{FieldRef, Filter};
     use reddb_types::Value;
     use std::sync::Arc;
+
+    #[test]
+    fn covering_equality_count_checks_saved_moderation_markers() {
+        let schema = Some(Arc::new(vec![
+            "bucket".into(),
+            "__moderation_status".into(),
+        ]));
+        for (marker, eligible) in [("pending", false), ("rejected", false), ("approved", true)] {
+            let mut entity = crate::storage::UnifiedEntity::table_row(
+                EntityId::new(1),
+                "ledger",
+                1,
+                vec![Value::Integer(3), Value::text(marker)],
+            );
+            assert_eq!(
+                super::CountVisibility::accepts_row(&mut entity, &schema),
+                eligible
+            );
+        }
+    }
 
     thread_local! {
         static POINT_FETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
