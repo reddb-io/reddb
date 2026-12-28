@@ -226,6 +226,23 @@ impl Ord for StreamingTopKEntry {
     }
 }
 
+fn matches_tag_series(
+    entity: &UnifiedEntity,
+    candidates: Option<&std::collections::HashSet<u64>>,
+) -> bool {
+    let Some(ids) = candidates else {
+        return true;
+    };
+    let EntityData::TimeSeries(point) = &entity.data else {
+        return false;
+    };
+    if !point.series_id.is_some_and(|id| ids.contains(&id)) {
+        return false;
+    }
+    crate::runtime::observe_timeseries_tag_index_point();
+    true
+}
+
 /// Lazy 256-row physical-block Top-K acceleration for filtered `ORDER BY <time_column> DESC LIMIT K`
 /// queries on backed Hypertables (`B-79b`).
 ///
@@ -252,7 +269,7 @@ fn try_scan_hypertable_filtered_top_k_records(
     explicit_limit: Option<u64>,
     scatter_scoped: bool,
     filter_touches_masked: bool,
-    has_tag_series_candidates: bool,
+    tag_series_candidates: Option<&std::collections::HashSet<u64>>,
     entity_count: usize,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
     use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
@@ -265,7 +282,6 @@ fn try_scan_hypertable_filtered_top_k_records(
         || query.sessionize.is_some()
         || scatter_scoped
         || filter_touches_masked
-        || has_tag_series_candidates
         || crate::runtime::function_budget::stored_function_active()
         || crate::runtime::masking::active_table_has_masking(table_name)
         || std::env::var_os("REDDB_DISABLE_TOPK").is_some()
@@ -367,9 +383,13 @@ fn try_scan_hypertable_filtered_top_k_records(
     };
 
     let mut cb_err: Option<RedDBError> = None;
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
     let outcome = manager.try_with_pinned_backing(|view| {
         let Some(fence) =
-            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view)?
+            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view, || {
+                cb_err = cancel.check().err();
+                cb_err.is_some()
+            })?
         else {
             return Ok(None);
         };
@@ -413,7 +433,6 @@ fn try_scan_hypertable_filtered_top_k_records(
             }
         }
 
-        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
         let mut seen = 0u32;
 
         // 1. Always inspect dirty resident overlay rows FIRST so uncheckpointed writes
@@ -441,6 +460,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                 }
                 if !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
                     || !db.entity_visible_at_read(&query.table, entity)
+                    || !matches_tag_series(entity, tag_series_candidates)
                 {
                     return true;
                 }
@@ -507,11 +527,18 @@ fn try_scan_hypertable_filtered_top_k_records(
                         }
                     }
                 }
-                let Some(mut cursor) = view.source().cursor_from_id(block.first_id.raw()) else {
+                let span = if fence.total_rows == view.total_entities() {
+                    fence.recent_span(block, window_opt.flatten(), tag_series_candidates, top_k)
+                } else {
+                    None
+                };
+                let (first, last) =
+                    span.map_or((block.first_id, block.last_id), |(lo, hi, _)| (lo, hi));
+                let Some(mut cursor) = view.source().cursor_from_id(first.raw()) else {
                     return Ok(None);
                 };
                 while let Some(id) = cursor.peek_id()? {
-                    if id > block.last_id {
+                    if id > last {
                         break;
                     }
                     if view.is_removed(id) || resident_set.contains(&id) {
@@ -536,6 +563,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     if !crate::storage::unified::SegmentManager::scan_entity_visible(
                         snapshot, &entity,
                     ) || !db.entity_visible_at_read(&query.table, &entity)
+                        || !matches_tag_series(&entity, tag_series_candidates)
                     {
                         continue;
                     }
@@ -574,13 +602,18 @@ fn try_scan_hypertable_filtered_top_k_records(
                         push_match(&mut top_ts, &mut candidates, top_k, ts, entity.id, rec);
                     }
                 }
+                if let Some((_, _, cutoff)) = span {
+                    if top_ts.len() < top_k || top_ts.peek().is_none_or(|v| v.0 < cutoff) {
+                        return Ok(None);
+                    }
+                }
                 if aborted_to_canonical {
                     return Ok(None);
                 }
             }
         }
 
-        if top_ts.len() == top_k {
+        if tag_series_candidates.is_none() && top_ts.len() == top_k {
             fence.record_top_k_selectivity(blocks_skipped);
         }
         ht_cache::note_topk_run(total_blocks, blocks_skipped, early_stopped);
@@ -3830,7 +3863,7 @@ fn execute_runtime_canonical_table_query_inner(
                 explicit_limit,
                 scatter_scoped,
                 filter_touches_masked,
-                tag_series_candidates.is_some(),
+                tag_series_candidates.as_ref(),
                 entity_count,
             )? {
                 records = topk_records;
@@ -3855,14 +3888,8 @@ fn execute_runtime_canonical_table_query_inner(
                     {
                         cancel.check()?;
                     }
-                    if let Some(candidates) = tag_series_candidates.as_ref() {
-                        let EntityData::TimeSeries(point) = &entity.data else {
-                            return Ok(None);
-                        };
-                        if !point.series_id.is_some_and(|id| candidates.contains(&id)) {
-                            return Ok(None);
-                        }
-                        crate::runtime::observe_timeseries_tag_index_point();
+                    if !matches_tag_series(entity, tag_series_candidates.as_ref()) {
+                        return Ok(None);
                     }
                     if !db.entity_visible_at_read(&query.table, entity) {
                         return Ok(None);
@@ -4069,14 +4096,8 @@ fn execute_runtime_canonical_table_query_inner(
                         if !db.entity_visible_at_read(&query.table, entity) {
                             return Ok(true);
                         }
-                        if let Some(candidates) = tag_series_candidates.as_ref() {
-                            let EntityData::TimeSeries(point) = &entity.data else {
-                                return Ok(true);
-                            };
-                            if !point.series_id.is_some_and(|id| candidates.contains(&id)) {
-                                return Ok(true);
-                            }
-                            crate::runtime::observe_timeseries_tag_index_point();
+                        if !matches_tag_series(entity, tag_series_candidates.as_ref()) {
+                            return Ok(true);
                         }
                         let hydrated = stored.read(entity);
                         if !cluster_scatter_read_accepts(

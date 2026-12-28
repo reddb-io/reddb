@@ -2526,14 +2526,56 @@ pub(crate) mod hypertable_block_cache {
     }
 
     #[derive(Debug)]
+    struct SampleLocation {
+        id: EntityId,
+        timestamp: i64,
+        series: Option<u64>,
+    }
+
+    #[derive(Debug)]
     pub(crate) struct HypertableBlockFence {
         pub blocks: Vec<PhysicalTimeBlock>,
         pub total_rows: u64,
+        recent: Vec<SampleLocation>,
         top_k_low_prune_streak: AtomicU32,
         top_k_auto_disabled: AtomicBool,
     }
 
     impl HypertableBlockFence {
+        pub(crate) fn recent_span(
+            &self,
+            block: &PhysicalTimeBlock,
+            window: Option<(i64, i64)>,
+            series: Option<&std::collections::HashSet<u64>>,
+            k: usize,
+        ) -> Option<(EntityId, EntityId, i64)> {
+            if self.recent.first()?.id > block.first_id || k > usize::from(block.row_count) {
+                return None;
+            }
+            let start = self.recent.partition_point(|row| row.id < block.first_id);
+            let rows = self
+                .recent
+                .get(start..start + usize::from(block.row_count))?;
+            if rows.first()?.id != block.first_id
+                || rows.last()?.id != block.last_id
+                || !rows.is_sorted_by_key(|row| row.timestamp)
+            {
+                return None;
+            }
+            let mut eligible = rows.iter().rev().filter(|row| {
+                window.is_none_or(|(lo, hi)| (lo..=hi).contains(&row.timestamp))
+                    && series.is_none_or(|ids| row.series.is_some_and(|id| ids.contains(&id)))
+            });
+            let last = eligible.next()?;
+            let kth = if k == 1 {
+                last
+            } else {
+                eligible.nth(k.checked_sub(2)?)?
+            };
+            let first = rows.partition_point(|row| row.timestamp < kth.timestamp);
+            Some((rows[first].id, last.id, kth.timestamp))
+        }
+
         pub(crate) fn is_top_k_auto_disabled(&self) -> bool {
             self.top_k_auto_disabled.load(Ordering::Relaxed)
         }
@@ -2824,6 +2866,7 @@ pub(crate) mod hypertable_block_cache {
     pub(crate) struct HypertableFenceLearner<'a> {
         time_column: &'a str,
         blocks: Vec<PhysicalTimeBlock>,
+        recent: std::collections::VecDeque<SampleLocation>,
         cur_first_id: Option<EntityId>,
         cur_last_id: EntityId,
         cur_min_ts: i64,
@@ -2840,6 +2883,7 @@ pub(crate) mod hypertable_block_cache {
             Self {
                 time_column,
                 blocks: Vec::new(),
+                recent: std::collections::VecDeque::new(),
                 cur_first_id: None,
                 cur_last_id: EntityId::new(0),
                 cur_min_ts: i64::MAX,
@@ -2868,6 +2912,18 @@ pub(crate) mod hypertable_block_cache {
                 return;
             };
             self.prev_id = Some(entity.id);
+            if let EntityData::TimeSeries(point) = &entity.data {
+                if self.recent.len() == 2 * TS_BLOCK_ROWS {
+                    self.recent.pop_front();
+                }
+                self.recent.push_back(SampleLocation {
+                    id: entity.id,
+                    timestamp: ts,
+                    series: point.series_id,
+                });
+            } else {
+                self.recent.clear();
+            }
             self.total_rows = self.total_rows.saturating_add(1);
             if self.cur_first_id.is_none() {
                 self.cur_first_id = Some(entity.id);
@@ -2935,6 +2991,7 @@ pub(crate) mod hypertable_block_cache {
             Some(HypertableBlockFence {
                 blocks: self.blocks,
                 total_rows: self.total_rows,
+                recent: self.recent.into(),
                 top_k_low_prune_streak: AtomicU32::new(0),
                 top_k_auto_disabled: AtomicBool::new(false),
             })
@@ -3005,6 +3062,7 @@ pub(crate) mod hypertable_block_cache {
         table_name: &str,
         time_column: &str,
         view: &PinnedBackingView<'_>,
+        mut cancelled: impl FnMut() -> bool,
     ) -> Result<Option<Arc<HypertableBlockFence>>, StoreError> {
         if let Some(existing) = lookup_cached_fence(table_name, time_column, view) {
             return Ok(Some(existing));
@@ -3012,6 +3070,9 @@ pub(crate) mod hypertable_block_cache {
         let mut cursor = view.source().cursor()?;
         let mut learner = HypertableFenceLearner::new(time_column);
         while let Some(record) = cursor.next_record(usize::MAX)? {
+            if learner.cur_count == 0 && cancelled() {
+                return Ok(None);
+            }
             let entity = view.decode_base_record(&record, usize::MAX)?;
             learner.observe(&entity);
             if !learner.valid {
