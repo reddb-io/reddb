@@ -713,7 +713,10 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "runtime/impl_queue.rs",
         "insert_moved_queue_message_payload",
     ),
-    ("server/handlers_metrics.rs", "insert_metrics_samples"),
+    (
+        "server/handlers_metrics.rs",
+        "insert_prepared_metrics_samples",
+    ),
     // Rows that the server writes for itself.
     ("application/topology_collections.rs", "refresh"),
     ("application/topology_collections.rs", "write_meta"),
@@ -740,10 +743,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("runtime/function_catalog.rs", "persist"),
     ("runtime/impl_ddl.rs", "install_blockchain_kind"),
     ("runtime/impl_migrations.rs", "insert_meta_row"),
-    (
-        "runtime/impl_physical.rs",
-        "materialize_metrics_rollups_for_retention",
-    ),
+    ("runtime/metrics_sums.rs", "refresh"),
     ("runtime/impl_probabilistic.rs", "write_sketch_state_row"),
     ("runtime/impl_queue.rs", "insert_meta_row"),
     (
@@ -760,7 +760,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "serverless_collection_snapshot_bytes",
     ),
     ("runtime/impl_timeseries.rs", "intern"),
-    ("runtime/impl_timeseries.rs", "intern_timeseries_series"),
+    ("runtime/impl_timeseries.rs", "intern_timeseries_insert"),
     ("runtime/impl_timeseries.rs", "maintain_tag_index"),
     (
         "runtime/impl_timeseries.rs",
@@ -769,7 +769,6 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("runtime/impl_timeseries.rs", "save_timeseries_metadata"),
     ("runtime/mvcc_lifecycle.rs", "insert_vcs_state_version"),
     ("runtime/query_audit.rs", "emit"),
-    ("server/handlers_metrics.rs", "materialize_metrics_rollups"),
 ];
 
 /// A fast path once wrote rows straight to the store and skipped every check.

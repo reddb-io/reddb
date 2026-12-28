@@ -37,6 +37,9 @@ const UNCATALOGED: &[(&str, Again)] = {
         ("ILIKE", Same),
         ("ENDS_WITH", Same),
         ("CRON_OCCURRENCES", Same),
+        ("TIME_BUCKET_GAPFILL", Same),
+        ("LOCF", Same),
+        ("INTERPOLATE", Same),
         ("CONFIG", Anew),
         ("KV", Anew),
         ("__SECRET_REF", Anew),
@@ -170,7 +173,12 @@ pub fn has_wrong_argument(name: &str, arguments: &[DataType]) -> bool {
     let Some((_, _, takes)) = SIGNATURES.iter().find(|(known, ..)| *known == name) else {
         return false;
     };
-    arguments.iter().zip(*takes).any(|(argument, takes)| {
+    let takes: &[Takes] = match (name, arguments) {
+        ("CA_REFRESH", [_, DataType::Text]) => &[Takes::Text, Takes::Text],
+        ("CA_REFRESH", [_, _, DataType::Text]) => &[Takes::Text, Takes::Whole, Takes::Text],
+        _ => takes,
+    };
+    arguments.iter().zip(takes).any(|(argument, takes)| {
         *argument != DataType::Nullable
             && match takes {
                 Takes::Any => false,
@@ -338,6 +346,7 @@ fn argument_count(name: &str) -> Option<(usize, usize)> {
         | "GEO_MIDPOINT" => return Some((2, 4)),
         // `TIME_BUCKET(5m)` reads the timestamp of the row.
         "TIME_BUCKET" => return Some((1, 2)),
+        "TIME_BUCKET_GAPFILL" | "LOCF" | "INTERPOLATE" => return Some((1, 1)),
         "JSON_ARRAY" | "JSON_OBJECT" => return None,
         "JSON_BUILD_ARRAY" | "JSON_BUILD_OBJECT" => return Some((0, usize::MAX)),
         "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT" => return Some((2, usize::MAX)),

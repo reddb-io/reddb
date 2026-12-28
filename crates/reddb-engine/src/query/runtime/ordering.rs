@@ -252,14 +252,38 @@ pub fn try_sort_records_by_order_by_with_host<H: FallibleOrderingHost>(
     };
     idxs.sort_by(|&a, &b| cmp_keys(a, b));
 
-    // Reorder records in-place using the sorted index permutation
-    let orig: Vec<_> = std::mem::take(records);
-    let mut out = Vec::with_capacity(n);
-    for i in idxs {
-        out.push(orig[i].clone());
-    }
-    *records = out;
+    take_ordered_records(records, idxs);
     Ok(())
+}
+
+fn take_ordered_records(records: &mut Vec<UnifiedRecord>, indices: Vec<usize>) {
+    if indices.len() == records.len() && indices.is_sorted() {
+        return;
+    }
+    *records = indices
+        .into_iter()
+        .map(|i| std::mem::take(&mut records[i]))
+        .collect();
+}
+
+#[test]
+fn ordered_records_move_selected_payloads_without_cloning() {
+    let payload = |row: &UnifiedRecord| match row.get("payload") {
+        Some(Value::Blob(bytes)) => bytes.as_ptr(),
+        _ => panic!("missing payload"),
+    };
+    for order in [vec![2, 0, 3, 1], vec![1, 3], vec![0, 1]] {
+        let mut rows = (0..4)
+            .map(|i| {
+                let mut row = UnifiedRecord::new();
+                row.set("payload", Value::Blob(vec![i; 4096]));
+                row
+            })
+            .collect::<Vec<_>>();
+        let expected: Vec<_> = order.iter().map(|&i| payload(&rows[i])).collect();
+        take_ordered_records(&mut rows, order);
+        assert_eq!(rows.iter().map(payload).collect::<Vec<_>>(), expected);
+    }
 }
 
 /// Chooses between full sort and quickselect-based top-k based on
@@ -437,12 +461,7 @@ pub fn try_top_k_records_by_order_by_with_host<H: FallibleOrderingHost>(
     idxs.truncate(k);
     idxs.sort_by(|&a, &b| row_cmp(a, b).then_with(|| a.cmp(&b)));
 
-    let orig: Vec<_> = std::mem::take(records);
-    let mut out = Vec::with_capacity(k);
-    for i in idxs {
-        out.push(orig[i].clone());
-    }
-    *records = out;
+    take_ordered_records(records, idxs);
     Ok(())
 }
 

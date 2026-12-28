@@ -165,9 +165,23 @@ await example('readme: vector search', async (db) => {
 // README "Graph, vector and time-series" — time-series rollup
 await example('readme: timeseries rollup', async (db) => {
   await db.query('CREATE TIMESERIES metrics RETENTION 7 d CHUNK_SIZE 64 DOWNSAMPLE 1h:5m:avg')
-  await db.query("INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 10.0, '{\"host\":\"srv-a\"}', 0)")
-  await db.query("INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 20.0, '{\"host\":\"srv-a\"}', 60000000000)")
-  await db.query("INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 30.0, '{\"host\":\"srv-b\"}', 300000000000)")
+  const from = 1_796_601_600_000_000_001n
+  const cpu = { metric: 'cpu.usage', tags: { host: 'srv-a' } }
+  await db.timeseries.write('metrics', [
+    { ...cpu, timestamp: from, value: 10 },
+    { ...cpu, timestamp: from + 1n, value: 20 },
+    { ...cpu, tags: { host: 'srv-b' }, timestamp: from + 300_000_000_000n, value: 30 },
+  ])
+  const window = { ...cpu, from, to: from + 60_000_000_000n }
+  const points = await db.timeseries.range('metrics', { ...window, limit: 20 })
+  const latest = await db.timeseries.latest('metrics', cpu)
+  assert(points.length === 2 && points[0].timestamp === from, 'two points in the window')
+  assert(latest?.timestamp === from + 1n, 'latest matching host')
+  const times = []
+  for await (const point of db.timeseries.stream('metrics', { ...window, batchSize: 1 })) {
+    times.push(point.timestamp)
+  }
+  assert(times.length === 2 && times[1] === from + 1n, 'stream both nanoseconds')
 
   const rollup = await db.query(
     'SELECT time_bucket(5m) AS bucket, avg(value) AS avg_value, count(*) AS samples ' +

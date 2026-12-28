@@ -774,9 +774,10 @@ mod tests {
 
     /// Only table rows had a proof in the log, so every checkpoint copied a
     /// collection of vectors, nodes or edges again, whatever its size (B-772).
-    /// Points still are: only a whole copy packs them into blocks.
+    /// Committed point appends can also pack new blocks without copying the
+    /// published samples, including the first append after a restart.
     #[test]
-    fn a_checkpoint_writes_only_the_changed_vectors_nodes_and_edges() {
+    fn a_checkpoint_writes_only_changed_vectors_nodes_edges_and_appended_points() {
         use crate::storage::unified::store::take_republished_collections;
         // More than the rows below which a checkpoint always copies.
         const BATCH: usize = 700;
@@ -888,6 +889,18 @@ mod tests {
                 "100",
                 "values of samples {when}"
             );
+            let last = total - 1;
+            assert_eq!(
+                count(
+                    runtime,
+                    &format!(
+                        "SELECT COUNT(*) AS n FROM samples WHERE timestamp = {} AND value = {last}",
+                        1_000 + last
+                    ),
+                ),
+                "1",
+                "last appended sample {when}"
+            );
             assert_eq!(
                 count(runtime, "SELECT COUNT(*) AS n FROM people WHERE n = 777777"),
                 "1",
@@ -935,7 +948,7 @@ mod tests {
             }
             runtime.checkpoint().unwrap();
             let copied = copied();
-            assert_eq!(copied, ["samples"], "round {round}");
+            assert!(copied.is_empty(), "round {round} copied {copied:?}");
             check(&runtime, total, "before a restart");
         }
         drop(runtime);
@@ -953,7 +966,7 @@ mod tests {
         copied();
         runtime.checkpoint().unwrap();
         let copied = copied();
-        assert_eq!(copied, ["samples"], "after a restart");
+        assert!(copied.is_empty(), "copied after a restart: {copied:?}");
         drop(runtime);
         check(&open(), total, "after the second restart");
     }

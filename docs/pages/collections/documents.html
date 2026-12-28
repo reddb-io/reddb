@@ -13,5 +13,29 @@ INSERT INTO webhooks DOCUMENT VALUES
 SELECT customer.id AS customer_id
 FROM webhooks WHERE kind = 'signup';</code></pre>
 
+<h2 id="array-fields">Read a field inside an array</h2>
+<p>Use <code>items[0].sku</code> for the first item's SKU. Document paths start at zero and accept a nonnegative integer before the next field. You can also write <code>body.items[0].sku</code>. A subscript on a typed SQL <code>ARRAY</code> still starts at one.</p>
+<p>The query below returns <code>A1</code> for Ana. The tag must equal <code>premium</code> exactly, so an order tagged only <code>premium-plus</code> does not qualify.</p>
+<pre><code class="language-sql">CREATE DOCUMENT orders;
+INSERT INTO orders DOCUMENT VALUES
+  ({"customer":{"name":"Ana"},"items":[{"sku":"A1","price":120}],"tags":["premium"]});
+INSERT INTO orders DOCUMENT VALUES
+  ({"customer":{"name":"Jo"},"items":[{"sku":"J2","price":150}],"tags":["premium-plus"]});
+SELECT customer.name AS buyer, items[0].sku AS sku
+FROM orders
+WHERE items[0].price &gt; 100 AND 'premium' = ANY(tags)
+ORDER BY buyer;</code></pre>
+<p>Use <code>items[0].sku IS NULL</code> to find orders with an empty items array, a missing SKU or a null SKU. In <code>ORDER BY buyer</code>, the name refers to the projected customer name. To sort by a separate stored field named <code>buyer</code>, write <code>ORDER BY body.buyer</code>.</p>
+
+<h2 id="scan-work">Inspect a document scan</h2>
+<p>Prefix the <code>SELECT</code> above with <code>EXPLAIN ANALYZE</code>. In the first plan row, <code>borrowed_document_scan</code> tells you whether the scan read fields directly from stored documents.</p>
+<ul>
+  <li><code>documents_scanned</code> counts the documents examined.</li>
+  <li><code>documents_rejected_before_materialization</code> counts documents filtered out before the scan built a record.</li>
+  <li><code>documents_materialized</code> counts records built by the scan. A count query can include a matching document without building a record.</li>
+  <li><code>documents_fully_decoded</code> counts documents whose entire contents the scan decoded. Reading just the selected fields can keep this at zero.</li>
+</ul>
+<p>A null metric means the measurement is unavailable or hidden for the current session.</p>
+
 <h2 id="json">How JSON values are stored</h2>
 <p>RedDB sorts decoded object keys by UTF-8 at each level and preserves array order. For example, <code>{"b":[2,1],"a":0}</code> becomes <code>{"a":0,"b":[2,1]}</code>. The encoding preserves Unicode spelling without normalizing it.</p>

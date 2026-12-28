@@ -246,6 +246,64 @@ fn json_paths_filter_and_project_document_columns() {
 }
 
 #[test]
+fn extract_calendar_fields_preserve_dates_before_and_after_the_epoch() {
+    let rt = runtime();
+    for (field, input, expected) in [
+        ("YEAR", "TIMESTAMP '1969-12-31 23:59:59.999'", "1969"),
+        ("month", "TIMESTAMP '1969-12-31 23:59:59.999'", "12"),
+        ("DAY", "CAST('2024-02-29' AS DATE)", "29"),
+        ("QUARTER", "TIMESTAMP '2024-04-01 00:00:00'", "2"),
+        ("DOW", "CAST('1969-12-28' AS DATE)", "0"),
+        ("ISODOW", "CAST('1969-12-28' AS DATE)", "7"),
+        ("EPOCH", "TIMESTAMP '1969-12-31 23:59:59.999'", "-0.001000"),
+    ] {
+        let sql = format!("SELECT EXTRACT({field} FROM {input}) AS value");
+        assert_eq!(
+            scalar(&rt, &sql),
+            Value::DecimalText(expected.into()),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        scalar(&rt, "SELECT EXTRACT(YEAR FROM NULL) AS value"),
+        Value::Null
+    );
+}
+
+#[test]
+fn extract_year_reads_signed_timestamp_columns_in_filters_and_projections() {
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE sampledates (n INTEGER, noted TIMESTAMP)");
+    exec(
+        &rt,
+        "INSERT INTO sampledates (n, noted) VALUES \
+         (1, -62167219200), (2, -1), (3, 0), (4, 1709251200), (5, NULL)",
+    );
+    let dates = exec(
+        &rt,
+        "SELECT EXTRACT(YEAR FROM noted) AS y FROM sampledates ORDER BY n",
+    );
+    let expected = [
+        Value::DecimalText("-1".into()),
+        Value::DecimalText("1969".into()),
+        Value::DecimalText("1970".into()),
+        Value::DecimalText("2024".into()),
+        Value::Null,
+    ];
+    assert_eq!(dates.result.records.len(), expected.len());
+    for (record, year) in dates.result.records.iter().zip(expected) {
+        assert_eq!(record.get("y"), Some(&year));
+    }
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT n AS value FROM sampledates WHERE EXTRACT(YEAR FROM noted) = 1969"
+        ),
+        Value::Integer(2)
+    );
+}
+
+#[test]
 fn aggregate_functions_fold_real_rows_and_ignore_nulls() {
     let rt = runtime();
     exec(

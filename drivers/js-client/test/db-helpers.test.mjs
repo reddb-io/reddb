@@ -66,6 +66,20 @@ test('db.from builds typed SELECT queries and returns rows', async () => {
   })
 })
 
+test('chained where calls preserve each predicate and its parameter order', async () => {
+  const { db, calls } = fakeDb()
+  const first = db.from('bookings').select('id').where('id = $1 OR id = $2', [1, 2])
+  await first.where('active = $3 OR route = $4', true, 'LHR').run()
+  await first.run()
+  assert.deepEqual(calls.map(call => call.params), [
+    {
+      sql: 'SELECT id FROM bookings WHERE (id = $1 OR id = $2) AND (active = $3 OR route = $4)',
+      params: [1, 2, true, 'LHR'],
+    },
+    { sql: 'SELECT id FROM bookings WHERE id = $1 OR id = $2', params: [1, 2] },
+  ])
+})
+
 test('db.from validates identifiers before query dispatch', async () => {
   const { db, calls } = fakeDb(() => {
     throw new Error('query should not be dispatched')
