@@ -1253,7 +1253,7 @@ pub(crate) struct RuntimeTableExecutionContext<'a> {
     pub(crate) candidate_ids: Option<&'a [EntityId]>,
 }
 
-fn resolve_order_by_projection_aliases<'a>(
+pub(super) fn resolve_order_by_projection_aliases<'a>(
     order_by: &'a [OrderByClause],
     projections: &[Projection],
     table_name: &str,
@@ -1428,19 +1428,42 @@ fn finish_ordered_index_records(
     )
 }
 
+fn projection_requires_runtime_projection(projection: &Projection) -> bool {
+    matches!(
+        projection,
+        Projection::Function(_, _) | Projection::Expression(_, _) | Projection::Window { .. }
+    ) || matches!(
+        projection,
+        Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:")
+    ) || matches!(
+        // Names no column of the row, and no column would mean all of them.
+        projection,
+        Projection::Field(field, _) if !matches!(field, FieldRef::TableColumn { .. })
+    )
+}
+
 fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
-    projections.iter().any(|projection| {
-        matches!(
-            projection,
-            Projection::Function(_, _) | Projection::Expression(_, _) | Projection::Window { .. }
-        ) || matches!(
-            projection,
-            Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:")
-        ) || matches!(
-            // Names no column of the row, and no column would mean all of them.
-            projection,
-            Projection::Field(field, _) if !matches!(field, FieldRef::TableColumn { .. })
-        )
+    projections
+        .iter()
+        .any(projection_requires_runtime_projection)
+}
+
+fn can_project_filtered_documents(projections: &[Projection], order_by: &[OrderByClause]) -> bool {
+    if order_by.iter().any(|order| order.expr.is_some()) {
+        return false;
+    }
+    projections.iter().all(|projection| match projection {
+        Projection::Function(name, args) => {
+            let (function, alias) = name.split_once(':').unwrap_or((name, name));
+            matches!(function, "JSON_EXTRACT" | "JSON_EXTRACT_TEXT")
+                && !order_by.iter().any(|order| matches!(&order.field,
+                    FieldRef::TableColumn { table, column }
+                    if table.is_empty() && column.eq_ignore_ascii_case(alias)))
+                && matches!(args.as_slice(),
+                    [Projection::Field(FieldRef::TableColumn { table, column }, _), Projection::Column(path)]
+                    if table.is_empty() && column == "body" && path.starts_with("LIT:"))
+        }
+        _ => !projection_requires_runtime_projection(projection),
     })
 }
 
@@ -3480,13 +3503,17 @@ fn execute_runtime_canonical_table_query_inner(
         && effective_having.is_none()
         && query.expand.is_none()
         && query.sessionize.is_none()
-        && !requires_runtime_projection
         && !scatter_scoped
         && !is_universal_query_source(&query.table)
         && (uses_document_projection
-            || effective_filter
-                .as_ref()
-                .is_some_and(|filter| runtime_filter_uses_document_path(filter, query)))
+            || effective_filter.as_ref().is_some_and(|filter| {
+                requires_runtime_projection
+                    || runtime_filter_uses_document_path(filter, query)
+                    || runtime_filter_contains_compare_expr(filter)
+            }))
+        && (!requires_runtime_projection
+            || (effective_filter.is_some()
+                && can_project_filtered_documents(&effective_projections, &query.order_by)))
     {
         if let Some(records) = super::document_scan::try_execute_paged_document_path_select(
             db,
@@ -3952,6 +3979,7 @@ fn execute_runtime_canonical_table_query_inner(
                 }
             }
             if !bitmap_handled && !borrowed_doc_handled {
+                let mut rejected = 0;
                 let scan_stats = crate::runtime::function_budget::try_scan_result(
                     |visit| {
                         manager.try_scan_for_each_zoned_with_stats(
@@ -4035,10 +4063,18 @@ fn execute_runtime_canonical_table_query_inner(
                             if let Some(record) = record {
                                 records.push(record);
                             }
+                        } else {
+                            rejected += 1;
                         }
                         Ok(true) // continue
                     },
                 )?;
+                super::super::record_search::record_document_scan(
+                    db,
+                    table_name,
+                    records.len(),
+                    rejected,
+                );
                 record_segment_scan_stats(scan_stats);
             }
         }
@@ -4718,6 +4754,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
 
                 let mut records: Vec<UnifiedRecord> = Vec::new();
                 let stored = StoredRows::of(db, table_name);
+                let mut rejected = 0;
                 let snapshot = crate::runtime::impl_core::capture_current_snapshot();
                 let hypertable = manager.has_backing()
                     .then(|| db.hypertables().get(table_name))
@@ -4820,9 +4857,17 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         if let Some(record) = record {
                             records.push(record);
                         }
+                    } else {
+                        rejected += 1;
                     }
                     Ok(true)
                 })?;
+                super::super::record_search::record_document_scan(
+                    db,
+                    table_name,
+                    records.len(),
+                    rejected,
+                );
                 cluster_scatter_read_mark_enforced(table_name);
                 return Ok(records);
             }

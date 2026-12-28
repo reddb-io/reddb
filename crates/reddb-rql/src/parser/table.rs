@@ -1132,6 +1132,21 @@ impl<'a> Parser<'a> {
                     Expr::Column { field, .. } => {
                         clause.field = field.clone();
                         clause.expr = None;
+                        if let FieldRef::TableColumn { table, column } = field {
+                            if table.is_empty()
+                                && items.iter().any(|item| {
+                                    matches!(
+                                        item,
+                                        SelectItem::Expr {
+                                            expr: Expr::Column { field: other, .. },
+                                            alias: Some(alias),
+                                        } if alias == column.as_str() && other != field
+                                    )
+                                })
+                            {
+                                clause.expr = Some(expr.clone());
+                            }
+                        }
                     }
                     _ => clause.expr = Some(expr.clone()),
                 }
@@ -2311,6 +2326,30 @@ mod tests {
         }));
 
         assert!(crate::parser::parse("SELECT SUM(COUNT(id)) FROM t").is_err());
+    }
+
+    #[test]
+    fn positional_order_by_does_not_rebind_the_source_as_another_alias() {
+        for from in ["d", "d AS doc"] {
+            let query = parse_table(&format!(
+                "SELECT x AS output_key, y AS x, info.n FROM {from} ORDER BY 1 DESC, 2, x LIMIT 1"
+            ));
+            let fields: Vec<_> = query
+                .order_by
+                .iter()
+                .map(|order| {
+                    let FieldRef::TableColumn { table, column } = &order.field else {
+                        panic!("expected table field");
+                    };
+                    (table.as_str(), column.as_str())
+                })
+                .collect();
+            assert_eq!(fields, [("", "x"), ("", "y"), ("", "x")]);
+            assert!(matches!(&query.order_by[0].expr,
+                Some(Expr::Column { field, .. }) if field == &query.order_by[0].field));
+            assert!(query.order_by[2].expr.is_none());
+            assert!(!query.order_by[0].ascending);
+        }
     }
 
     #[test]

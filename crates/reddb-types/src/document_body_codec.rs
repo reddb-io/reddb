@@ -309,6 +309,53 @@ pub fn decode_value_at_offset(data: &[u8], val_offset: u32) -> Result<Value, Doc
     Ok(value)
 }
 
+#[inline]
+fn take_bytes<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], ValueError> {
+    let (len, header) = read_varint(data)?;
+    let len = usize::try_from(len).map_err(|_| ValueError::TruncatedData)?;
+    let (bytes, tail) = data[header..]
+        .split_at_checked(len)
+        .ok_or(ValueError::TruncatedData)?;
+    *data = tail;
+    Ok(bytes)
+}
+
+#[inline]
+fn take_text<'a>(data: &mut &'a [u8]) -> Result<&'a str, ValueError> {
+    std::str::from_utf8(take_bytes(data)?).map_err(|_| ValueError::InvalidUtf8)
+}
+
+pub fn fold_text_array_at_offset<'a, T>(
+    data: &'a [u8],
+    val_offset: u32,
+    mut state: T,
+    mut fold: impl FnMut(T, Option<&'a str>) -> T,
+) -> Result<Option<T>, DocBodyError> {
+    let (&tag, payload) = data
+        .get(val_offset as usize..)
+        .and_then(<[u8]>::split_first)
+        .ok_or(DocBodyError::OffsetOutOfBounds)?;
+    if tag != DataType::Array.to_byte() {
+        return Ok(None);
+    }
+    let (count, header) = read_varint(payload)?;
+    let mut rest = &payload[header..];
+    if count > rest.len() as u64 {
+        return Err(ValueError::TruncatedData.into());
+    }
+    for _ in 0..count {
+        let (&tag, tail) = rest.split_first().ok_or(ValueError::TruncatedData)?;
+        rest = tail;
+        let item = match tag {
+            0 => None,
+            tag if tag == DataType::Text.to_byte() => Some(take_text(&mut rest)?),
+            _ => return Ok(None),
+        };
+        state = fold(state, item);
+    }
+    Ok(Some(state))
+}
+
 /// Zero-copy borrowed view of one encoded field value inside an `RDOC` container (`B-42`).
 ///
 /// Primitive scalars (`Null`, `Bool`, `Integer`, `BigInt`, `UnsignedInteger`, `Float`,
@@ -395,7 +442,7 @@ pub fn decode_borrowed_value_at_offset<'a>(
     let Some(dt) = DataType::from_byte(tag) else {
         return Err(DocBodyError::ValueCodecError(ValueError::InvalidType(tag)));
     };
-    let rest = &data[off + 1..];
+    let mut rest = &data[off + 1..];
     match dt {
         DataType::Integer => {
             let bytes: [u8; 8] = rest
@@ -435,26 +482,8 @@ pub fn decode_borrowed_value_at_offset<'a>(
                 .ok_or(DocBodyError::ValueCodecError(ValueError::TruncatedData))?;
             Ok(BorrowedDocValue::Bool(b != 0))
         }
-        DataType::Text => {
-            let (len, varint_len) = read_varint(rest)?;
-            let len = usize::try_from(len)
-                .map_err(|_| DocBodyError::ValueCodecError(ValueError::TruncatedData))?;
-            let slice = rest
-                .get(varint_len..varint_len.saturating_add(len))
-                .ok_or(DocBodyError::ValueCodecError(ValueError::TruncatedData))?;
-            let text = std::str::from_utf8(slice)
-                .map_err(|_| DocBodyError::ValueCodecError(ValueError::InvalidUtf8))?;
-            Ok(BorrowedDocValue::Text(text))
-        }
-        DataType::Json => {
-            let (len, varint_len) = read_varint(rest)?;
-            let len = usize::try_from(len)
-                .map_err(|_| DocBodyError::ValueCodecError(ValueError::TruncatedData))?;
-            let slice = rest
-                .get(varint_len..varint_len.saturating_add(len))
-                .ok_or(DocBodyError::ValueCodecError(ValueError::TruncatedData))?;
-            Ok(BorrowedDocValue::Json(slice))
-        }
+        DataType::Text => Ok(BorrowedDocValue::Text(take_text(&mut rest)?)),
+        DataType::Json => Ok(BorrowedDocValue::Json(take_bytes(&mut rest)?)),
         DataType::Secret => Ok(BorrowedDocValue::Secret { offset: val_offset }),
         _ => Ok(BorrowedDocValue::Other { offset: val_offset }),
     }
@@ -1519,5 +1548,71 @@ mod tests {
         // Truncated integer value must fail cleanly.
         let int_off = offsets[2].unwrap() as usize;
         assert!(decode_borrowed_value_at_offset(&buf[..int_off + 4], int_off as u32).is_err());
+    }
+
+    #[test]
+    fn borrowed_text_array_matches_owned_values() {
+        for items in [
+            vec![],
+            vec![Value::Null, Value::text(""), Value::Null],
+            vec![
+                Value::text("cor1"),
+                Value::text("cor10"),
+                Value::text("cor1"),
+            ],
+            vec![Value::text("café\0".repeat(32)), Value::Null],
+            vec![Value::text("many"); 130],
+        ] {
+            let mut data = Vec::new();
+            encode(
+                &[
+                    ("other", &Value::Integer(77)),
+                    ("tags", &Value::Array(items)),
+                ],
+                &mut data,
+            )
+            .unwrap();
+            let mut offsets = [None];
+            resolve_field_offsets_last_wins(&data, None, &["tags"], &mut offsets).unwrap();
+            let offset = offsets[0].unwrap();
+            let expected = decode_value_at_offset(&data, offset).unwrap();
+            let actual = fold_text_array_at_offset(&data, offset, Vec::new(), |mut out, item| {
+                out.push(item.map(Value::text_str).unwrap_or(Value::Null));
+                out
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(Value::Array(actual), expected);
+        }
+    }
+
+    #[test]
+    fn borrowed_text_array_requires_a_complete_supported_array() {
+        for value in [
+            Value::text("hit"),
+            Value::Array(vec![Value::text("hit"), Value::Integer(1)]),
+            Value::Array(vec![Value::text("hit"), Value::Array(vec![])]),
+            Value::Array(vec![Value::text("hit"), Value::text("x".repeat(8192))]),
+        ] {
+            let mut data = Vec::new();
+            value_codec::encode(&value, &mut data);
+            let result =
+                fold_text_array_at_offset(&data, 0, false, |_, item| item == Some("hit")).unwrap();
+            assert_eq!(result, None);
+            assert_eq!(decode_value_at_offset(&data, 0).unwrap(), value);
+        }
+        let mut data = Vec::new();
+        value_codec::encode(
+            &Value::Array(vec![Value::text("hit"), Value::text("tail")]),
+            &mut data,
+        );
+        for len in 0..data.len() {
+            assert!(fold_text_array_at_offset(&data[..len], 0, (), |_, _| ()).is_err());
+        }
+        *data.last_mut().unwrap() = 0xff;
+        assert!(matches!(
+            fold_text_array_at_offset(&data, 0, (), |_, _| ()),
+            Err(DocBodyError::ValueCodecError(ValueError::InvalidUtf8))
+        ));
     }
 }
