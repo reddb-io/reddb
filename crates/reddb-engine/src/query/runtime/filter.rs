@@ -87,6 +87,30 @@ pub fn evaluate_runtime_filter_result_with_host<H: FilterHost>(
     })
 }
 
+fn is_json_function(expression: &Expr) -> bool {
+    let Expr::FunctionCall { name, .. } = expression else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "JSON_EXTRACT_PATH_TEXT"
+            | "JSONB_EXTRACT_PATH_TEXT"
+            | "JSONB_TYPEOF"
+            | "JSON_BUILD_ARRAY"
+            | "JSON_BUILD_OBJECT"
+            | "JSON_TYPEOF"
+            | "JSON_ARRAY_LENGTH"
+    )
+}
+
+pub(super) fn contains_json_function(expression: &Expr) -> bool {
+    let mut found = false;
+    crate::query::parameters::visit_expr(expression, &mut |part| {
+        found = found || is_json_function(part);
+    });
+    found
+}
+
 /// Whether a side of a comparison is NULL although the row has a value in every
 /// column that the comparison reads: a function found nothing, or a CASE has no
 /// branch for the row. That makes the comparison unknown.
@@ -101,22 +125,8 @@ pub fn is_null_without_null_input(
     let mut json_comparison = false;
     for (expression, _) in sides {
         crate::query::parameters::visit_expr(expression, &mut |part| {
+            json_comparison = json_comparison || is_json_function(part);
             null_inputs += match part {
-                Expr::FunctionCall { name, .. }
-                    if matches!(
-                        name.to_ascii_uppercase().as_str(),
-                        "JSON_EXTRACT_PATH_TEXT"
-                            | "JSONB_EXTRACT_PATH_TEXT"
-                            | "JSONB_TYPEOF"
-                            | "JSON_BUILD_ARRAY"
-                            | "JSON_BUILD_OBJECT"
-                            | "JSON_TYPEOF"
-                            | "JSON_ARRAY_LENGTH"
-                    ) =>
-                {
-                    json_comparison = true;
-                    0
-                }
                 Expr::Literal { value, .. } => i32::from(value.is_null()),
                 Expr::Column { field, .. } => {
                     i32::from(column(field).is_none_or(|value| value.is_null()))

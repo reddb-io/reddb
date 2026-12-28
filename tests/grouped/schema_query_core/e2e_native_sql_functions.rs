@@ -917,3 +917,47 @@ fn every_catalog_function_has_a_public_sql_contract() {
         "update the public-SQL journey whenever the native catalog changes"
     );
 }
+
+#[test]
+fn missing_json_paths_stay_unknown_in_negated_ranges_and_assignments() {
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE t (id INTEGER, p TEXT, flag BOOLEAN)");
+    exec(
+        &rt,
+        "INSERT INTO t (id,p,flag) VALUES (1,'[]',TRUE),(2,'[1]',FALSE)",
+    );
+    let deleted = exec(
+        &rt,
+        "DELETE FROM t WHERE JSON_EXTRACT_PATH_TEXT(p,'9') NOT BETWEEN 'a' AND JSON_TYPEOF(p)",
+    );
+    assert_eq!(deleted.affected_rows, 0);
+
+    exec(
+        &rt,
+        r#"INSERT INTO t (id,p,flag) VALUES (3,'["abc"]',TRUE)"#,
+    );
+    for (bounds, expected) in [
+        (
+            "'a' AND JSON_TYPEOF(p)",
+            [Value::Null, Value::Boolean(true), Value::Boolean(false)],
+        ),
+        (
+            "'a' AND JSON_EXTRACT_PATH_TEXT(p,'9')",
+            [Value::Null, Value::Boolean(true), Value::Null],
+        ),
+        (
+            "JSON_EXTRACT_PATH_TEXT(p,'9') AND 'a'",
+            [Value::Null, Value::Null, Value::Boolean(true)],
+        ),
+    ] {
+        let sql = format!(
+            "UPDATE t SET flag = LOWER(JSONB_EXTRACT_PATH_TEXT(p,'0')) NOT BETWEEN {bounds}"
+        );
+        exec(&rt, &sql);
+        let rows = exec(&rt, "SELECT id, flag FROM t ORDER BY id");
+        assert_eq!(rows.result.records.len(), expected.len(), "{sql}");
+        for (row, flag) in rows.result.records.iter().zip(expected) {
+            assert_eq!(row.get("flag"), Some(&flag), "{sql}");
+        }
+    }
+}

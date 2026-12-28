@@ -330,6 +330,22 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             let target = resolved!(evaluate(target)?);
             let low = resolved!(evaluate(low)?);
             let high = resolved!(evaluate(high)?);
+            if (target.is_null() || low.is_null() || high.is_null())
+                && super::filter::contains_json_function(expr)
+            {
+                let (bound, outside) = if low.is_null() {
+                    (&high, CompareOp::Gt)
+                } else {
+                    (&low, CompareOp::Lt)
+                };
+                if !target.is_null()
+                    && !bound.is_null()
+                    && compare_values(host, &target, bound, outside)?
+                {
+                    return Ok(Some(Value::Boolean(*negated)));
+                }
+                return Ok(Some(Value::Null));
+            }
             let in_range = compare_values(host, &target, &low, CompareOp::Ge)?
                 && compare_values(host, &target, &high, CompareOp::Le)?;
             Ok(Some(Value::Boolean(if *negated {
