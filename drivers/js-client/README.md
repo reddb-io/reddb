@@ -72,9 +72,11 @@ parameterized statements. The compatibility form `db.query(sql, paramsArray)`
 is still accepted.
 
 Use `bigint` for integer parameters outside JavaScript's safe integer range.
-RedWire and gRPC accept signed 64-bit integers. HTTP also accepts unsigned
-64-bit values through `18446744073709551615n`. A value above the signed
-maximum returns `UNSUPPORTED_PARAM` on RedWire and gRPC.
+For scalar parameters, RedWire and gRPC accept signed 64-bit integers.
+HTTP also accepts unsigned 64-bit values through `18446744073709551615n`.
+A scalar above the signed maximum returns `UNSUPPORTED_PARAM` on RedWire
+and gRPC. Inside a gRPC JSON object parameter, signed and unsigned 64-bit
+integers are sent as JSON numbers on runtimes with `JSON.rawJSON`.
 
 On Node 22 and later, gRPC query rows return 64-bit integer tokens outside
 the safe range as `bigint`. To send these rows as JSON, convert each `bigint`

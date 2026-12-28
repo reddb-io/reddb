@@ -128,6 +128,14 @@ test(
       const [row] = (await db.query('SELECT $1 AS id', 9007199254740993n)).rows
       const rebound = await db.query('SELECT $1 AS doc', { rows: [row] })
       assert.deepEqual(rebound.rows, [{ doc: { rows: [{ id: 9007199254740993n }] } }])
+      const extract = "SELECT JSON_EXTRACT_TEXT($1, '$.rows[0].id') AS id"
+      for (const id of [row.id, -(1n << 63n), (1n << 63n) - 1n, (1n << 64n) - 1n]) {
+        const result = await db.query(extract, { rows: [{ id }] })
+        assert.deepEqual(result.rows, [{ id: id.toString() }])
+      }
+      for (const id of [-(1n << 63n) - 1n, 1n << 64n]) {
+        await assert.rejects(db.query(extract, { rows: [{ id }] }), { code: 'UNSUPPORTED_PARAM' })
+      }
 
       const commented = await db.from('js_grpc_rows').select('id')
         .where('id = 1 OR id = 2 -- candidates')

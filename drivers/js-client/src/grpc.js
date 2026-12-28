@@ -290,7 +290,14 @@ function encodeQueryValue(value) {
     if (typeof value.$float === 'string') return doubleField(4, Number(value.$float))
     if (value.$ts != null) return int64Field(9, BigInt(value.$ts))
     if (typeof value.$uuid === 'string') return bytesField(10, uuidBytes(value.$uuid))
-    const json = JSON.stringify(value, (_, item) => typeof item === 'bigint' ? serializeJsonValue(item) : item)
+    const json = JSON.stringify(value, (_, item) => {
+      if (typeof item !== 'bigint') return item
+      const exact = serializeJsonValue(item)
+      if (typeof JSON.rawJSON !== 'function') {
+        throw new RedDBError('UNSUPPORTED_PARAM', 'nested bigint parameters require JSON.rawJSON')
+      }
+      return JSON.rawJSON(exact.$int ?? exact.$uint)
+    })
     return stringField(8, json)
   }
   throw new RedDBError('UNSUPPORTED_PARAM', `cannot encode gRPC query parameter of type ${typeof value}`)
