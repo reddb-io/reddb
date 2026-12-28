@@ -162,11 +162,16 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
     }
 }
 
+enum IndexedAggregateInput {
+    Candidates(crate::storage::unified::hash_index::HashCandidates),
+    Count(u64),
+}
+
 /// The rows an index names for an aggregate's filter, and what proves after
 /// the read that no change of the table ran beside it.
 struct IndexedAggregateRows<'a> {
     index_store: &'a IndexStore,
-    ids: crate::storage::unified::hash_index::HashCandidates,
+    input: IndexedAggregateInput,
     generation: u64,
     /// Rows of a result built from a row of each group: a group none of whose
     /// rows passes the complete filter leaves fewer, and the walk answers.
@@ -258,6 +263,69 @@ fn aggregate_filter_can_repeat(filter: &Filter) -> bool {
     }
 }
 
+fn count_equality<'a>(
+    db: &RedDB,
+    query: &TableQuery,
+    filter: &'a Filter,
+    index_store: &IndexStore,
+    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+) -> Option<(crate::RedDBRuntime, &'a str, &'a Value)> {
+    use super::filter_compiled::{classify_field, EntityFieldKind};
+
+    let Filter::Compare {
+        field: field @ FieldRef::TableColumn { column, .. },
+        op: reddb_rql::ast::CompareOp::Eq,
+        value: value @ (Value::Integer(_) | Value::Text(_)),
+    } = filter
+    else {
+        return None;
+    };
+    if !is_scalar_count_query(query)
+        || !matches!(
+            classify_field(
+                field,
+                &query.table,
+                query.alias.as_deref().unwrap_or(&query.table)
+            ),
+            EntityFieldKind::RowField(_)
+        )
+        || !query.grouping_sets.is_empty()
+        || effective_table_having_filter(query).is_some()
+        || !query.order_by.is_empty()
+        || query.distinct
+        || !query.distinct_on.is_empty()
+    {
+        return None;
+    }
+    let contract = db.collection_contract(&query.table)?;
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        || contract
+            .declared_columns
+            .iter()
+            .any(|c| c.data_type.eq_ignore_ascii_case("secret"))
+    {
+        return None;
+    }
+    let declared = contract
+        .declared_columns
+        .iter()
+        .find(|c| c.name == *column)?;
+    if declared.primary_key
+        || declared.unique
+        || !declared_col_matches_bound_family(&declared.data_type, value)
+    {
+        return None;
+    }
+    let rt = db.runtime.get()?.upgrade()?;
+    if rt.current_xid().is_some()
+        || rt.tenant_column(&query.table).is_some()
+        || !covering_btree_query_allowed(db, &rt, snapshot, query, index_store)
+    {
+        return None;
+    }
+    Some((rt, column, value))
+}
+
 /// The candidates of an aggregate whose filter an index bounds to a small
 /// part of the table, under the guard a DML target read uses. `None` leaves
 /// the aggregate to walk the collection, as it always did.
@@ -299,6 +367,26 @@ fn indexed_aggregate_rows<'a>(
         return Ok(None);
     }
     let generation = index_store.indexed_mutation_generation_for(table);
+    if !tests_session {
+        if let (Some(ctx), Some((rt, column, value))) = (
+            snapshot.as_ref(),
+            count_equality(db, query, &filter, index_store, snapshot.as_ref()),
+        ) {
+            use crate::runtime::paged_btree_index::CoveringCount;
+            match index_store.covering_btree_eq_count(&rt, &manager, table, column, value, ctx)? {
+                CoveringCount::Candidates => {}
+                CoveringCount::Scan => return Ok(None),
+                CoveringCount::Count(count) => {
+                    return Ok(Some(IndexedAggregateRows {
+                        index_store,
+                        input: IndexedAggregateInput::Count(count),
+                        generation,
+                        groups_rows: None,
+                    }));
+                }
+            }
+        }
+    }
     // The walk keeps a few rows of each group, which may be other callers' rows.
     let distinct = (!tests_session).then(|| distinct_group_column(query));
     if let Some((column, limit, offset)) = distinct.flatten() {
@@ -310,7 +398,7 @@ fn indexed_aggregate_rows<'a>(
             if walk.groups == groups_max || walk.exhausted {
                 return Ok(Some(IndexedAggregateRows {
                     index_store,
-                    ids: walk.ids,
+                    input: IndexedAggregateInput::Candidates(walk.ids),
                     generation,
                     groups_rows: Some(
                         walk.groups
@@ -347,7 +435,7 @@ fn indexed_aggregate_rows<'a>(
         .or_else(|| geo_index_rows(db, query, &filter, manager.count()))
         .map(|ids| IndexedAggregateRows {
             index_store,
-            ids,
+            input: IndexedAggregateInput::Candidates(ids),
             generation,
             groups_rows: None,
         }))
@@ -1172,6 +1260,7 @@ fn aggregate_rows(
     let initial_sensitive_query = sensitive_query;
     let mut doc_agg_result = None;
     let mut matched_count = 0u64;
+    let mut counted_from_blocks = 0u64;
     let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         use crate::storage::EntityData;
         use std::borrow::Cow;
@@ -1588,6 +1677,29 @@ fn aggregate_rows(
                 if !bitmap_handled && !doc_agg_handled {
                     use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
 
+                    let count_hint = if scalar_count
+                        && columnar
+                        && count_projection_has_no_expiry
+                        && runtime_plan.hidden_aggregates.is_empty()
+                        && aggregate_filters.iter().all(Option::is_none)
+                    {
+                        effective_filter.as_ref().zip(hypertable.as_ref()).and_then(
+                            |(filter, spec)| {
+                                if spec.default_ttl_ns.is_some() || !exact_time_predicate(filter) {
+                                    return None;
+                                }
+                                let bounds =
+                                    super::helpers::sealed_time_filter(spec, query, filter)?;
+                                db.hypertables().count_window_hint(
+                                    table_name,
+                                    bounds.start_ns,
+                                    bounds.end_ns,
+                                )
+                            },
+                        )
+                    } else {
+                        None
+                    };
                     let fence_spec = hypertable.as_ref().filter(|_| {
                         !table_masked
                             && !crate::runtime::function_budget::stored_function_active()
@@ -1597,7 +1709,7 @@ fn aggregate_rows(
                             && snapshot
                                 .as_ref()
                                 .is_none_or(|ctx| ctx.branch.is_none() && ctx.own_xids.is_empty())
-                            && observed.is_none()
+                            && (observed.is_none() || count_hint.is_some())
                             && integer_equality.is_none()
                             && manager.has_backing()
                     });
@@ -1610,7 +1722,18 @@ fn aggregate_rows(
                             table_alias,
                         ) {
                             let mut cb_err: Option<RedDBError> = None;
+                            let count_cut = count_hint.and_then(|_| {
+                                let publication = store.vault_publication_lock.try_lock()?;
+                                let pin = manager.clean_backing_cut()?;
+                                Some((publication, pin))
+                            });
+                            let mut whole_rows = 0;
                             let run_result = manager.try_with_pinned_backing(|view| {
+                                let clean = count_cut.is_some();
+                                drop(count_cut);
+                                if observed.is_some() && !clean {
+                                    return Ok(false);
+                                }
                                 let Some(fence) = ht_cache::lookup_cached_fence(
                                     table_name,
                                     &spec.time_column,
@@ -1620,6 +1743,12 @@ fn aggregate_rows(
                                     return Ok(false);
                                 };
                                 let resident_ids = view.resident_identities();
+                                let count_whole_blocks = clean
+                                    && resident_ids.is_empty()
+                                    && fence.covers_count(view.total_entities(), snapshot.as_ref());
+                                if observed.is_some() && !count_whole_blocks {
+                                    return Ok(false);
+                                }
                                 let resident_set: std::collections::HashSet<
                                     crate::storage::EntityId,
                                 > = resident_ids.iter().copied().collect();
@@ -1627,10 +1756,14 @@ fn aggregate_rows(
                                     None => (Vec::new(), fence.blocks.len(), fence.blocks.len()),
                                     Some((low_ts, high_ts)) => {
                                         let Some(plan) = ht_cache::plan_windowed_block_spans(
-                                            &fence, low_ts, high_ts,
+                                            &fence,
+                                            low_ts,
+                                            high_ts,
+                                            count_whole_blocks,
                                         ) else {
                                             return Ok(false);
                                         };
+                                        whole_rows = plan.counted_rows;
                                         (plan.spans, plan.total_blocks, plan.skipped_blocks)
                                     }
                                 };
@@ -1729,6 +1862,7 @@ fn aggregate_rows(
                                         return Ok(false);
                                     };
                                     seeks_used = span_idx + 1;
+                                    let mut decode = view.base_record_decoder(usize::MAX);
                                     while let Some(id) = cursor.peek_id()? {
                                         if id > last_id {
                                             break;
@@ -1776,8 +1910,7 @@ fn aggregate_rows(
                                             cb_err = Some(err);
                                             return Ok(false);
                                         }
-                                        let entity =
-                                            view.decode_base_record(&record, usize::MAX)?;
+                                        let entity = decode(&record)?;
                                         if !visible(&entity)
                                             || !db.entity_visible_in_collection_at_read(
                                                 table_name, &manager, &entity,
@@ -1824,12 +1957,17 @@ fn aggregate_rows(
                                     skipped_blocks,
                                     seeks_used,
                                 );
+                                if let Some(counters) = observed.as_mut() {
+                                    counters.decoded += u64::from(seen);
+                                }
                                 Ok(true)
                             });
                             if let Some(err) = cb_err {
                                 return Err(err);
                             }
                             if run_result?.unwrap_or(false) {
+                                crate::runtime::query_budget::charge(0)?;
+                                counted_from_blocks = whole_rows;
                                 fence_handled = true;
                             }
                         }
@@ -1863,6 +2001,8 @@ fn aggregate_rows(
                         };
                         let mut learn_state = learn_meta;
                         let mut scan_stopped_early = false;
+                        let mut learning_scan =
+                            reddb_engine::storage::scan_metrics::CountScan::default();
                         crate::runtime::function_budget::try_scan_result(
                             |visit| {
                                 if let Some(mut compare) = integer_equality {
@@ -1882,12 +2022,15 @@ fn aggregate_rows(
                                     );
                                 }
                                 if let Some((_, _, _, ref mut learner)) = learn_state {
+                                    let broad = count_hint.is_some_and(|rows| {
+                                        rows.saturating_mul(2) >= manager.count() as u64
+                                    });
                                     // Learn physical block fences inline BEFORE applying
                                     // visibility or WHERE so every physical row is covered.
                                     return manager.try_for_each_entity_observed(
                                         usize::MAX,
-                                        observed.as_mut(),
-                                        time_filter,
+                                        Some(observed.as_mut().unwrap_or(&mut learning_scan)),
+                                        if broad { None } else { time_filter },
                                         |entity| {
                                             learner.observe(entity);
                                             if !visible(entity) {
@@ -1918,7 +2061,9 @@ fn aggregate_rows(
                                 }
                             },
                         )?;
-                        if !scan_stopped_early {
+                        if !scan_stopped_early
+                            && observed.as_ref().unwrap_or(&learning_scan).resident == 0
+                        {
                             if let Some((time_col, expected_total, start_rev, learner)) =
                                 learn_state
                             {
@@ -1945,24 +2090,39 @@ fn aggregate_rows(
             }
         }
         Some(rows) => {
-            let mut wanted = true;
-            // Each candidate is resolved to the version this statement sees,
-            // including the TTL check inside indexed_table_records. `None` is an index
-            // entry whose row is gone.
-            let complete = super::table::indexed_table_records(
-                db,
-                table_name,
-                &rows.ids,
-                &[],
-                usize::MAX,
-                |entity| {
-                    if wanted {
-                        wanted = consume(entity)?;
+            let complete = match &rows.input {
+                IndexedAggregateInput::Count(count) => {
+                    if !scalar_count
+                        || sensitive_query
+                        || table_masked
+                        || !count_projection_has_no_expiry
+                    {
+                        return Ok(None);
                     }
-                    Ok(false)
-                },
-            )?
-            .is_some();
+                    matched_count = *count;
+                    true
+                }
+                IndexedAggregateInput::Candidates(ids) => {
+                    let mut wanted = true;
+                    // Each candidate is resolved to the version this statement sees,
+                    // including the TTL check inside indexed_table_records. `None` is an index
+                    // entry whose row is gone.
+                    super::table::indexed_table_records(
+                        db,
+                        table_name,
+                        ids,
+                        &[],
+                        usize::MAX,
+                        |entity| {
+                            if wanted {
+                                wanted = consume(entity)?;
+                            }
+                            Ok(false)
+                        },
+                    )?
+                    .is_some()
+                }
+            };
             if !complete
                 || rows.index_store.indexed_mutation_active_for(table_name)
                 || rows.generation != rows.index_store.indexed_mutation_generation_for(table_name)
@@ -2003,6 +2163,7 @@ fn aggregate_rows(
     }
 
     if scalar_count {
+        matched_count += counted_from_blocks;
         if let Some(mut counters) = observed.filter(|_| !sensitive_query) {
             counters.matched = matched_count;
             reddb_engine::storage::scan_metrics::record_count(counters);
@@ -5411,6 +5572,42 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     }))
 }
 
+fn covering_btree_query_allowed(
+    db: &RedDB,
+    rt: &crate::RedDBRuntime,
+    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+    query: &TableQuery,
+    index_store: &IndexStore,
+) -> bool {
+    let table_name = query.table.as_str();
+    // Strict safety proof gates: never bypass TTL, RLS, masking, moderation,
+    // VCS branching, AS OF time-travel, SSI read-set tracking, active
+    // transaction snapshots, or concurrent writers.
+    !(query.as_of.is_some()
+        || db.collection_has_timed_visibility(table_name)
+        || rt.is_rls_enabled(table_name)
+        || crate::runtime::masking::active_table_has_masking(table_name)
+        || rt
+            .collection_moderate_policy(table_name)
+            .is_some_and(|p| p.sync_gate)
+        || rt.vcs_is_versioned(table_name).unwrap_or(true)
+        || !super::runtime_indexes_queryable(table_name, index_store)
+        || index_store.indexed_mutation_active_for(table_name)
+        || !index_store.await_insert_publications(table_name, snapshot.map(|ctx| &ctx.snapshot))
+        || snapshot.is_some_and(|ctx| {
+            ctx.branch.is_some()
+                || ctx.serializable_reader.is_some()
+                || !ctx.own_xids.is_empty()
+                || ctx
+                    .manager
+                    .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
+                || ctx.index_is_behind(table_name)
+                || ctx
+                    .manager
+                    .real_writer_of_began_after(&ctx.snapshot, table_name)
+        }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_execute_covering_btree_ordered_agg(
     db: &RedDB,
@@ -5444,33 +5641,7 @@ fn try_execute_covering_btree_ordered_agg(
     let table_name = query.table.as_str();
     let index_store = rt.index_store_ref();
 
-    // Strict safety proof gates: never bypass TTL, RLS, masking, moderation,
-    // VCS branching, AS OF time-travel, SSI read-set tracking, active
-    // transaction snapshots, or concurrent writers.
-    if query.as_of.is_some()
-        || db.collection_has_timed_visibility(table_name)
-        || rt.is_rls_enabled(table_name)
-        || crate::runtime::masking::active_table_has_masking(table_name)
-        || rt
-            .collection_moderate_policy(table_name)
-            .is_some_and(|p| p.sync_gate)
-        || rt.vcs_is_versioned(table_name).unwrap_or(true)
-        || !super::runtime_indexes_queryable(table_name, index_store)
-        || index_store.indexed_mutation_active_for(table_name)
-        || !index_store.await_insert_publications(table_name, snapshot.map(|ctx| &ctx.snapshot))
-        || snapshot.is_some_and(|ctx| {
-            ctx.branch.is_some()
-                || ctx.serializable_reader.is_some()
-                || !ctx.own_xids.is_empty()
-                || ctx
-                    .manager
-                    .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
-                || ctx.index_is_behind(table_name)
-                || ctx
-                    .manager
-                    .real_writer_of_began_after(&ctx.snapshot, table_name)
-        })
-    {
+    if !covering_btree_query_allowed(db, rt, snapshot, query, index_store) {
         record_covering_btree_skip(CoveringBtreeSkipReason::SafetyGate);
         return Ok(None);
     }
@@ -11124,6 +11295,212 @@ mod indexed_aggregate_tests {
         .expect("runtime");
         drop(runtime.background_tasks.take());
         runtime
+    }
+
+    #[test]
+    fn covering_equality_counts_follow_changes_and_reopen() {
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+        };
+
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (id INT PRIMARY KEY, state TEXT, bucket INT)",
+            "CREATE INDEX ledger_state ON ledger (state)",
+            "CREATE INDEX ledger_bucket ON ledger (bucket)",
+            "INSERT INTO ledger (id,state,bucket) VALUES \
+                (1,'a',3),(2,'a',3),(3,'aa',4),(4,NULL,NULL),(5,'b',4)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let check = |rt: &RedDBRuntime, filter: &str, expected: i64| {
+            reset_test_covering_btree_agg_trace();
+            let sql = format!("SELECT COUNT(*) AS n FROM ledger WHERE {filter}");
+            let result = rt.execute_query(&sql).expect("filtered count").result;
+            assert_eq!(
+                result.records[0].get("n"),
+                Some(&Value::Integer(expected)),
+                "{sql}"
+            );
+            assert_eq!(
+                test_covering_btree_agg_trace(),
+                (1, expected as u64, None),
+                "{sql}"
+            );
+        };
+        rt.checkpoint().expect("publish");
+        check(&rt, "state='a'", 2);
+        check(&rt, "state='aa'", 1);
+        check(&rt, "bucket=3", 2);
+        check(&rt, "bucket=8", 0);
+        for sql in [
+            "UPDATE ledger SET state='b', bucket=4 WHERE id=1",
+            "UPDATE ledger SET state='a', bucket=3 WHERE id=3",
+            "DELETE FROM ledger WHERE id=2",
+            "INSERT INTO ledger (id,state,bucket) VALUES (6,'a',4)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "state='a'"), 2);
+        assert_eq!(count(&rt, "state='aa'"), 0);
+        assert_eq!(count(&rt, "bucket=3"), 1);
+        assert_eq!(count(&rt, "bucket=4"), 3);
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+        rt.checkpoint().expect("publish changes");
+        drop(rt);
+        let rt = disk_resident(&directory);
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        check(&rt, "state='a'", 2);
+        check(&rt, "bucket=3", 1);
+        check(&rt, "bucket=4", 3);
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "state='a' AND bucket=3"), 1);
+        assert_eq!(count(&rt, "state IS NULL"), 1);
+        rt.execute_query("BEGIN").expect("begin");
+        rt.execute_query("INSERT INTO ledger (id,state,bucket) VALUES (7,'a',3)")
+            .expect("own write");
+        assert_eq!(count(&rt, "state='a'"), 3);
+        rt.execute_query("ROLLBACK").expect("rollback");
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+        assert_eq!(count(&rt, "state='a'"), 2);
+    }
+
+    #[test]
+    fn covering_equality_count_obeys_an_older_autocommit_snapshot_across_checkpoint() {
+        use crate::runtime::impl_core::CurrentSnapshotGuard;
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+        };
+
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (bucket INT)",
+            "CREATE INDEX ledger_bucket ON ledger (bucket)",
+            "INSERT INTO ledger (bucket) VALUES (3),(4)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        rt.checkpoint().expect("publish");
+        let (mut snapshot, _retained) = rt.native_read_snapshot().expect("read snapshot");
+        snapshot.requires_index_fallback = false;
+        let sql = "SELECT COUNT(*) AS n FROM ledger WHERE bucket=3";
+        let reddb_rql::ast::QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query
+        else {
+            panic!("expected table query");
+        };
+        let read_older = || {
+            reset_test_covering_btree_agg_trace();
+            let _guard = CurrentSnapshotGuard::install(snapshot.clone());
+            let result =
+                super::execute_aggregate_query(&rt.db(), &query, Some(rt.index_store_ref()), None)
+                    .expect("older read");
+            assert_eq!(result.records[0].get("n"), Some(&Value::Integer(1)));
+            assert_eq!(test_covering_btree_agg_trace().0, 0);
+        };
+        rt.execute_query("INSERT INTO ledger (bucket) VALUES (3)")
+            .expect("later insert");
+        read_older();
+        rt.checkpoint().expect("publish later insert");
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "bucket=3"), 2);
+        assert_eq!(test_covering_btree_agg_trace().0, 1);
+        read_older();
+    }
+
+    #[test]
+    fn covering_equality_count_sees_direct_storage_deletion_across_checkpoint() {
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+        };
+
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (bucket INT)",
+            "CREATE INDEX ledger_bucket ON ledger (bucket)",
+            "INSERT INTO ledger (bucket) VALUES (3),(3),(3)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = rt.db().store();
+        let id = store
+            .get_collection("ledger")
+            .expect("ledger")
+            .query_all(|_| true)[0]
+            .id;
+        rt.checkpoint().expect("publish");
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "bucket=3"), 3);
+        assert_eq!(test_covering_btree_agg_trace().0, 1);
+        assert!(store.delete("ledger", id).expect("physical delete"));
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "bucket=3"), 2);
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+        rt.checkpoint().expect("publish deletion");
+        assert_eq!(count(&rt, "bucket=3"), 2);
+    }
+
+    #[test]
+    fn covering_equality_count_checks_table_columns_instead_of_json_fields() {
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (body JSON, title TEXT)",
+            "CREATE INDEX ledger_title ON ledger (title)",
+            r#"INSERT INTO ledger (body,title) VALUES ({"title":"inside"},'outside')"#,
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        rt.checkpoint().expect("publish");
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "title='inside'"), 0);
+        assert_eq!(count(&rt, "title='outside'"), 1);
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+    }
+
+    #[test]
+    fn covering_equality_count_falls_back_for_incomplete_postings() {
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+            CoveringBtreeSkipReason,
+        };
+        use crate::storage::unified::store::secondary_index::checkpoint_secondary_indices_without_entity;
+
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "CREATE TABLE ledger (bucket INT)",
+            "CREATE INDEX ledger_bucket ON ledger (bucket)",
+            "INSERT INTO ledger (bucket) VALUES (3),(3),(3)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = rt.db().store();
+        let manager = store.get_collection("ledger").expect("ledger");
+        let missing = manager.query_all(|_| true)[0].id.raw();
+        rt.checkpoint().expect("publish complete index");
+        store.rebuild_secondary_indices_on_next_checkpoint("ledger", &["ledger_bucket"]);
+        {
+            let _skip = checkpoint_secondary_indices_without_entity("ledger", missing);
+            rt.checkpoint().expect("publish incomplete tree");
+        }
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "bucket=3"), 3);
+        assert_eq!(
+            test_covering_btree_agg_trace(),
+            (0, 0, Some(CoveringBtreeSkipReason::IncompleteCoverage))
+        );
     }
 
     /// `SELECT organization_id … GROUP BY organization_id ORDER BY

@@ -2537,6 +2537,8 @@ pub(crate) mod hypertable_block_cache {
         pub blocks: Vec<PhysicalTimeBlock>,
         pub total_rows: u64,
         recent: Vec<SampleLocation>,
+        countable: bool,
+        writers: Option<(u64, u64)>,
         top_k_low_prune_streak: AtomicU32,
         top_k_auto_disabled: AtomicBool,
     }
@@ -2574,6 +2576,20 @@ pub(crate) mod hypertable_block_cache {
             };
             let first = rows.partition_point(|row| row.timestamp < kth.timestamp);
             Some((rows[first].id, last.id, kth.timestamp))
+        }
+
+        pub(crate) fn covers_count(
+            &self,
+            base_rows: u64,
+            snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
+        ) -> bool {
+            self.countable
+                && self.total_rows == base_rows
+                && snapshot.is_none_or(|ctx| {
+                    self.writers.is_none_or(|(lo, hi)| {
+                        ctx.manager.snapshot_covers_count(&ctx.snapshot, lo, hi)
+                    })
+                })
         }
 
         pub(crate) fn is_top_k_auto_disabled(&self) -> bool {
@@ -2876,6 +2892,8 @@ pub(crate) mod hypertable_block_cache {
         prev_id: Option<EntityId>,
         total_rows: u64,
         valid: bool,
+        countable: bool,
+        writers: Option<(u64, u64)>,
     }
 
     impl<'a> HypertableFenceLearner<'a> {
@@ -2893,6 +2911,8 @@ pub(crate) mod hypertable_block_cache {
                 prev_id: None,
                 total_rows: 0,
                 valid: true,
+                countable: true,
+                writers: None,
             }
         }
 
@@ -2911,6 +2931,20 @@ pub(crate) mod hypertable_block_cache {
                 self.valid = false;
                 return;
             };
+            if self.countable {
+                self.countable = ts >= 0
+                    && matches!(entity.kind, crate::storage::EntityKind::TableRow { .. })
+                    && matches!(&entity.data, EntityData::Row(row)
+                        if matches!(row.get_field(self.time_column), Some(Value::Integer(_) | Value::BigInt(_)))
+                            && !matches!(row.get_field("body"), Some(Value::Json(_))))
+                    && entity.branch_version().is_none()
+                    && crate::storage::unified::SegmentManager::scan_entity_visible(None, entity);
+                if entity.xmin != 0 {
+                    let (lo, hi) = self.writers.get_or_insert((entity.xmin, entity.xmin));
+                    *lo = (*lo).min(entity.xmin);
+                    *hi = (*hi).max(entity.xmin);
+                }
+            }
             self.prev_id = Some(entity.id);
             if let EntityData::TimeSeries(point) = &entity.data {
                 if self.recent.len() == 2 * TS_BLOCK_ROWS {
@@ -2992,6 +3026,8 @@ pub(crate) mod hypertable_block_cache {
                 blocks: self.blocks,
                 total_rows: self.total_rows,
                 recent: self.recent.into(),
+                countable: self.countable,
+                writers: self.writers,
                 top_k_low_prune_streak: AtomicU32::new(0),
                 top_k_auto_disabled: AtomicBool::new(false),
             })
@@ -3094,6 +3130,7 @@ pub(crate) mod hypertable_block_cache {
     /// Coalesced physical ID ranges selected by a time window `[low_ts, high_ts]`.
     pub(crate) struct WindowedBlockPlan {
         pub spans: Vec<(EntityId, EntityId)>,
+        pub counted_rows: u64,
         pub total_blocks: usize,
         pub intersected_blocks: usize,
         pub skipped_blocks: usize,
@@ -3105,14 +3142,21 @@ pub(crate) mod hypertable_block_cache {
         fence: &HypertableBlockFence,
         low_ts: i64,
         high_ts: i64,
+        count_whole_blocks: bool,
     ) -> Option<WindowedBlockPlan> {
         let total_blocks = fence.blocks.len();
         if total_blocks < MIN_BLOCKS_FOR_SKIP {
             return None;
         }
+        let covered = |block: &PhysicalTimeBlock| {
+            count_whole_blocks && low_ts <= block.min_ts && block.max_ts <= high_ts
+        };
+        let mut counted_rows = 0;
         let mut intersected_blocks = 0usize;
         for block in &fence.blocks {
-            if block.max_ts >= low_ts && block.min_ts <= high_ts {
+            if covered(block) {
+                counted_rows += u64::from(block.row_count);
+            } else if block.max_ts >= low_ts && block.min_ts <= high_ts {
                 intersected_blocks += 1;
             }
         }
@@ -3123,7 +3167,7 @@ pub(crate) mod hypertable_block_cache {
         let mut spans: Vec<(EntityId, EntityId)> = Vec::new();
         let mut in_span: Option<(EntityId, EntityId)> = None;
         for block in &fence.blocks {
-            if block.max_ts >= low_ts && block.min_ts <= high_ts {
+            if !covered(block) && block.max_ts >= low_ts && block.min_ts <= high_ts {
                 match in_span {
                     Some((first, _)) => in_span = Some((first, block.last_id)),
                     None => in_span = Some((block.first_id, block.last_id)),
@@ -3137,6 +3181,7 @@ pub(crate) mod hypertable_block_cache {
         }
         Some(WindowedBlockPlan {
             spans,
+            counted_rows,
             total_blocks,
             intersected_blocks,
             skipped_blocks: total_blocks.saturating_sub(intersected_blocks),
@@ -4019,6 +4064,93 @@ mod hydration_tests {
                 Some(&Value::Integer(sealed_expected + 1))
             );
         }
+    }
+
+    #[test]
+    fn saved_window_counts_only_decode_edges_and_recheck_writes() {
+        use crate::storage::unified::ts_block_summary::TS_BLOCK_ROWS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let opts = RedDBOptions::persistent(dir.path().join("windows.rdb"))
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0)
+            .with_checkpoint_columnar_emission_budget_chunks(1);
+        let open = || {
+            let mut rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+            rt.stop_background_tasks_for_test();
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .unwrap();
+            rt
+        };
+        let base = 1_700_000_000_000_000_000i64;
+        let time = |i: i64| base + i * 1_000_000;
+        {
+            let rt = open();
+            rt.execute_query("CREATE HYPERTABLE meters TIME_COLUMN ts CHUNK_INTERVAL '1s'")
+                .unwrap();
+            for start in (0..2500).step_by(100) {
+                let values = (start..start + 100)
+                    .map(|i| format!("({}, {})", time(i), i % 2))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!("INSERT INTO meters (ts, meter) VALUES {values}"))
+                    .unwrap();
+            }
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        let check = |predicate: &str, expected: i64| {
+            let sql = format!("SELECT COUNT(*) AS n FROM meters WHERE {predicate}");
+            let (result, metrics) =
+                reddb_engine::storage::scan_metrics::capture(|| rt.execute_query(&sql).unwrap());
+            assert_eq!(
+                result.result.records[0].get("n"),
+                Some(&Value::Integer(expected)),
+                "{sql}"
+            );
+            metrics.count_scan.unwrap_or_default()
+        };
+        let window = format!("ts > {} AND ts < {}", time(100), time(2400));
+        check(&format!("ts >= {base} AND ts <= {}", time(2499)), 2500);
+        check(&window, 2299);
+        let edges = format!("ts >= {} AND ts <= {}", time(100) + 1, time(2400) - 1);
+        let scan = check(&edges, 2299);
+        assert!(
+            scan.decoded > 0 && scan.decoded <= 2 * TS_BLOCK_ROWS as u64,
+            "decoded {} rows",
+            scan.decoded
+        );
+        check(&format!("{window} AND meter = 0"), 1149);
+        check(&format!("{window} AND ts != {}", time(500)), 2298);
+        check(&format!("ts < {} OR ts >= {}", time(10), time(2490)), 20);
+
+        let late = format!("INSERT INTO meters (ts, meter) VALUES ({}, 0)", time(501));
+        rt.execute_query("BEGIN").unwrap();
+        rt.execute_query(&late).unwrap();
+        check(&window, 2300);
+        rt.execute_query("ROLLBACK").unwrap();
+        check(&window, 2299);
+        rt.execute_query(&late).unwrap();
+        check(&window, 2300);
+        rt.execute_query("ALTER TABLE meters SET APPEND_ONLY = false")
+            .unwrap();
+        rt.execute_query(&format!(
+            "UPDATE meters SET ts = {} WHERE ts = {}",
+            time(50),
+            time(600)
+        ))
+        .unwrap();
+        rt.execute_query(&format!("DELETE FROM meters WHERE ts = {}", time(700)))
+            .unwrap();
+        check(&window, 2298);
+        rt.checkpoint().unwrap();
+        drop(rt);
+        let reopened = open();
+        let sql = format!("SELECT COUNT(*) AS n FROM meters WHERE {window}");
+        assert_eq!(
+            reopened.execute_query(&sql).unwrap().result.records[0].get("n"),
+            Some(&Value::Integer(2298))
+        );
     }
 
     /// B-601: a checkpoint read the whole table again for each finished block.
