@@ -373,17 +373,21 @@ fn indexed_aggregate_rows<'a>(
             count_equality(db, query, &filter, index_store, snapshot.as_ref()),
         ) {
             use crate::runtime::paged_btree_index::CoveringCount;
-            match index_store.covering_btree_eq_count(&rt, &manager, table, column, value, ctx)? {
-                CoveringCount::Candidates => {}
+            let input = match index_store
+                .covering_btree_eq_count(&rt, &manager, table, column, value, ctx)?
+            {
+                CoveringCount::Candidates => None,
                 CoveringCount::Scan => return Ok(None),
-                CoveringCount::Count(count) => {
-                    return Ok(Some(IndexedAggregateRows {
-                        index_store,
-                        input: IndexedAggregateInput::Count(count),
-                        generation,
-                        groups_rows: None,
-                    }));
-                }
+                CoveringCount::Count(count) => Some(IndexedAggregateInput::Count(count)),
+                CoveringCount::Sparse(ids) => Some(IndexedAggregateInput::Candidates(ids)),
+            };
+            if let Some(input) = input {
+                return Ok(Some(IndexedAggregateRows {
+                    index_store,
+                    input,
+                    generation,
+                    groups_rows: None,
+                }));
             }
         }
     }
@@ -475,7 +479,8 @@ thread_local! {
 /// An aggregate reads through an index at most one row in this many of the
 /// table, and never fewer than [`INDEXED_AGGREGATE_ROWS_MIN`]: the bound a
 /// range read through a paged index has.
-const INDEXED_AGGREGATE_SELECTIVITY: usize = 32;
+const INDEXED_AGGREGATE_SELECTIVITY: usize =
+    crate::runtime::paged_btree_index::COUNT_CANDIDATE_SELECTIVITY;
 const INDEXED_AGGREGATE_ROWS_MIN: usize = 64;
 /// The same for the rows an H3 index names.
 const GEO_AGGREGATE_SELECTIVITY: usize = 4;
@@ -11445,6 +11450,107 @@ mod indexed_aggregate_tests {
         assert_eq!(test_covering_btree_agg_trace().0, 0);
         rt.checkpoint().expect("publish deletion");
         assert_eq!(count(&rt, "bucket=3"), 2);
+    }
+
+    #[test]
+    fn covering_equality_count_keeps_sparse_reads_cheap_until_a_broad_read() {
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (city INT, state TEXT)",
+            "CREATE INDEX ledger_city ON ledger (city)",
+            "CREATE INDEX ledger_state ON ledger (state)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let values = (0..256)
+            .map(|i| format!("({i},'open')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        rt.execute_query(&format!("INSERT INTO ledger (city,state) VALUES {values}"))
+            .unwrap();
+        rt.checkpoint().expect("publish");
+        reset_test_covering_btree_agg_trace();
+        let before = indexed_aggregates();
+        assert_eq!(count(&rt, "city=2"), 1);
+        assert_eq!(count(&rt, "city=300"), 0);
+        assert_eq!(indexed_aggregates() - before, 2);
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+        assert_eq!(count(&rt, "state='open'"), 256);
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "city=3"), 1);
+        assert_eq!(test_covering_btree_agg_trace(), (1, 1, None));
+        rt.execute_query("INSERT INTO ledger (city,state) VALUES (3,'closed')")
+            .unwrap();
+        rt.checkpoint().expect("publish insert");
+        reset_test_covering_btree_agg_trace();
+        let before = indexed_aggregates();
+        assert_eq!(count(&rt, "city=3"), 2);
+        assert_eq!(indexed_aggregates() - before, 1);
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+    }
+
+    #[test]
+    fn covering_equality_count_respects_custom_json_after_switching_to_strict() {
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (title TEXT) FLEXIBLE",
+            "CREATE INDEX ledger_title ON ledger (title)",
+            r#"INSERT INTO ledger (title,body) VALUES ('outside',{"title":"inside"})"#,
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let values = vec!["('other')"; 128].join(",");
+        rt.execute_query(&format!("INSERT INTO ledger (title) VALUES {values}"))
+            .unwrap();
+        rt.checkpoint().expect("publish");
+        assert_eq!(count(&rt, "title='outside'"), 1);
+        assert_eq!(count(&rt, "title='inside'"), 0);
+        rt.execute_query("ALTER TABLE ledger SET STRICT = true")
+            .unwrap();
+        rt.checkpoint().expect("publish strict schema");
+        drop(rt);
+        let rt = disk_resident(&directory);
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        assert_eq!(count(&rt, "title='outside'"), 1);
+        assert_eq!(count(&rt, "title='inside'"), 0);
+    }
+
+    #[test]
+    fn covering_equality_count_uses_the_checked_index_for_sparse_matches() {
+        use crate::storage::unified::store::secondary_index::checkpoint_secondary_indices_without_entity;
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (bucket INT)",
+            "CREATE INDEX a_partial ON ledger (bucket)",
+            "CREATE INDEX b_complete ON ledger (bucket)",
+            "INSERT INTO ledger (bucket) VALUES (9)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = rt.db().store();
+        let manager = store.get_collection("ledger").unwrap();
+        let missing = manager.query_all(|_| true)[0].id.raw();
+        let values = vec!["(3)"; 128].join(",");
+        rt.execute_query(&format!("INSERT INTO ledger (bucket) VALUES {values}"))
+            .unwrap();
+        rt.checkpoint().expect("publish both indexes");
+        store.rebuild_secondary_indices_on_next_checkpoint("ledger", &["a_partial"]);
+        {
+            let _skip = checkpoint_secondary_indices_without_entity("ledger", missing);
+            rt.checkpoint().expect("omit a posting");
+        }
+        assert_eq!(count(&rt, "bucket=9"), 1);
+        assert_eq!(count(&rt, "bucket=10"), 0);
     }
 
     #[test]

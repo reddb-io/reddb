@@ -3952,21 +3952,21 @@ impl RuntimeBtreeIndex {
 
 pub(super) enum CoveringCount {
     Candidates,
+    Sparse(HashCandidates),
     Scan,
     Count(u64),
 }
 
-#[derive(Clone)]
-struct EqualityBase {
-    manager: Weak<crate::storage::unified::SegmentManager>,
-    revision: u64,
-    schema_epoch: u64,
+pub(super) const COUNT_CANDIDATE_SELECTIVITY: usize = 32;
+
+#[derive(Clone, Copy)]
+struct CountVisibility {
     live: u64,
     min_xid: u64,
     max_xid: u64,
 }
 
-impl EqualityBase {
+impl CountVisibility {
     fn accepts_row(entity: &mut UnifiedEntity, schema: &Option<Arc<Vec<String>>>) -> bool {
         let EntityData::Row(row) = &mut entity.data else {
             return false;
@@ -3983,10 +3983,8 @@ impl EqualityBase {
 
     fn certify(
         runtime: &RedDBRuntime,
-        manager: &Arc<crate::storage::unified::SegmentManager>,
+        manager: &crate::storage::unified::SegmentManager,
         source: &dyn reddb_engine::storage::collection_read::CollectionRead,
-        revision: u64,
-        schema_epoch: u64,
         total: u64,
         limit: usize,
     ) -> crate::RedDBResult<Option<Self>> {
@@ -3995,9 +3993,6 @@ impl EqualityBase {
             return Ok(None);
         };
         let mut base = Self {
-            manager: Arc::downgrade(manager),
-            revision,
-            schema_epoch,
             live: 0,
             min_xid: u64::MAX,
             max_xid: 0,
@@ -4043,7 +4038,11 @@ struct EqualityProof {
     generation: u64,
     index_root: u32,
     family: u8,
-    base: EqualityBase,
+    manager: Weak<crate::storage::unified::SegmentManager>,
+    revision: u64,
+    schema_epoch: u64,
+    postings: u64,
+    visibility: Option<CountVisibility>,
 }
 
 impl IndexStore {
@@ -4126,16 +4125,16 @@ impl IndexStore {
         }
         charge(0)?;
         let index_root = index.root_page_id();
-        let same_base = |base: &EqualityBase| {
-            base.revision == revision
-                && base.schema_epoch == schema_epoch
-                && std::ptr::eq(base.manager.as_ptr(), manager)
+        let same_base = |p: &EqualityProof| {
+            p.revision == revision
+                && p.schema_epoch == schema_epoch
+                && std::ptr::eq(p.manager.as_ptr(), manager)
         };
         let cached = provider.equality_proof.read().clone();
         let mut rows = 0u64;
         let mut scratch = [0; SECONDARY_KEY_BYTES_MAX];
-        let base = if let Some(proof) = cached.filter(|proof| {
-            same_base(&proof.base)
+        let mut proof = if let Some(proof) = cached.filter(|proof| {
+            same_base(proof)
                 && proof.generation == generation
                 && proof.index_root == index_root
                 && proof.family == key[0]
@@ -4148,35 +4147,8 @@ impl IndexStore {
                 }
             }
             charge(rows % 256)?;
-            proof.base
+            proof
         } else {
-            let shared = self
-                .paged_btrees
-                .read()
-                .values()
-                .filter(|p| p.collection == table)
-                .find_map(|p| {
-                    let entry = p.equality_proof.read();
-                    entry
-                        .as_ref()
-                        .filter(|p| same_base(&p.base))
-                        .map(|p| p.base.clone())
-                });
-            let base = if let Some(base) = shared {
-                base
-            } else if let Some(base) = EqualityBase::certify(
-                runtime,
-                &current,
-                source.as_ref(),
-                revision,
-                schema_epoch,
-                total,
-                available.min(1024 * 1024),
-            )? {
-                base
-            } else {
-                return Ok(CoveringCount::Scan);
-            };
             let mut postings = 0u64;
             let mut all = index.ordered_range(Unbounded, Unbounded)?;
             while let Some((len, _)) = all.next_posting(&mut scratch)? {
@@ -4190,16 +4162,97 @@ impl IndexStore {
                 }
             }
             charge(postings % 256)?;
-            if base.live != postings {
-                record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
-                return Ok(CoveringCount::Scan);
-            }
-            *provider.equality_proof.write() = Some(EqualityProof {
+            EqualityProof {
                 generation,
                 index_root,
                 family: key[0],
-                base: base.clone(),
-            });
+                manager: Arc::downgrade(&current),
+                revision,
+                schema_epoch,
+                postings,
+                visibility: None,
+            }
+        };
+        let still_current = || {
+            provider.generation.load(Ordering::Acquire) == generation
+                && manager.backing_revision() == revision
+                && manager.column_schema_epoch() == schema_epoch
+                && !dirty()
+                && !runtime.inner.transaction_state.has_active_transactions()
+        };
+        let base = if let Some(base) = proof.visibility {
+            base
+        } else {
+            let shared = self
+                .paged_btrees
+                .read()
+                .values()
+                .filter(|p| p.collection == table)
+                .find_map(|p| {
+                    let entry = p.equality_proof.read();
+                    entry
+                        .as_ref()
+                        .filter(|p| same_base(p))
+                        .and_then(|p| p.visibility)
+                });
+            let base = if let Some(base) = shared {
+                base
+            } else if proof.postings == total && rows < total / COUNT_CANDIDATE_SELECTIVITY as u64 {
+                if manager.has_observed_row_field("body")
+                    || runtime.db().collection_contract(table).is_none_or(|c| {
+                        c.schema_mode == crate::catalog::SchemaMode::Dynamic
+                            || c.declared_columns.iter().any(|col| col.name == "body")
+                    })
+                    || !matches!(
+                        store.try_get_storage_metadata(&format!("table_custom_fields.{table}")),
+                        Ok(None)
+                    )
+                {
+                    return Ok(CoveringCount::Scan);
+                }
+                let expected = rows as usize;
+                let Some(reservation) =
+                    runtime.try_reserve_query_buffer(expected * std::mem::size_of::<EntityId>())
+                else {
+                    return Ok(CoveringCount::Scan);
+                };
+                let mut ids = Vec::with_capacity(expected);
+                let mut cursor = index.ordered_range(Included(&key), Included(&key))?;
+                while let Some((_, id)) = cursor.next_posting(&mut scratch)? {
+                    if ids.len() >= expected {
+                        return Ok(CoveringCount::Scan);
+                    }
+                    ids.push(id);
+                    if (ids.len() & 255) == 0 {
+                        charge(256)?;
+                    }
+                }
+                charge(rows % 256)?;
+                if ids.len() != expected || !still_current() {
+                    return Ok(CoveringCount::Scan);
+                }
+                *provider.equality_proof.write() = Some(proof);
+                return Ok(CoveringCount::Sparse(HashCandidates::owned(
+                    ids,
+                    Box::new(reservation),
+                )));
+            } else if let Some(base) = CountVisibility::certify(
+                runtime,
+                manager,
+                source.as_ref(),
+                total,
+                available.min(1024 * 1024),
+            )? {
+                base
+            } else {
+                return Ok(CoveringCount::Scan);
+            };
+            if base.live != proof.postings {
+                record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
+                return Ok(CoveringCount::Scan);
+            }
+            proof.visibility = Some(base);
+            *provider.equality_proof.write() = Some(proof);
             base
         };
         if base.max_xid != 0
@@ -4211,12 +4264,7 @@ impl IndexStore {
         {
             return Ok(CoveringCount::Scan);
         }
-        if provider.generation.load(Ordering::Acquire) != generation
-            || manager.backing_revision() != revision
-            || manager.column_schema_epoch() != schema_epoch
-            || dirty()
-            || runtime.inner.transaction_state.has_active_transactions()
-        {
+        if !still_current() {
             return Ok(CoveringCount::Scan);
         }
         record_covering_btree_hit(rows);
@@ -5808,7 +5856,7 @@ mod tests {
                 vec![Value::Integer(3), Value::text(marker)],
             );
             assert_eq!(
-                super::EqualityBase::accepts_row(&mut entity, &schema),
+                super::CountVisibility::accepts_row(&mut entity, &schema),
                 eligible
             );
         }
