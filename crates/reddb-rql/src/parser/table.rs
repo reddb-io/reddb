@@ -970,12 +970,15 @@ impl<'a> Parser<'a> {
 
         // Parse optional clauses
         if !self.check(&Token::Eof) {
-            self.parse_table_clauses(&mut query)?;
+            self.parse_table_clauses_inner(&mut query, has_from && first)?;
+        }
+        if !distinct && !query.distinct_on.is_empty() && self.select_set_operator().is_some() {
+            return Err(ParseError::new(
+                "Use a subquery for LATEST ON in a set operation",
+                self.position(),
+            ));
         }
         if !has_from {
-            if !distinct && !query.distinct_on.is_empty() {
-                return Err(ParseError::new("LATEST ON requires FROM", self.position()));
-            }
             // One level for the statement and one for its `SELECT`. The parts
             // of a `UNION` have to agree, so none of them counts.
             let alone = first && self.select_set_operator().is_none();
@@ -1426,6 +1429,14 @@ fn queue_projection_columns(columns: &[Projection]) -> Result<Vec<String>, Parse
 impl<'a> Parser<'a> {
     /// Parse table query clauses (AS OF, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET)
     pub fn parse_table_clauses(&mut self, query: &mut TableQuery) -> Result<(), ParseError> {
+        self.parse_table_clauses_inner(query, false)
+    }
+
+    fn parse_table_clauses_inner(
+        &mut self,
+        query: &mut TableQuery,
+        allow_latest: bool,
+    ) -> Result<(), ParseError> {
         // AS OF clause — time-travel anchor. Must come before WHERE
         // so the executor can bind the snapshot before filter eval.
         if self.check(&Token::As) {
@@ -1489,6 +1500,12 @@ impl<'a> Parser<'a> {
 
         let latest = self.is_latest_on()?;
         if latest {
+            if !allow_latest {
+                return Err(ParseError::new(
+                    "LATEST ON requires a SELECT with FROM. Use a subquery in a set operation",
+                    self.position(),
+                ));
+            }
             self.parse_latest_on(query)?;
         }
         self.parse_select_output_clauses(query)?;
@@ -1547,13 +1564,24 @@ impl<'a> Parser<'a> {
         query.distinct = true;
         loop {
             let field = self.parse_latest_column(query)?;
-            query.distinct_on.push(Expr::Column {
-                field: field.clone(),
+            let key = Expr::FunctionCall {
+                name: "COALESCE".into(),
+                args: vec![
+                    Expr::Column {
+                        field: field.clone(),
+                        span: Span::synthetic(),
+                    },
+                    Expr::Literal {
+                        value: Value::Null,
+                        span: Span::synthetic(),
+                    },
+                ],
                 span: Span::synthetic(),
-            });
+            };
+            query.distinct_on.push(key.clone());
             query.order_by.push(OrderByClause {
                 field,
-                expr: None,
+                expr: Some(key),
                 ascending: true,
                 nulls_first: false,
             });
@@ -2047,6 +2075,8 @@ mod tests {
             "SELECT DISTINCT value FROM ts LATEST ON timestamp PARTITION BY metric",
             "SELECT metric FROM ts GROUP BY metric LATEST ON timestamp PARTITION BY metric",
             "SELECT 1 LATEST ON timestamp PARTITION BY metric",
+            "SELECT value FROM a UNION ALL SELECT value FROM b LATEST ON timestamp PARTITION BY metric",
+            "SELECT value FROM a LATEST ON timestamp PARTITION BY metric UNION ALL SELECT value FROM b",
         ] {
             assert!(crate::parser::parse(sql).is_err(), "{sql}");
         }

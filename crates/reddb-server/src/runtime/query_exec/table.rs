@@ -537,10 +537,29 @@ fn try_scan_hypertable_filtered_top_k_records(
                 let Some(mut cursor) = view.source().cursor_from_id(first.raw()) else {
                     return Ok(None);
                 };
-                while let Some(id) = cursor.peek_id()? {
-                    if id > last {
+                let mut prefix = false;
+                loop {
+                    let Some(id) =
+                        cursor
+                            .peek_id()?
+                            .filter(|id| if prefix { *id < first } else { *id <= last })
+                    else {
+                        if !prefix
+                            && first > block.first_id
+                            && span.is_some_and(|(_, _, cutoff)| {
+                                top_ts.len() < top_k || top_ts.peek().is_none_or(|v| v.0 < cutoff)
+                            })
+                        {
+                            let Some(older) = view.source().cursor_from_id(block.first_id.raw())
+                            else {
+                                return Ok(None);
+                            };
+                            cursor = older;
+                            prefix = true;
+                            continue;
+                        }
                         break;
-                    }
+                    };
                     if view.is_removed(id) || resident_set.contains(&id) {
                         cursor.skip_record()?;
                         continue;
@@ -600,11 +619,6 @@ fn try_scan_hypertable_filtered_top_k_records(
                     }
                     if let Some(rec) = materialize(&entity) {
                         push_match(&mut top_ts, &mut candidates, top_k, ts, entity.id, rec);
-                    }
-                }
-                if let Some((_, _, cutoff)) = span {
-                    if top_ts.len() < top_k || top_ts.peek().is_none_or(|v| v.0 < cutoff) {
-                        return Ok(None);
                     }
                 }
                 if aborted_to_canonical {

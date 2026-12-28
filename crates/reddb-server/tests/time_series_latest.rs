@@ -44,6 +44,7 @@ fn latest_per_partition_filters_before_ranking_and_paginates_afterward() {
         ('cpu',2.25,{"host":"b"},1796601600000000002),
         ('cpu',1.25,{"host":"a"},1796601600000000001),
         ('ram',5.25,{"host":"b"},1796601600000000005),
+        ('cpu',9.25,{"host":null},1796601600000000000),
         ('cpu',6.25,{},1796601600000000006)"#,
     )
     .unwrap();

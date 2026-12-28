@@ -67,6 +67,21 @@ fn tagged_latest_skips_older_pages_and_merges_late_samples() {
     );
     check(&rt, latest, &[4080]);
     check(&rt, &bounded, &[3792]);
+    run(&rt, "SET CONFIG stream.executor.max_materialized_rows = 32");
+    check(
+        &rt,
+        "tags.host='h0' AND value < 4040 ORDER BY timestamp DESC LIMIT 1",
+        &[4032],
+    );
+    check(
+        &rt,
+        "tags.host='h0' AND value < 3800 ORDER BY timestamp DESC LIMIT 1",
+        &[3792],
+    );
+    run(
+        &rt,
+        "SET CONFIG stream.executor.max_materialized_rows = 1000000",
+    );
     let full = reads(&rt, "tags.host='h0' ORDER BY timestamp ASC LIMIT 1");
     for _ in 0..3 {
         check(
