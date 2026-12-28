@@ -275,6 +275,24 @@ impl PinnedBackingView<'_> {
             .restore_owned_row_schemas(std::iter::once(&mut entity));
         Ok(entity)
     }
+
+    pub fn base_record_decoder(
+        &self,
+        limit_bytes: usize,
+    ) -> impl FnMut(&EncodedRecord) -> Result<UnifiedEntity, StoreError> + '_ {
+        let mut cache = SealedBlockCache::default();
+        let limit_bytes = limit_bytes.min(self.backing.read_bytes_max);
+        move |record| {
+            let (mut entity, _) = record.decode_with_sealed_cache(
+                self.backing.format_version,
+                limit_bytes,
+                Some(&mut cache),
+            )?;
+            self.manager
+                .restore_owned_row_schemas(std::iter::once(&mut entity));
+            Ok(entity)
+        }
+    }
 }
 
 /// A cold collection with no resident changes at the checkpoint boundary.
