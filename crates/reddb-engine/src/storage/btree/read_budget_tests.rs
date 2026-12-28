@@ -72,6 +72,174 @@ fn noise(length: usize) -> Vec<u8> {
 }
 
 #[test]
+fn borrowed_leaf_scans_reuse_inline_output_and_check_each_budget() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(pages);
+    let rows = [vec![1; 4096], vec![2; 1536], vec![3; 30], vec![4; 6144]];
+    for (i, row) in rows.iter().enumerate() {
+        tree.insert(&i.to_be_bytes(), row).unwrap();
+    }
+    let ids = tree.collect_leaf_page_ids().unwrap();
+    assert_eq!(ids.len(), 1);
+    for by_range in [true, false] {
+        for limit in [4096, 6144] {
+            let mut next = 0usize;
+            let mut first = None;
+            let mut check = |key: &[u8], value: BorrowedLeafValue<'_>| {
+                assert_eq!(key, next.to_be_bytes());
+                let BorrowedLeafValue::Raw(bytes) = value else {
+                    panic!("inline value must be borrowed");
+                };
+                assert_eq!(bytes, rows[next]);
+                if next == 0 {
+                    first = Some(bytes.as_ptr());
+                } else if next == 1 {
+                    assert_eq!(first, Some(bytes.as_ptr()));
+                }
+                next += 1;
+                Ok(true)
+            };
+            let result = if by_range {
+                tree.visit_borrowed_leaf_pages(&ids, 0..ids.len(), limit, &mut check)
+                    .map(|(finished, _)| finished)
+            } else {
+                tree.visit_all_borrowed_records(limit, &mut check)
+            };
+            if limit == 4096 {
+                assert_eq!(next, 3);
+                assert!(matches!(
+                    result,
+                    Err(BTreeError::ReadLimitExceeded {
+                        required_bytes: 6144,
+                        limit_bytes: 4096,
+                    })
+                ));
+            } else {
+                assert!(result.unwrap());
+                assert_eq!(next, rows.len());
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(all(feature = "full", not(target_family = "wasm")))]
+fn parallel_document_scans_validate_key_order_across_empty_ranges() {
+    use crate::storage::collection_read::PagedCollection;
+    use crate::storage::entity::{EntityData, EntityId, UnifiedEntity};
+    use crate::storage::error::StoreError;
+    use crate::storage::manager::SegmentManager;
+    use crate::storage::metadata_codec::serialize_entity_record;
+    use reddb_types::Value;
+
+    let version = reddb_file::native_store::STORE_VERSION_CURRENT;
+    for (gap, first_after, overflow) in [
+        (false, 50, false),
+        (false, 40, false),
+        (false, 35, false),
+        (false, 35, true),
+        (true, 100, false),
+        (true, 30, false),
+        (true, 25, false),
+    ] {
+        let pages = Arc::new(PublishingPages::default());
+        let keys = (2..=12_u64)
+            .map(|i| (i * 10).to_be_bytes().to_vec())
+            .collect();
+        let children = (0..12).map(|_| leaf_of(Vec::new())).collect();
+        let mut leaves = Vec::new();
+        let root = build_shape(&pages, &Shape::Interior(keys, children), &mut leaves);
+        let mut count = 0_u64;
+        for (i, &leaf) in leaves.iter().enumerate() {
+            let mut page = pages.read_page(leaf).unwrap();
+            let boundary = i == if gap { 9 } else { 4 };
+            if !gap || !(3..9).contains(&i) {
+                let id = if boundary {
+                    first_after
+                } else {
+                    (i as u64 + 1) * 10
+                };
+                let mut entity = UnifiedEntity::table_row(EntityId::new(id), "docs", id, vec![]);
+                let EntityData::Row(row) = &mut entity.data else {
+                    unreachable!()
+                };
+                let mut body = Vec::new();
+                reddb_types::document_body_codec::encode(&[("n", &Value::Integer(1))], &mut body)
+                    .unwrap();
+                row.named = Some(Box::new(HashMap::from([(
+                    "body".into(),
+                    Value::Json(body),
+                )])));
+                let value = if overflow && boundary {
+                    value_layout::encode(
+                        pages.as_ref(),
+                        &noise(value_layout::OVERFLOW_THRESHOLD + 1),
+                    )
+                    .unwrap()
+                } else {
+                    reddb_file::encode_btree_inline_raw(&serialize_entity_record(
+                        &entity, None, version,
+                    ))
+                };
+                write_leaf_entries(&mut page, &[(id.to_be_bytes().to_vec(), value)]).unwrap();
+                count += 1;
+            }
+            let prev = if i == 0 { 0 } else { leaves[i - 1] };
+            init_leaf_links(&mut page, prev, leaves.get(i + 1).copied().unwrap_or(0));
+            page.update_checksum();
+            pages.write_page(leaf, page).unwrap();
+        }
+        let manager = SegmentManager::new("docs");
+        let tree = BTree::with_root(Arc::clone(&pages), root);
+        manager.install_paged_backing(
+            PagedCollection::new(Arc::new(tree)),
+            root,
+            version,
+            usize::MAX,
+            count,
+        );
+        let mut serial_reads = 0;
+        for workers in [1, 3] {
+            pages.reads.store(0, AtomicOrdering::Relaxed);
+            let result = manager.try_scan_borrowed_documents_parallel(
+                None,
+                usize::MAX,
+                workers,
+                4,
+                || 0_u64,
+                |rows, _, _| {
+                    *rows += 1;
+                    true
+                },
+            );
+            let previous_high = if gap { 30 } else { 40 };
+            if first_after <= previous_high {
+                let Err(StoreError::StorageIntegrity(error)) = result else {
+                    panic!("overlapping ranges must not return partial results");
+                };
+                assert_eq!(error.zone, "collection-tree");
+                let reason = if workers > 1 && overflow {
+                    "missing overflow key in immutable leaf range"
+                } else {
+                    "leaf slice does not advance its key range"
+                };
+                assert!(error.detail.ends_with(reason), "{}", error.detail);
+            } else {
+                let (rows, stats) = result.unwrap();
+                assert_eq!(rows.into_iter().sum::<u64>(), count);
+                assert_eq!(stats.leaf_visits, 12);
+                let reads = pages.reads.load(AtomicOrdering::Relaxed);
+                if workers == 1 {
+                    serial_reads = reads;
+                } else {
+                    assert_eq!(reads, serial_reads);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn medium_compressed_rows_share_leaves_and_survive_splits() {
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));

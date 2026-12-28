@@ -24,6 +24,7 @@ use crate::runtime::query_request::{
 };
 use crate::runtime::RedDBRuntime;
 use crate::serde_json::{self, Value as JsonValue};
+use crate::telemetry::span::{ConnectionLog, ConnectionLogGuard};
 use crate::utils::contains_ascii_ci;
 use reddb_wire::query_with_params::{
     decode_query_with_params_request, ParamValue as RedWireParamValue, FEATURE_BINARY_RESULTS,
@@ -68,6 +69,7 @@ struct AuthedSession {
     browser_login: Option<Arc<VerifiedBrowserCredential>>,
     read_only: bool,
     lease: Option<crate::auth::store::ConnectionLease>,
+    log: Arc<ConnectionLog>,
 }
 
 impl AuthedSession {
@@ -179,6 +181,7 @@ fn redwire_operation_context(
         connection_id: Some(connection_id),
         principal: session.authenticated.then(|| session.username.clone()),
         tenant: session.tenant.clone(),
+        log: Some(Arc::clone(&session.log)),
         ..OperationContextInput::default()
     })
 }
@@ -338,6 +341,7 @@ struct RedWireExecutionContextGuard {
     previous_identity: Option<(String, Role)>,
     previous_principal: Option<crate::auth::UserId>,
     previous_read_only: bool,
+    _log: ConnectionLogGuard,
 }
 
 impl RedWireExecutionContextGuard {
@@ -374,6 +378,7 @@ impl RedWireExecutionContextGuard {
             previous_identity,
             previous_principal,
             previous_read_only,
+            _log: ConnectionLog::enter(ctx.log.clone()),
         }
     }
 }
@@ -704,7 +709,12 @@ fn contains_keyword_ci(haystack: &[u8], keyword_upper: &[u8]) -> bool {
         return false;
     }
     let klen = keyword_upper.len();
-    for i in 0..=haystack.len() - klen {
+    let first = keyword_upper[0];
+    for i in memchr::memchr2_iter(
+        first,
+        first.to_ascii_lowercase(),
+        &haystack[..=haystack.len() - klen],
+    ) {
         if i > 0 && is_sql_ident_byte(haystack[i - 1]) {
             continue;
         }
@@ -727,7 +737,12 @@ fn contains_fn_call_ci(haystack: &[u8], fn_name_upper: &[u8]) -> bool {
         return false;
     }
     let flen = fn_name_upper.len();
-    for i in 0..haystack.len() - flen {
+    let first = fn_name_upper[0];
+    for i in memchr::memchr2_iter(
+        first,
+        first.to_ascii_lowercase(),
+        &haystack[..haystack.len() - flen],
+    ) {
         if i > 0 && is_sql_ident_byte(haystack[i - 1]) {
             continue;
         }
@@ -3034,6 +3049,7 @@ where
                     session_id,
                     read_only: hello_msg.read_only,
                     lease,
+                    log: Arc::default(),
                 }));
             }
         }
@@ -3082,6 +3098,7 @@ where
                     session_id,
                     read_only: hello_msg.read_only,
                     lease,
+                    log: Arc::default(),
                 }));
             }
             Err(reason) => {
@@ -3131,6 +3148,7 @@ where
                 session_id,
                 read_only: hello_msg.read_only,
                 lease,
+                log: Arc::default(),
             }))
         }
         AuthOutcome::Refused(reason) => {
@@ -3309,6 +3327,7 @@ where
         session_id,
         read_only,
         lease: Some(lease),
+        log: Arc::default(),
     }))
 }
 
@@ -5706,6 +5725,39 @@ mod tests {
             can_run_redwire_inline_for_runtime(&replica),
             "read-replica runtime should stay on the fast inline RedWire path"
         );
+    }
+
+    #[test]
+    fn admission_keywords_and_calls_match_only_at_identifier_boundaries() {
+        for padding in [0, 1, 15, 16, 31, 32, 63, 64, 255, 511] {
+            let pad = " ".repeat(padding);
+            for (suffix, matches) in [
+                ("frOm", true),
+                ("FROM_", false),
+                ("1from", false),
+                ("_from FROM", true),
+                ("from2", false),
+                ("fro", false),
+            ] {
+                assert_eq!(
+                    contains_keyword_ci(format!("{pad}{suffix}").as_bytes(), b"FROM"),
+                    matches
+                );
+            }
+            for (suffix, matches) in [
+                ("cOunT(", true),
+                ("COUNT \t(", true),
+                ("my_count(", false),
+                ("c_count( Count(", true),
+                ("count", false),
+                ("count2(", false),
+            ] {
+                assert_eq!(
+                    contains_fn_call_ci(format!("{pad}{suffix}").as_bytes(), b"COUNT"),
+                    matches
+                );
+            }
+        }
     }
 
     #[test]

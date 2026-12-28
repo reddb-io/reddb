@@ -2238,6 +2238,10 @@ mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;
+mod identity_columns;
+#[cfg(test)]
+mod identity_tests;
+pub(crate) use identity_columns::note_restore;
 mod impl_audit_control;
 mod impl_backup;
 mod impl_catalog_accessors;
@@ -2316,6 +2320,7 @@ pub(crate) mod temporary_tables;
 mod transaction_changes;
 #[cfg(test)]
 mod transaction_events_tests;
+mod transaction_text;
 pub(crate) mod transactional_replication;
 pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
@@ -2347,7 +2352,7 @@ mod impl_timeseries;
 mod table_projection;
 pub(crate) use impl_timeseries::{
     intern_timeseries_series, load_timeseries_series_tags_map, resolve_timeseries_series_tags,
-    TimeseriesBatchInterner, TimeseriesSeriesCache,
+    TimeseriesBatchInterner, TimeseriesSeriesCache, TimeseriesTagCache,
 };
 #[cfg(test)]
 mod failed_write_tests;

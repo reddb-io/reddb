@@ -101,6 +101,165 @@ fn registrations_are_there_after_a_restart() {
     }
 }
 
+#[test]
+fn ca_lookback_never_publishes_a_rolled_back_sample() {
+    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    set_current_connection_id(41);
+    for sql in [
+        "CREATE TABLE readings (id INT PRIMARY KEY, ts BIGINT, val FLOAT)",
+        "INSERT INTO readings (id, ts, val) VALUES (1, 1000000000, 10.0)",
+    ] {
+        rt.execute_query(sql).expect(sql);
+    }
+    assert_eq!(
+        scalar(
+            &rt,
+            "CA_REGISTER('total', 'readings', '1m', 's', 'sum', 'val')"
+        ),
+        Value::Boolean(true)
+    );
+    let refresh = "CA_REFRESH('total', 60000000000, '1m')";
+    assert_eq!(scalar(&rt, refresh), Value::Integer(1));
+    let before = scalar(&rt, "CA_STATE('total')");
+    let bucket = "CA_QUERY('total', 0, 's')";
+    assert_eq!(scalar(&rt, bucket), Value::Float(10.0));
+
+    rt.execute_query("BEGIN").expect("begin");
+    rt.execute_query("INSERT INTO readings (id, ts, val) VALUES (2, 2000000000, 90.0)")
+        .expect("late sample");
+    let readings = rt
+        .execute_query("SELECT id FROM readings")
+        .expect("own writes");
+    assert_eq!(readings.result.records.len(), 2);
+    assert_eq!(scalar(&rt, refresh), Value::Null);
+    assert_eq!(scalar(&rt, "CA_REFRESH('total', '1m')"), Value::Null);
+    set_current_connection_id(42);
+    assert_eq!(scalar(&rt, bucket), Value::Float(10.0));
+    assert_eq!(scalar(&rt, "CA_STATE('total')"), before);
+    set_current_connection_id(41);
+    rt.execute_query("ROLLBACK").expect("rollback");
+    clear_current_connection_id();
+    assert_eq!(scalar(&rt, bucket), Value::Float(10.0));
+    assert_eq!(scalar(&rt, "CA_STATE('total')"), before);
+    assert_eq!(scalar(&rt, refresh), Value::Integer(1));
+    assert_eq!(scalar(&rt, bucket), Value::Float(10.0));
+}
+
+#[test]
+fn ca_lookback_requires_room_for_one_complete_bucket() {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE readings (ts BIGINT, val FLOAT)",
+        "INSERT INTO readings (ts, val) VALUES (1000000000, 7.0)",
+    ] {
+        rt.execute_query(sql).expect(sql);
+    }
+    let register = |limit: &str| {
+        let call =
+            format!("CA_REGISTER('total', 'readings', '1m', 's', 'sum', 'val', '0s', '{limit}')");
+        assert_eq!(scalar(&rt, &call), Value::Boolean(true));
+    };
+    register("59s");
+    let before = scalar(&rt, "CA_STATE('total')");
+    let refresh = "CA_REFRESH('total', 60000000000, '1m')";
+    for call in [
+        refresh,
+        "CA_REFRESH('total', '1m')",
+        "CA_REFRESH('total', 0, '1m')",
+    ] {
+        assert_eq!(scalar(&rt, call), Value::Null, "{call}");
+        assert_eq!(scalar(&rt, "CA_STATE('total')"), before);
+        assert_eq!(scalar(&rt, "CA_QUERY('total', 0, 's')"), Value::Null);
+    }
+    assert_eq!(
+        scalar(&rt, "CA_REFRESH('total', 60000000000)"),
+        Value::Integer(1)
+    );
+    assert_eq!(
+        scalar(&rt, "CA_REFRESH('total', 0, 60000000000)"),
+        Value::Integer(1)
+    );
+    assert_eq!(scalar(&rt, "CA_QUERY('total', 0, 's')"), Value::Float(7.0));
+    register("60s");
+    assert_eq!(scalar(&rt, refresh), Value::Integer(1));
+    assert_eq!(scalar(&rt, "CA_QUERY('total', 0, 's')"), Value::Float(7.0));
+}
+
+#[test]
+fn ca_refresh_lookback_rebuilds_recent_buckets_after_reopen() {
+    const MINUTE: u64 = 60_000_000_000;
+    const START: u64 = 1_600_000_020_000_000_000;
+    let dir = tempfile::tempdir().expect("folder");
+    let open = || {
+        let options = RedDBOptions::persistent(dir.path().join("ticks.rdb"))
+            .with_bounded_disk_residency(true);
+        RedDBRuntime::with_options(options).expect("runtime")
+    };
+    let insert = |rt: &RedDBRuntime, ts: u64, value: u64| {
+        let sql = format!(
+            "INSERT INTO ticks (metric, value, timestamp) VALUES ('cpu_{value}', {value}.0, {ts})"
+        );
+        rt.execute_query(&sql).expect(&sql);
+    };
+    let rt = open();
+    rt.execute_query("CREATE TIMESERIES ticks").expect("ticks");
+    insert(&rt, START, 1);
+    insert(&rt, START + MINUTE, 10);
+    assert_eq!(
+        scalar(
+            &rt,
+            "CA_REGISTER('total', 'ticks', '1m', 's', 'sum', 'value', '5s', '150s')"
+        ),
+        Value::Boolean(true)
+    );
+    rt.checkpoint().expect("checkpoint");
+    drop(rt);
+
+    let rt = open();
+    let query = |ts| scalar(&rt, &format!("CA_QUERY('total', {ts}, 's')"));
+    assert_eq!(query(START), Value::Null);
+    for call in ["CA_REFRESH('total', '0s')", "CA_REFRESH('total', -1, '2m')"] {
+        assert_eq!(scalar(&rt, call), Value::Null);
+    }
+    assert_eq!(scalar(&rt, "CA_REFRESH('total', '2m')"), Value::Integer(2));
+    assert_eq!(query(START + MINUTE), Value::Float(10.0));
+
+    let end = START + 3 * MINUTE;
+    let now = end + MINUTE;
+    insert(&rt, START + 1, 99);
+    insert(&rt, START + MINUTE + 1, 2);
+    insert(&rt, START + 2 * MINUTE, 20);
+    insert(&rt, end, 50);
+    let refresh = format!("CA_REFRESH('total', {now}, '2m')");
+    for _ in 0..2 {
+        assert_eq!(scalar(&rt, &refresh), Value::Integer(3));
+        assert_eq!(query(START), Value::Float(1.0));
+        assert_eq!(query(START + MINUTE), Value::Float(12.0));
+        assert_eq!(query(START + 2 * MINUTE), Value::Float(20.0));
+        assert_eq!(query(end), Value::Null);
+        assert_eq!(
+            scalar(&rt, "CA_STATE('total')"),
+            Value::text(format!(
+                r#"{{"last_refreshed_bucket_ns":{end},"bucket_count":3}}"#
+            ))
+        );
+    }
+    insert(&rt, START + MINUTE + 1, 4);
+    assert_eq!(
+        scalar(&rt, &format!("CA_REFRESH('total', {now})")),
+        Value::Integer(0)
+    );
+    assert_eq!(
+        scalar(&rt, &format!("CA_REFRESH('total', {now}, '1s')")),
+        Value::Integer(1)
+    );
+    assert_eq!(query(START + MINUTE), Value::Float(12.0));
+    assert_eq!(scalar(&rt, &refresh), Value::Integer(4));
+    assert_eq!(query(START + MINUTE), Value::Float(16.0));
+}
+
 /// The list holds what the user passed to the functions, so it is not a setting
 /// that `SHOW CONFIG` prints.
 #[test]

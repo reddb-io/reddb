@@ -36,7 +36,9 @@ use reddb_server::cluster::{
 use reddb_server::grpc::{GrpcServerOptions, RedDBGrpcServer};
 use reddb_server::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorNode};
 use reddb_server::replication::{CommitPolicy, FailoverProfile};
-use reddb_server::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+use reddb_server::runtime::query_request::{
+    ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
+};
 use reddb_server::runtime::RedDBRuntime;
 use reddb_server::server::{RedDBServer, ServerOptions};
 use reddb_types::Value;
@@ -491,6 +493,98 @@ async fn remote_write_forwards_whole_batch_across_ranges_without_truncation() {
     tokio::task::spawn_blocking(move || assert_eq!(read_count_star(&rt, "telemetry"), 4099))
         .await
         .unwrap();
+    for node in nodes {
+        node.kill();
+    }
+}
+
+/// A server's part of an answer may be larger than 4 MiB. If it is larger than
+/// one message can be, the reader is told so at once, not that a server is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_cluster_read_returns_more_than_four_mebibytes_per_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let runtimes: Vec<_> = nodes.iter().map(|node| node.runtime.clone()).collect();
+    let rt = runtimes[0].clone();
+    tokio::task::spawn_blocking(move || {
+        for table in ["pages", "blobs"] {
+            exec_sql(&rt, &format!("CREATE TABLE {table} (id INT, body TEXT)")).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while nodes[0].coordinator.catalog_snapshot().range_count() != 6 {
+        assert!(Instant::now() < deadline, "missing ranges");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let blobs = keys_owned_by(&nodes[0].coordinator, "blobs", &nodes[1].node_id, 0, 49);
+    tokio::task::spawn_blocking(move || {
+        let first = &runtimes[0];
+        // About 6 MiB on every owner.
+        let body = "x".repeat(12 * 1024);
+        for start in (0..1500).step_by(50) {
+            let rows: Vec<_> = (start..start + 50)
+                .map(|id| format!("({id}, '{body}')"))
+                .collect();
+            let sql = format!("INSERT INTO pages (id, body) VALUES {}", rows.join(","));
+            exec_sql(first, &sql).unwrap();
+        }
+        for rt in &runtimes {
+            let ids = |sql: &str| -> std::collections::BTreeSet<i64> {
+                let answer = exec_sql(rt, sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+                let records = &answer.result.records;
+                assert!(records.iter().all(|row| {
+                    matches!(row.get("body"), Some(Value::Text(text)) if text.len() == body.len())
+                }));
+                let ids: std::collections::BTreeSet<_> = records
+                    .iter()
+                    .filter_map(|row| val_as_i64(row.get("id")))
+                    .collect();
+                assert_eq!(ids.len(), records.len(), "{sql}");
+                ids
+            };
+            assert_eq!(ids("SELECT * FROM pages"), (0..1500).collect());
+            assert_eq!(ids("SELECT * FROM pages LIMIT 1000").len(), 1000);
+        }
+
+        // Every character takes six bytes in an answer: 36 MiB from one owner.
+        let body = "\u{1}".repeat(128 * 1024);
+        for ids in blobs.chunks(7) {
+            let rows: Vec<_> = ids.iter().map(|id| format!("({id}, '{body}')")).collect();
+            let sql = format!("INSERT INTO blobs (id, body) VALUES {}", rows.join(","));
+            exec_sql(first, &sql).unwrap();
+        }
+        let started = Instant::now();
+        let refusal = exec_sql(first, "SELECT * FROM blobs")
+            .expect_err("larger than one message")
+            .to_string();
+        let waited = started.elapsed();
+        assert!(refusal.contains("too large for one message"), "{refusal}");
+        assert!(waited < Duration::from_secs(10), "{waited:?}");
+        // No server counts as lost after that.
+        assert_eq!(read_count_star(first, "blobs"), 49);
+        let answer = exec_sql(first, "SELECT id FROM blobs").unwrap();
+        assert_eq!(answer.result.records.len(), 49);
+
+        let from = blobs.iter().copied().max().unwrap();
+        for (rest, rows) in [
+            ("LIMIT 5".to_owned(), 5),
+            ("LIMIT 5 OFFSET 10".to_owned(), 5),
+            (format!("WHERE id = {from} LIMIT 5"), 1),
+            (format!("WHERE id < {from} LIMIT 3 OFFSET 2"), 3),
+        ] {
+            let sql = format!("SELECT * FROM blobs {rest}");
+            let answer = exec_sql(first, &sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            assert_eq!(answer.result.records.len(), rows, "{sql}");
+        }
+        let refusal = exec_sql(first, "SELECT * FROM blobs LIMIT 1 OFFSET 48")
+            .expect_err("the offset still needs all 49 rows")
+            .to_string();
+        assert!(refusal.contains("too large for one message"), "{refusal}");
+    })
+    .await
+    .unwrap();
     for node in nodes {
         node.kill();
     }
@@ -2167,6 +2261,155 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
 
     for n in nodes {
         n.kill();
+    }
+}
+
+/// `ON CONFLICT (email) DO UPDATE` runs where the new row belongs, but the row
+/// with that email can belong to another server (B-1202).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn an_upsert_by_another_column_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt,
+            "CREATE TABLE people (id BIGINT PRIMARY KEY, email TEXT UNIQUE, visits BIGINT)",
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes.iter().all(|n| {
+        n.coordinator.catalog_snapshot().range_count() == 3
+            && n.runtime.db().collection_contract("people").is_some()
+    }) {
+        assert!(Instant::now() < deadline, "missing ranges or definition");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let key = |node: &str| keys_owned_by(&nodes[0].coordinator, "people", node, 1, 2);
+    let (first, second) = (key(&nodes[0].node_id), key(&nodes[1].node_id));
+
+    let rows = |rt: &RedDBRuntime| -> Vec<(i64, i64)> {
+        let mut rows: Vec<_> = exec_sql(rt, "SELECT id, visits FROM people")
+            .unwrap()
+            .result
+            .records
+            .iter()
+            .map(|r| {
+                (
+                    val_as_i64(r.get("id")).unwrap(),
+                    val_as_i64(r.get("visits")).unwrap(),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let runtimes: Vec<_> = nodes.iter().map(|n| n.runtime.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        let upsert = |id: i64, target: &str| {
+            format!(
+                "INSERT INTO people (id, email, visits) VALUES ({id}, 'a@x', 5) \
+                 ON CONFLICT ({target}) DO UPDATE SET visits = 5"
+            )
+        };
+        exec_sql(
+            &runtimes[0],
+            &format!(
+                "INSERT INTO people (id, email, visits) VALUES ({}, 'a@x', 1)",
+                first[0]
+            ),
+        )
+        .unwrap();
+        let until_equal = |expected: &[(i64, i64)]| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            for rt in &runtimes {
+                while rows(rt) != expected {
+                    assert!(Instant::now() < deadline, "{:?}", rows(rt));
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
+        };
+        until_equal(&[(first[0], 1)]);
+
+        // Every server refuses it: the owner of the new row, the owner of the
+        // old one and the third. Also for a new email.
+        for rt in &runtimes {
+            for id in [first[0], first[1], second[0]] {
+                for sql in [
+                    upsert(id, "email"),
+                    upsert(id, "email").replace("a@x", "new@x"),
+                ] {
+                    let error = exec_sql(rt, &sql).expect_err(&sql).to_string();
+                    assert!(error.contains("must name the column `id`"), "{error}");
+                }
+            }
+            let text = "INSERT INTO people (id, email, visits) VALUES ($1, $2, $3) \
+                        ON CONFLICT (email) DO UPDATE SET visits = EXCLUDED.visits";
+            let values = || {
+                vec![
+                    ParamValue::Int64(second[0]),
+                    ParamValue::Text("a@x".into()),
+                    ParamValue::Int64(5),
+                ]
+            };
+            let registry = PreparedRegistry::new();
+            let prepared = registry.prepare(rt, text).unwrap().id;
+            for request in [
+                QueryRequest::sql(text, values()),
+                QueryRequest::prepared(prepared, values()),
+                QueryRequest::sql(
+                    format!("WITH one AS (SELECT 1 AS n) {}", upsert(second[0], "email")),
+                    Vec::new(),
+                ),
+            ] {
+                let error = QueryRequestExecutor::new(rt, &registry)
+                    .execute(request)
+                    .expect_err("refused")
+                    .to_string();
+                assert!(error.contains("must name the column `id`"), "{error}");
+            }
+            exec_sql(
+                rt,
+                &format!(
+                    "WITH one AS ({} RETURNING id) SELECT id FROM one",
+                    upsert(second[0], "email")
+                ),
+            )
+            .expect_err("inside WITH");
+
+            exec_sql(rt, "BEGIN").unwrap();
+            exec_sql(rt, &upsert(second[0], "email")).expect_err("inside BEGIN");
+            exec_sql(rt, "COMMIT").expect_err("the transaction is over");
+            exec_sql(rt, "ROLLBACK").unwrap();
+        }
+        until_equal(&[(first[0], 1)]);
+
+        // By the column that places the rows, from every server.
+        for rt in &runtimes {
+            exec_sql(rt, &upsert(first[0], "id")).unwrap();
+        }
+        until_equal(&[(first[0], 5)]);
+        // `DO NOTHING` is as before.
+        exec_sql(
+            &runtimes[2],
+            &format!(
+                "INSERT INTO people (id, email, visits) VALUES ({}, 'b@x', 2) \
+                 ON CONFLICT (email) DO NOTHING",
+                second[0]
+            ),
+        )
+        .unwrap();
+        let mut expected = vec![(first[0], 5), (second[0], 2)];
+        expected.sort();
+        until_equal(&expected);
+    })
+    .await
+    .unwrap();
+    for node in nodes {
+        node.kill();
     }
 }
 

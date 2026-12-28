@@ -103,6 +103,8 @@ pub struct OperationContext {
     /// Optional tenant override. `None` falls back to the
     /// connection's default tenant.
     pub tenant: Option<String>,
+    /// The log of the connection. `None` for a request without one of its own.
+    pub(crate) log: Option<std::sync::Arc<crate::telemetry::span::ConnectionLog>>,
 }
 
 /// Transport-neutral inputs collected at any request boundary.
@@ -114,6 +116,7 @@ pub struct OperationContextInput {
     pub write_consent: Option<WriteConsent>,
     pub connection_id: Option<u64>,
     pub xid: Option<Xid>,
+    pub(crate) log: Option<std::sync::Arc<crate::telemetry::span::ConnectionLog>>,
 }
 
 /// Canonical request-context factory shared by HTTP, gRPC, MCP, stdio, and
@@ -140,6 +143,7 @@ impl OperationContextFactory {
             request_id,
             write_consent: input.write_consent,
             tenant: input.tenant,
+            log: input.log,
         }
     }
 }
@@ -157,6 +161,7 @@ impl OperationContext {
             request_id: mint_request_id(),
             write_consent: None,
             tenant: None,
+            log: None,
         }
     }
 
@@ -171,6 +176,7 @@ impl OperationContext {
             request_id: request_id.into(),
             write_consent: None,
             tenant: None,
+            log: None,
         }
     }
 
@@ -187,6 +193,7 @@ impl OperationContext {
             request_id: request_id.into(),
             write_consent: Some(consent),
             tenant: None,
+            log: None,
         }
     }
 
@@ -290,6 +297,7 @@ mod tests {
             write_consent: None,
             connection_id: Some(42),
             xid: Some(7),
+            log: None,
         });
 
         assert_eq!(ctx.request_id, "request-transport");

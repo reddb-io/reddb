@@ -8597,6 +8597,42 @@ impl LiveClusterCoordinator {
         })
     }
 
+    /// Why an `INSERT ... ON CONFLICT (column) DO UPDATE` can't run here, if it
+    /// can't. The new row decides which server runs the statement. The row that
+    /// it collides with can belong to another server, unless both have the same
+    /// value in the column that places the rows (B-1202).
+    fn refused_upsert(&self, expr: Option<&QueryExpr>) -> Option<String> {
+        let Some(QueryExpr::Insert(insert)) = expr else {
+            return None;
+        };
+        let clause = insert.on_conflict.as_ref()?;
+        if !matches!(
+            clause.action,
+            reddb_rql::ast::OnConflictAction::DoUpdate { .. }
+        ) || is_system_collection(&insert.table)
+        {
+            return None;
+        }
+        let members = self.peers.read().values().filter(|p| !p.is_witness).count();
+        if members < 2 {
+            return None;
+        }
+        let placing = match self.shard_column_for(&insert.table) {
+            column if column == DOCUMENT_SHARD_COLUMN => "id".to_string(),
+            column => column,
+        };
+        if clause.target.iter().flatten().any(|column| {
+            let column = column.strip_prefix("body.").unwrap_or(column);
+            column.eq_ignore_ascii_case(&placing)
+        }) {
+            return None;
+        }
+        Some(format!(
+            "unsupported in a cluster: ON CONFLICT ... DO UPDATE on `{}` must name the column `{placing}`, because its value decides which server keeps a row. The row to update can be on another server. Read the row first, then UPDATE it by `{placing}`",
+            insert.table
+        ))
+    }
+
     fn route_query_with_expr(
         self: &Arc<Self>,
         sql: &str,
@@ -8626,6 +8662,10 @@ impl LiveClusterCoordinator {
             |coll| self.shard_column_for(coll),
             |coll| self.time_bucket_ns_for(coll),
         );
+        let classified = match self.refused_upsert(parsed_expr.as_ref()) {
+            Some(reason) => ClusterStatement::Unsupported(reason),
+            None => classified,
+        };
 
         // B-85 abort-only session fence: once an explicit cluster transaction
         // fails a write or replication step, reject EVERY subsequent statement
@@ -10750,6 +10790,15 @@ impl LiveClusterCoordinator {
         let reply = match forward_result {
             Ok(outcome) => match outcome.into_response()? {
                 Ok(reply) => reply,
+                // Only a write that reached the owner may have been stored.
+                Err(ForwardQueryError::TooLarge { message, sent })
+                    if !sent || read_until.is_some() =>
+                {
+                    return Err(RedDBError::Query(message));
+                }
+                Err(ForwardQueryError::TooLarge { .. }) => {
+                    return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
+                }
                 Err(ForwardQueryError::Connect(_))
                     if self.supervisor.inventory_id().is_some() && read_until.is_none() =>
                 {
@@ -11342,8 +11391,8 @@ impl LiveClusterCoordinator {
                 };
                 self.record_bloom_shadow_leg_outcome(coll_name, eq_col, proposal, has_hit);
             }
-            if let (Some(tq), Some(plan)) = (&parsed_tq, &leg_plan) {
-                truncate_scatter_leg_to_topk(&mut result, tq, Some(plan), limit);
+            if let Some(tq) = &parsed_tq {
+                truncate_scatter_leg_to_topk(&mut result, tq, leg_plan.as_ref(), limit);
             }
             Ok(result)
         };
@@ -11512,7 +11561,7 @@ impl LiveClusterCoordinator {
                                 ..Default::default()
                             };
                             snap_owned.apply_to(&mut fwd_req);
-                            let rpc = coord.supervisor.send_forward_query_rpc(
+                            let rpc = coord.supervisor.forward_query_with_stage(
                                 &peer.grpc_addr,
                                 fwd_req,
                                 timeout,
@@ -11538,7 +11587,14 @@ impl LiveClusterCoordinator {
                             };
                             let reply = match reply {
                                 Ok(reply) => reply,
-                                Err(err) => {
+                                // The owner lives. A new one would answer the same.
+                                Err(ForwardQueryError::TooLarge { message, .. }) => {
+                                    return Err(RedDBError::Query(message));
+                                }
+                                Err(
+                                    ForwardQueryError::Connect(err)
+                                    | ForwardQueryError::Dispatched(err),
+                                ) => {
                                     if coord.cluster_bloom_shadow_mode()
                                         == ClusterBloomShadowMode::Shadow
                                     {
@@ -13479,8 +13535,8 @@ impl LiveClusterCoordinator {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
         self.check_read_generation(coll_name, generation)?;
-        if let (Some(tq), Some(plan)) = (&parsed_tq, &leg_plan) {
-            truncate_scatter_leg_to_topk(&mut result, tq, Some(plan), tq.limit);
+        if let Some(tq) = &parsed_tq {
+            truncate_scatter_leg_to_topk(&mut result, tq, leg_plan.as_ref(), tq.limit);
         }
         Ok(result)
     }
@@ -22494,7 +22550,6 @@ fn record_get_ci<'a>(rec: &'a UnifiedRecord, col: &str) -> Option<&'a Value> {
     None
 }
 
-/// Only plain, fully planned ORDER BY reads can discard candidates locally.
 /// The coordinator still applies OFFSET once, after merging all legs.
 fn scatter_leg_topk_budget(
     tq: &TableQuery,
@@ -22502,8 +22557,7 @@ fn scatter_leg_topk_budget(
     limit: Option<u64>,
 ) -> Option<usize> {
     let keep = tq.offset.unwrap_or(0).checked_add(limit?)?;
-    if tq.order_by.is_empty()
-        || sort_plan?.keys.len() != tq.order_by.len()
+    if (!tq.order_by.is_empty() && sort_plan?.keys.len() != tq.order_by.len())
         || tq.limit_param.is_some()
         || tq.offset_param.is_some()
         || tq.distinct
@@ -39709,6 +39763,33 @@ mod tests {
                 let mirrored_id = local_mirror_id_on_n1.expect("key mirrored on n1");
                 let owned_id = local_owned_id_on_n1.expect("key owned by n1");
 
+                let local_cuts: Vec<_> = coords_bg[0]
+                    .catalog
+                    .read()
+                    .ranges_for(&coll)
+                    .filter(|range| range.role_of(&coords_bg[0].local_identity) == RangeRole::Replica)
+                    .map(LegRangeCut::from_range)
+                    .collect();
+                let mirror_rows = |sql: &str| {
+                    coords_bg[0]
+                        .execute_local_mirror_leg(
+                            &coll,
+                            &local_cuts,
+                            sql,
+                            &[],
+                            Some(parse_multi(sql).expect("parse mirror query")),
+                            false,
+                            false,
+                            ClusterReadPreference::MirrorOnly,
+                        )
+                        .expect("read local mirrors")
+                        .result
+                        .records
+                        .len()
+                };
+                assert!(mirror_rows("SELECT id FROM b118b_items") > 2);
+                assert_eq!(mirror_rows("SELECT id FROM b118b_items LIMIT 1 OFFSET 1"), 2);
+
                 // 2. Single-key MirrorOnly read on local mirror -> ZERO owner hops!
                 let local_before = coords_bg[0].local_handled_total();
                 let fwd_before = coords_bg[0].forwarded_requests_total();
@@ -40529,9 +40610,15 @@ mod tests {
         // The parser currently only supports FETCH ... ONLY.
         assert!(parse_multi("SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES").is_err());
 
+        let any = parse_tq("SELECT id FROM t WHERE score > 3 LIMIT 5 OFFSET 7");
+        assert_eq!(scatter_leg_topk_budget(&any, None, any.limit), Some(12));
+
         // Set operations and windowed or grouped queries cannot be truncated locally.
         for bad_sql in [
-            "SELECT id FROM t LIMIT 5",
+            "SELECT DISTINCT score FROM t LIMIT 5",
+            "SELECT COUNT(*) FROM t LIMIT 5",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY score) AS rn FROM t LIMIT 5",
+            "SELECT id FROM t",
             "SELECT DISTINCT score FROM t ORDER BY score DESC LIMIT 5",
             "SELECT DISTINCT ON (score) score FROM t ORDER BY score LIMIT 5",
             "SELECT grp, COUNT(*) FROM t GROUP BY grp HAVING COUNT(*) > 1 ORDER BY grp LIMIT 5",

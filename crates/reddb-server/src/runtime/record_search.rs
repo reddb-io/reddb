@@ -141,6 +141,24 @@ pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str
     }
 }
 
+pub(super) fn record_document_scan(db: &RedDB, table: &str, materialized: usize, rejected: usize) {
+    use reddb_engine::storage::scan_metrics::{self, DocumentScan};
+
+    if scan_metrics::active()
+        && db.collection_contract_arc(table).is_some_and(|contract| {
+            contract.declared_model == crate::catalog::CollectionModel::Document
+        })
+    {
+        scan_metrics::record_document_scan(DocumentScan {
+            borrowed: false,
+            scanned: materialized as u64 + rejected as u64,
+            materialized: materialized as u64,
+            fully_decoded: None,
+            rejected_before_materialization: rejected as u64,
+        });
+    }
+}
+
 #[inline(never)]
 pub(super) fn scan_runtime_table_source_records(
     db: &RedDB,
@@ -234,6 +252,7 @@ pub(super) fn scan_runtime_table_source_records_limited(
         if let Some(err) = cancel_err.lock().take() {
             return Err(err);
         }
+        record_document_scan(db, table, records.len(), 0);
         return Ok(records);
     }
 
@@ -243,12 +262,14 @@ pub(super) fn scan_runtime_table_source_records_limited(
     // while giving streaming consumers an O(chunk) resident set. The
     // limited path above keeps its early-stop loop so `SELECT * … LIMIT N`
     // still stops scanning as soon as it has N rows.
-    stream_runtime_table_source_scan(
+    let records = stream_runtime_table_source_scan(
         db,
         table,
         crate::runtime::query_exec::DEFAULT_HIGH_WATER_MARK,
     )?
-    .collect_records()
+    .collect_records()?;
+    record_document_scan(db, table, records.len(), 0);
+    Ok(records)
 }
 
 /// Materialize only the requested visible window. Skipped rows are visited in
@@ -296,6 +317,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
     let schema = manager.column_schema();
     let stored = StoredRows::of(db, table);
     let mut remaining_offset = offset;
+    let mut materialized = 0;
     crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
         |entity| {
@@ -308,6 +330,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
             {
                 crate::runtime::masking::mask_record_in_place(table, &mut record);
                 set_source_collection(&mut record, table);
+                materialized += 1;
                 if !matches(&record)? {
                     return Ok(true);
                 }
@@ -323,6 +346,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
             Ok(true)
         },
     )?;
+    record_document_scan(db, table, materialized, 0);
     Ok(records)
 }
 

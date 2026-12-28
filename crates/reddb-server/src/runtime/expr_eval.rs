@@ -373,6 +373,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                     crate::RedDBError::Query(message.into())
                 });
         }
+        if matches!(name, "TIME_BUCKET_GAPFILL" | "LOCF" | "INTERPOLATE") {
+            return Err(crate::RedDBError::Query(format!(
+                "{name} requires a grouped time_bucket_gapfill projection"
+            )));
+        }
         if name == "CRON_OCCURRENCES" {
             return Err(crate::RedDBError::Query(
                 "cron_occurrences requires a top-level SELECT projection".into(),
@@ -1462,6 +1467,32 @@ pub(super) fn aggregate_from_args(
     .map(Some)
 }
 
+fn can_publish_ca_lookback(db: &RedDB, source: &str) -> bool {
+    use super::execution_context as context;
+
+    let (Some(runtime), Some(view)) = (
+        db.runtime.get().and_then(|owner| owner.upgrade()),
+        context::capture_current_snapshot(),
+    ) else {
+        return false;
+    };
+    if runtime.current_xid().is_some()
+        || !view.own_xids.is_empty()
+        || view.requires_index_fallback
+        || view.branch.is_some()
+        || view.serializable_reader.is_some()
+        || context::current_tenant().is_some()
+        || context::has_scope_override_active()
+        || runtime.is_rls_enabled(source)
+        || runtime.has_active_masking_for(source)
+        || !std::sync::Arc::ptr_eq(&view.manager, &runtime.snapshot_manager())
+    {
+        return false;
+    }
+    let latest = view.manager.fresh_read_snapshot();
+    view.snapshot.xid == latest.xid && view.snapshot.in_progress == latest.in_progress
+}
+
 fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
     use crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSpec;
 
@@ -1528,6 +1559,18 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                     _ => None,
                 }
             };
+            let lookback_ns = match args {
+                [_, Value::Text(duration)] | [_, _, Value::Text(duration)] => {
+                    if args.len() == 3 && args.get(1).and_then(parse_ts_arg).is_none() {
+                        return Some(Value::Null);
+                    }
+                    match reddb_types::duration::parse_duration_ns(duration) {
+                        Some(ns) if ns > 0 => ns,
+                        _ => return Some(Value::Null),
+                    }
+                }
+                _ => 0,
+            };
             let store = db.store();
             let read_limit = 16 * 1024 * 1024usize;
             let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
@@ -1588,7 +1631,7 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 Ok(out)
             };
 
-            if args.len() >= 3 {
+            if args.len() >= 3 && lookback_ns == 0 {
                 let Some(start_ns) = args.get(1).and_then(parse_ts_arg) else {
                     return Some(Value::Null);
                 };
@@ -1643,19 +1686,21 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                         }
                         Ok(min_ts)
                     };
-                match engine.try_refresh_with_spec_bootstrap(
+                match engine.try_refresh_with_lookback(
                     &ca_name,
                     now_ns,
+                    lookback_ns,
                     Some(earliest_ts_probe),
                     scan_source,
+                    |spec| can_publish_ca_lookback(db, &spec.source),
                 ) {
-                    Ok(absorbed) => {
+                    Ok(Some(absorbed)) => {
                         if let Some(rt) = db.runtime.get().and_then(|w| w.upgrade()) {
                             rt.invalidate_result_cache();
                         }
                         Some(Value::Integer(absorbed as i64))
                     }
-                    Err(()) => Some(Value::Null),
+                    Ok(None) | Err(()) => Some(Value::Null),
                 }
             }
         }
@@ -2467,6 +2512,57 @@ mod tests {
         assert_eq!(res.records.len(), 1, "expected 1 row for `{sql}`");
         let col = &res.columns[0];
         res.records[0].get(col).cloned().unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn ca_lookback_refuses_a_stale_statement_or_tenant_scope() {
+        use crate::runtime::execution_context::SessionTenantGuard;
+        use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
+
+        let rt =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        for sql in [
+            "CREATE TABLE readings (ts BIGINT, val FLOAT)",
+            "INSERT INTO readings (ts, val) VALUES (1000000000, 1.0)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        assert_eq!(
+            single_scalar(
+                &rt,
+                "SELECT CA_REGISTER('total', 'readings', '1m', 's', 'sum', 'val')"
+            ),
+            Value::Boolean(true)
+        );
+        let refresh = "SELECT CA_REFRESH('total', 60000000000, '1m')";
+        let stale =
+            StatementExecutionFrame::build(&rt, StatementIdentity::Text(refresh)).expect("frame");
+        rt.execute_query("INSERT INTO readings (ts, val) VALUES (2000000000, 2.0)")
+            .expect("committed sample");
+        assert_eq!(single_scalar(&rt, refresh), Value::Integer(2));
+        let state = single_scalar(&rt, "SELECT CA_STATE('total')");
+        {
+            let _guards = stale.install(&rt);
+            let expr = reddb_rql::parser::parse(refresh).expect("refresh").query;
+            let result = rt.execute_query_expr(expr).expect("nested refresh").result;
+            assert_eq!(result.records.len(), 1);
+            assert_eq!(
+                result.records[0]
+                    .get(&result.columns[0])
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                Value::Null
+            );
+        }
+        {
+            let _tenant = SessionTenantGuard::install(Some("tenant_a".into()));
+            assert_eq!(single_scalar(&rt, refresh), Value::Null);
+        }
+        assert_eq!(single_scalar(&rt, "SELECT CA_STATE('total')"), state);
+        assert_eq!(
+            single_scalar(&rt, "SELECT CA_QUERY('total', 0, 's')"),
+            Value::Float(3.0)
+        );
     }
 
     #[test]

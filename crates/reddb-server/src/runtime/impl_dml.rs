@@ -57,16 +57,12 @@ use super::impl_dml_update_target::*;
 // through `self`, so no glob import is needed here. The SQL TTL free functions
 // are re-exported so both the execution paths below and
 // `impl_dml_support`'s `use super::impl_dml::{...}` keep resolving unchanged.
+use super::identity_columns::{identity_columns, SqlIdentityRange};
 pub(super) use super::impl_dml_ttl::{canonicalize_sql_ttl_metadata, resolve_sql_ttl_metadata_key};
 
 pub(super) const UPDATE_APPLY_CHUNK_SIZE: usize = 2048;
 pub(super) const TREE_CHILD_EDGE_LABEL: &str = "TREE_CHILD";
 pub(super) const TREE_METADATA_PREFIX: &str = "red.tree.";
-
-struct SqlIdentityRange {
-    column: String,
-    first: i64,
-}
 
 #[derive(Clone)]
 pub(super) struct CompiledUpdateAssignment {
@@ -607,14 +603,8 @@ impl RedDBRuntime {
         let Some(contract) = self.db().collection_contract_arc(&query.table) else {
             return Ok(Vec::new());
         };
-        let Some(table) = &contract.table_def else {
-            return Ok(Vec::new());
-        };
         let mut generated = Vec::new();
-        for column in &table.columns {
-            let Some(generation) = column.metadata.get("identity_generation") else {
-                continue;
-            };
+        for (column, generation) in identity_columns(&contract) {
             if query.columns.contains(&column.name) {
                 if generation == "ALWAYS" && !self.importing_dump(&query.table) {
                     return Err(RedDBError::Query(format!(
@@ -626,65 +616,17 @@ impl RedDBRuntime {
                 generated.push(column);
             }
         }
-        if generated.is_empty() {
-            return Ok(Vec::new());
-        }
         let row_count = if query.value_exprs.is_empty() {
             query.values.len()
         } else {
             query.value_exprs.len()
         };
-        if row_count == 0 {
+        if generated.is_empty() || row_count == 0 {
             return Ok(Vec::new());
         }
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_column_policy(query)?;
-        if UnifiedStore::deferred_store_wal_capture_active() {
-            return Err(RedDBError::InvalidOperation(
-                "cannot allocate a SQL identity inside an active store publication".into(),
-            ));
-        }
-        let row_count = i64::try_from(row_count).map_err(|_| {
-            RedDBError::Query("identity batch exceeds the sequence capacity".into())
-        })?;
-        let store = self.db().store();
-        let _publication = store.vault_publication_lock.lock();
-        let mut ranges = Vec::with_capacity(generated.len());
-        for column in generated {
-            let sequence = column.metadata.get("identity_sequence").ok_or_else(|| {
-                RedDBError::Internal("identity column is missing its sequence metadata".into())
-            })?;
-            let key = format!("sql.identity.{sequence}");
-            let previous = match store.try_get_storage_metadata(&key)? {
-                None => 0,
-                Some(Value::Text(value)) => value
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|&value| value > 0)
-                    .ok_or_else(|| RedDBError::Internal("invalid SQL identity counter".into()))?,
-                _ => return Err(RedDBError::Internal("invalid SQL identity counter".into())),
-            };
-            let maximum = match column.metadata.get("ddl_data_type").map(String::as_str) {
-                Some("SMALLINT" | "INT2") => i64::from(i16::MAX),
-                _ if column.data_type == reddb_types::DataType::BigInt => i64::MAX,
-                _ => i64::from(i32::MAX),
-            };
-            let last = previous
-                .checked_add(row_count)
-                .filter(|&last| last <= maximum)
-                .ok_or_else(|| {
-                    RedDBError::Query(format!(
-                        "identity sequence for '{}' is exhausted",
-                        column.name
-                    ))
-                })?;
-            store.publish_sql_identity_current(&key, last)?;
-            ranges.push(SqlIdentityRange {
-                column: column.name.clone(),
-                first: previous + 1,
-            });
-        }
-        Ok(ranges)
+        self.allocate_identity_ranges(&query.table, &generated, row_count)
     }
 
     pub(super) fn has_multiple_insert_rows(query: &InsertQuery) -> bool {
@@ -2335,6 +2277,9 @@ impl RedDBRuntime {
                     tests::after_batch_insert(inserted_count);
                 }
             } else {
+                let mut batch_tags = (matches!(query.entity_type, InsertEntityType::Row)
+                    && effective_rows.len() > 1)
+                    .then(super::impl_timeseries::TimeseriesInsertBatch::default);
                 for row_values in &effective_rows {
                     if row_values.len() != query.columns.len() {
                         return Err(RedDBError::Query(format!(
@@ -2365,7 +2310,12 @@ impl RedDBRuntime {
                                 query.expires_at_ms,
                                 &query.with_metadata,
                             );
-                            self.insert_timeseries_point(&query.table, fields, metadata)?;
+                            self.insert_timeseries_point_in_batch(
+                                &query.table,
+                                fields,
+                                metadata,
+                                batch_tags.as_mut(),
+                            )?;
                             #[cfg(test)]
                             tests::after_batch_insert(inserted_count + 1);
                         }
@@ -2933,14 +2883,24 @@ impl RedDBRuntime {
         fields: Vec<(String, Value)>,
         metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<EntityId> {
+        self.insert_timeseries_point_in_batch(collection, fields, metadata, None)
+    }
+
+    fn insert_timeseries_point_in_batch(
+        &self,
+        collection: &str,
+        fields: Vec<(String, Value)>,
+        metadata: Vec<(String, MetadataValue)>,
+        batch: Option<&mut super::impl_timeseries::TimeseriesInsertBatch>,
+    ) -> RedDBResult<EntityId> {
         if self.vcs_is_versioned(collection)? {
             let store = self.db().store();
             let _publication = store.vault_publication_lock.lock();
             self.with_versioned_graph_insert(|| {
-                self.insert_timeseries_point_inner(collection, fields, metadata)
+                self.insert_timeseries_point_inner(collection, fields, metadata, batch)
             })
         } else {
-            self.insert_timeseries_point_inner(collection, fields, metadata)
+            self.insert_timeseries_point_inner(collection, fields, metadata, batch)
         }
     }
 
@@ -2949,6 +2909,7 @@ impl RedDBRuntime {
         collection: &str,
         mut fields: Vec<(String, Value)>,
         mut metadata: Vec<(String, MetadataValue)>,
+        batch: Option<&mut super::impl_timeseries::TimeseriesInsertBatch>,
     ) -> RedDBResult<EntityId> {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         crate::runtime::mutation::enforce_tenant_fields(self, collection, &mut fields)?;
@@ -3000,15 +2961,25 @@ impl RedDBRuntime {
         let value = find_timeseries_value(&columns, &values, &metric)?.unwrap_or(1.0);
         let timestamp_ns =
             find_timeseries_timestamp_ns(&columns, &values)?.unwrap_or_else(current_unix_ns);
-        let mut tags = find_timeseries_tags(&columns, &values)?;
-        if let Some(ref name) = event_name_opt {
-            tags.entry("event_name".to_string())
-                .or_insert_with(|| name.clone());
-        }
-        if let Some(ref payload) = payload_opt {
-            tags.entry("payload".to_string())
-                .or_insert_with(|| payload.clone());
-        }
+        let prepared = match batch {
+            Some(batch) if event_name_opt.is_none() && payload_opt.is_none() => {
+                batch.prepare(fields)?
+            }
+            _ => None,
+        };
+        let mut row_tags;
+        let (tags, key) = if let Some(prepared) = prepared {
+            (&prepared.tags, Some(&mut prepared.key))
+        } else {
+            row_tags = find_timeseries_tags(&columns, &values)?;
+            if let Some(name) = event_name_opt {
+                row_tags.entry("event_name".to_string()).or_insert(name);
+            }
+            if let Some(payload) = payload_opt {
+                row_tags.entry("payload".to_string()).or_insert(payload);
+            }
+            (&row_tags, None)
+        };
         let fields = extract_remaining_properties(
             &columns,
             &values,
@@ -3025,7 +2996,7 @@ impl RedDBRuntime {
         );
         let mut index_fields = fields.clone();
         let growth = crate::runtime::memory_admission::estimate_timeseries_point_growth(
-            &metric, &tags, &fields,
+            &metric, tags, &fields,
         );
         self.check_memory_line(collection, growth)?;
         let _segment_reservation = self.admit_non_evictable_growth(
@@ -3064,11 +3035,12 @@ impl RedDBRuntime {
                 ),
             )?)
         };
-        let series_id = super::impl_timeseries::intern_timeseries_series(
+        let series_id = super::impl_timeseries::intern_timeseries_insert(
             self.inner.db.snapshot().store().as_ref(),
             collection,
             &metric,
-            &tags,
+            tags,
+            key,
         )?;
 
         let mut entity = UnifiedEntity::new(

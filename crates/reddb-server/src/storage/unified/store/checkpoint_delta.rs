@@ -2979,6 +2979,9 @@ impl UnifiedStore {
         collection: &str,
         manager: &SegmentManager,
         changed: &[EntityId],
+        excluded: &std::collections::HashSet<u64>,
+        pending: &std::collections::HashSet<EntityId>,
+        has_deferred: bool,
     ) -> Option<&'static str> {
         let indexes = self
             .key_indices
@@ -2995,6 +2998,28 @@ impl UnifiedStore {
             .is_some_and(|tree| tree.has_page_proofs() && tree.root_page_id() != 0)
         {
             return Some("no published tree to apply a delta to");
+        }
+        let points = changed.iter().find_map(|&id| {
+            manager.get_with(id, |entity| {
+                matches!(&entity.data, EntityData::TimeSeries(_))
+            })
+        });
+        if points == Some(true) {
+            let max = manager
+                .backing_source()
+                .and_then(|base| base.max_entity_id())
+                .map(|id| id.raw());
+            if has_deferred
+                || manager.backing_removed_count() != 0
+                || changed.iter().any(|&id| {
+                    pending.contains(&id)
+                        || manager.get_with(id, |entity| {
+                            super::checkpoint_cold_append::can_append_point(entity, max, excluded)
+                        }) != Some(true)
+                })
+            {
+                return Some("point changes are not an append above the published IDs");
+            }
         }
         // Most deltas have a proof for every resident row. Only consult MVCC
         // after a miss, without nesting its lock under a WAL or segment lock.
@@ -3608,6 +3633,7 @@ impl UnifiedStore {
         let mut verified_bytes = 0_usize;
         let mut upserts = Vec::with_capacity(ids.len());
         let mut inserts_only = true;
+        let mut appended_points = 0;
         // Record only the validated physical writes. Cold deletes are applied
         // by the caller and may not appear in the segment journal.
         let mut changes = tree.sealed_primary_image().map(|before| PrimaryChanges {
@@ -3697,6 +3723,9 @@ impl UnifiedStore {
             );
             let mut defer = false;
             let row = manager.get_with(id, |entity| {
+                if matches!(&entity.data, EntityData::TimeSeries(_)) {
+                    appended_points += 1;
+                }
                 if current.pending_vault.contains(&id)
                     || current.excluded_xids.contains(&entity.xmin)
                 {
@@ -3824,6 +3853,17 @@ impl UnifiedStore {
             upserts.push((id, source));
         }
         drop(published);
+        let append_points = appended_points != 0;
+        if append_points
+            && (appended_points != ids.len()
+                || upserts.len() != ids.len()
+                || !inserts_only
+                || !deferred.is_empty()
+                || !logged_removals.is_empty()
+                || !base_max_id.is_some_and(|max| ids.first().is_some_and(|id| id.raw() > max)))
+        {
+            return declined("points must append above the published IDs");
+        }
         if manager.checkpoint_revisions() != current.segments {
             return declined("rows changed while the checkpoint read them");
         }
@@ -3872,6 +3912,17 @@ impl UnifiedStore {
                 reads.set(Some(before + work.logical_page_reads));
                 result
             })
+        };
+        let apply = |items: &mut [(Vec<u8>, Vec<u8>)]| -> Result<(), StoreError> {
+            if append_points {
+                let capabilities = reddb_engine::storage::metadata_codec::pack_checkpoint_records(
+                    items,
+                    self.format_version(),
+                    None,
+                )?;
+                self.fence_required_capabilities(capabilities)?;
+            }
+            apply(items)
         };
         let apply_preencoded_raw = |items: &[(Vec<u8>, Vec<u8>)],
                                     proofs: &[(u32, [u8; 32])],
@@ -3925,7 +3976,12 @@ impl UnifiedStore {
             };
         #[cfg(not(test))]
         let apply_preencoded = apply_preencoded_raw;
-        let (batch_rows_cap, batch_bytes_cap) = if verified_budget >= 8 * 1024 * 1024 {
+        let (batch_rows_cap, batch_bytes_cap) = if append_points {
+            (
+                super::impl_pages::CHECKPOINT_BATCH_ROWS,
+                super::impl_pages::CHECKPOINT_BATCH_BYTES,
+            )
+        } else if verified_budget >= 8 * 1024 * 1024 {
             (
                 crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
                 8 * 1024 * 1024,
@@ -3945,7 +4001,7 @@ impl UnifiedStore {
             } = source
             {
                 if !batch.is_empty() {
-                    apply(&batch)?;
+                    apply(&mut batch)?;
                     batch.clear();
                     batch_bytes = 0;
                 }
@@ -3998,7 +4054,7 @@ impl UnifiedStore {
                 && (batch_bytes.saturating_add(bytes) > batch_bytes_cap
                     || batch.len() >= batch_rows_cap)
             {
-                apply(&batch)?;
+                apply(&mut batch)?;
                 batch.clear();
                 batch_bytes = 0;
             }
@@ -4013,7 +4069,7 @@ impl UnifiedStore {
             )?;
         }
         if !batch.is_empty() {
-            apply(&batch)?;
+            apply(&mut batch)?;
         }
         drop(wal_reader);
         drop(retained);

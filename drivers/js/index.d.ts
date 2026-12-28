@@ -481,6 +481,44 @@ export class TypedQueryBuilder<T extends Record<string, unknown> = Record<string
   run(): Promise<T[]>
 }
 
+export interface TimeSeriesSample {
+  metric: string
+  value: number
+  tags?: Record<string, string>
+  timestamp: number | bigint
+}
+
+export interface TimeSeriesPoint {
+  metric: string
+  value: number
+  tags: Record<string, unknown>
+  timestamp: bigint
+}
+
+export interface TimeSeriesFilter {
+  metric?: string
+  tags?: Record<string, string>
+}
+
+export interface TimeSeriesRange extends TimeSeriesFilter {
+  from: number | bigint
+  to: number | bigint
+}
+
+export class TimeSeriesClient {
+  constructor(db: RedDB)
+  write(collection: string, samples: readonly TimeSeriesSample[]): Promise<{ affected: number }>
+  range(collection: string, options: TimeSeriesRange & { limit?: number }): Promise<TimeSeriesPoint[]>
+  latest(
+    collection: string,
+    options?: (TimeSeriesFilter & { from?: never; to?: never }) | TimeSeriesRange,
+  ): Promise<TimeSeriesPoint | null>
+  stream(
+    collection: string,
+    options: TimeSeriesRange & { batchSize?: number },
+  ): AsyncGenerator<TimeSeriesPoint, void>
+}
+
 export class ConfigClient {
   put(
     key: string,
@@ -534,6 +572,7 @@ export class RedDB {
   /** Spec-canonical plural alias for `queue` (spec §6). */
   readonly queues: QueueClient & ((queue: string) => ScopedQueueClient)
   readonly documents: DocumentClient
+  readonly timeseries: TimeSeriesClient
   readonly kv: KvClient & ((collection?: string) => KvClient)
   readonly config: (collection?: string) => ConfigClient
   readonly vault: (collection?: string) => VaultClient

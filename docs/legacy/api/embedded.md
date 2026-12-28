@@ -292,7 +292,7 @@ RedDB stamps the following fields on spans it creates:
 
 | Span | Fields |
 |------|--------|
-| `query` | `conn_id`, `tenant`, `query_len` |
+| `query` | `conn_id`, `tenant` |
 | `conn` | `transport`, `peer` |
 | `listener` | `transport`, `bind` |
 

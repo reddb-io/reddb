@@ -480,6 +480,8 @@ pub struct UnifiedStore {
     /// on the existing-series fast path.
     pub(crate) timeseries_series_cache:
         parking_lot::RwLock<Option<crate::runtime::TimeseriesSeriesCache>>,
+    pub(crate) timeseries_tag_cache:
+        parking_lot::RwLock<Option<crate::runtime::TimeseriesTagCache>>,
     /// The immediately previous published trees and any older reader-pinned
     /// trees. Root identities are persisted with the paged catalog.
     retired_btrees: parking_lot::Mutex<Vec<RetiredBTree>>,

@@ -90,8 +90,8 @@ struct PromSelector {
 enum PromExpression {
     Scalar(f64),
     Selector(PromSelector),
-    CounterFunction {
-        function: PromCounterFunction,
+    RangeFunction {
+        function: PromRangeFunction,
         selector: PromSelector,
         window_ns: u64,
     },
@@ -112,10 +112,11 @@ enum PromExpression {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum PromCounterFunction {
+enum PromRangeFunction {
     Rate,
     IRate,
     Increase,
+    OverTime(PromAggregateOp),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -190,6 +191,8 @@ struct PromQueryRange {
     end_ns: u64,
     step_ns: u64,
 }
+
+const MAX_PROM_WINDOW_WORK: usize = 50_000_000;
 
 #[derive(Debug, Clone)]
 struct MetricsRequestScope {
@@ -550,21 +553,99 @@ impl RedDBServer {
         }
     }
 
+    fn prometheus_read_scope(
+        &self,
+        headers: &BTreeMap<String, String>,
+    ) -> RedDBResult<MetricsRequestScope> {
+        let (scope, caller) = self.metrics_request_scope(headers, "default")?;
+        let allowed = self.authorize_metrics_read(caller.as_ref(), &scope)?;
+        Ok(scope.with_allowed_collections(allowed))
+    }
+
+    pub(crate) fn handle_prometheus_labels(
+        &self,
+        headers: &BTreeMap<String, String>,
+        query: &BTreeMap<String, String>,
+        label: Option<&str>,
+    ) -> HttpResponse {
+        let scope = match self.prometheus_read_scope(headers) {
+            Ok(scope) => scope,
+            Err(err) => return prometheus_error_response(403, "forbidden", err.to_string()),
+        };
+        if label.is_some_and(|name| !valid_label_name(name)) {
+            return prometheus_error_response(400, "bad_data", "invalid label name");
+        }
+        let params = match PromLabelQuery::parse(query) {
+            Ok(params) => params,
+            Err(err) => return prometheus_error_response(400, "bad_data", err),
+        };
+        self.runtime
+            .record_metrics_tenant_activity(&scope.tenant, &scope.namespace, "labels");
+        const MAX_RESULTS: usize = 10_000;
+        let mut values = std::collections::BTreeSet::new();
+        for contract in self.runtime.db().collection_contracts() {
+            if contract.declared_model != CollectionModel::METRICS
+                || !scope.allows_collection(&contract.name)
+            {
+                continue;
+            }
+            let visit = |point: &crate::storage::TimeSeriesData| {
+                if values.len() > MAX_RESULTS
+                    || !(params.start..=params.end).contains(&point.timestamp_ns)
+                    || !point_in_metrics_scope(point, &scope)
+                {
+                    return;
+                }
+                let mut labels = prometheus_labels_for_point(point);
+                if !params.selectors.is_empty()
+                    && !params.selectors.iter().any(|s| {
+                        (s.metric.is_empty() || s.metric == point.metric)
+                            && selector_matches(s, &labels)
+                    })
+                {
+                    return;
+                }
+                if let Some(name) = label {
+                    if let Some(value) = labels.remove(name) {
+                        values.insert(value);
+                    }
+                } else {
+                    values.extend(labels.into_keys());
+                }
+                while params.limit != 0 && values.len() > params.limit {
+                    values.pop_last();
+                }
+            };
+            if let Err(err) = for_each_visible_metrics_point(
+                &self.runtime,
+                &contract.name,
+                Some((params.start, params.end)),
+                visit,
+            ) {
+                return prometheus_query_error_response(err);
+            }
+            if values.len() > MAX_RESULTS {
+                return prometheus_error_response(
+                    422,
+                    "execution",
+                    "more than 10000 label results, narrow match[] or set a limit",
+                );
+            }
+        }
+        let data = JsonValue::Array(values.into_iter().map(JsonValue::String).collect());
+        json_response(200, crate::json!({"status": "success", "data": data}))
+    }
+
     pub(crate) fn handle_prometheus_query(
         &self,
         headers: &BTreeMap<String, String>,
         query: &BTreeMap<String, String>,
         body: Option<Vec<u8>>,
     ) -> HttpResponse {
-        let (scope, caller) = match self.metrics_request_scope(headers, "default") {
-            Ok(pair) => pair,
+        let scope = match self.prometheus_read_scope(headers) {
+            Ok(scope) => scope,
             Err(err) => return prometheus_error_response(403, "forbidden", err.to_string()),
         };
-        let allowed_collections = match self.authorize_metrics_read(caller.as_ref(), &scope) {
-            Ok(allowed) => allowed,
-            Err(err) => return prometheus_error_response(403, "forbidden", err.to_string()),
-        };
-        let scope = scope.with_allowed_collections(allowed_collections);
         self.runtime
             .record_metrics_tenant_activity(&scope.tenant, &scope.namespace, "query");
         let raw_query = match prometheus_query_param(query, body.as_deref()) {
@@ -597,15 +678,10 @@ impl RedDBServer {
         query: &BTreeMap<String, String>,
         body: Option<Vec<u8>>,
     ) -> HttpResponse {
-        let (scope, caller) = match self.metrics_request_scope(headers, "default") {
-            Ok(pair) => pair,
+        let scope = match self.prometheus_read_scope(headers) {
+            Ok(scope) => scope,
             Err(err) => return prometheus_error_response(403, "forbidden", err.to_string()),
         };
-        let allowed_collections = match self.authorize_metrics_read(caller.as_ref(), &scope) {
-            Ok(allowed) => allowed,
-            Err(err) => return prometheus_error_response(403, "forbidden", err.to_string()),
-        };
-        let scope = scope.with_allowed_collections(allowed_collections);
         self.runtime
             .record_metrics_tenant_activity(&scope.tenant, &scope.namespace, "query_range");
         let raw_query = match prometheus_required_param(query, body.as_deref(), "query") {
@@ -621,7 +697,8 @@ impl RedDBServer {
             Err(err) => return prometheus_error_response(400, "bad_data", err),
         };
 
-        match self.prometheus_eval_range(expression, range, &scope) {
+        let mut window_work_left = MAX_PROM_WINDOW_WORK;
+        match self.prometheus_eval_range(expression, range, &scope, &mut window_work_left) {
             Ok(PromRangeEval::Matrix(series)) => prometheus_matrix_response(series),
             Ok(PromRangeEval::Scalar(value)) => prometheus_scalar_response(value),
             Err(err) => prometheus_query_error_response(err),
@@ -961,12 +1038,12 @@ impl RedDBServer {
             PromExpression::Selector(selector) => self
                 .prometheus_instant_vector(selector, eval_time_ns, scope)
                 .map(PromInstantEval::Vector),
-            PromExpression::CounterFunction {
+            PromExpression::RangeFunction {
                 function,
                 selector,
                 window_ns,
             } => self
-                .prometheus_counter_function_vector(
+                .prometheus_range_function_vector(
                     function,
                     selector,
                     window_ns,
@@ -1010,24 +1087,32 @@ impl RedDBServer {
         expression: PromExpression,
         range: PromQueryRange,
         scope: &MetricsRequestScope,
+        window_work_left: &mut usize,
     ) -> RedDBResult<PromRangeEval> {
         match expression {
             PromExpression::Scalar(value) => Ok(PromRangeEval::Scalar(value)),
             PromExpression::Selector(selector) => self
                 .prometheus_range_matrix(selector, range, scope)
                 .map(PromRangeEval::Matrix),
-            PromExpression::CounterFunction {
+            PromExpression::RangeFunction {
                 function,
                 selector,
                 window_ns,
             } => self
-                .prometheus_counter_function_matrix(function, selector, window_ns, range, scope)
+                .prometheus_range_function_matrix(
+                    function,
+                    selector,
+                    window_ns,
+                    range,
+                    scope,
+                    window_work_left,
+                )
                 .map(PromRangeEval::Matrix),
             PromExpression::Aggregate {
                 op,
                 grouping,
                 expression,
-            } => match self.prometheus_eval_range(*expression, range, scope)? {
+            } => match self.prometheus_eval_range(*expression, range, scope, window_work_left)? {
                 PromRangeEval::Matrix(series) => Ok(PromRangeEval::Matrix(aggregate_matrix(
                     series, op, grouping,
                 ))),
@@ -1038,7 +1123,7 @@ impl RedDBServer {
             PromExpression::HistogramQuantile {
                 quantile,
                 expression,
-            } => match self.prometheus_eval_range(*expression, range, scope)? {
+            } => match self.prometheus_eval_range(*expression, range, scope, window_work_left)? {
                 PromRangeEval::Matrix(series) => Ok(PromRangeEval::Matrix(
                     histogram_quantile_matrix(quantile, series),
                 )),
@@ -1047,16 +1132,16 @@ impl RedDBServer {
                 )),
             },
             PromExpression::Arithmetic { op, left, right } => {
-                let left = self.prometheus_eval_range(*left, range, scope)?;
-                let right = self.prometheus_eval_range(*right, range, scope)?;
+                let left = self.prometheus_eval_range(*left, range, scope, window_work_left)?;
+                let right = self.prometheus_eval_range(*right, range, scope, window_work_left)?;
                 apply_range_arithmetic(left, right, op)
             }
         }
     }
 
-    fn prometheus_counter_function_vector(
+    fn prometheus_range_function_vector(
         &self,
-        function: PromCounterFunction,
+        function: PromRangeFunction,
         selector: PromSelector,
         window_ns: u64,
         eval_time_ns: Option<u64>,
@@ -1074,10 +1159,9 @@ impl RedDBServer {
             self.prometheus_samples_by_series(&selector, window_start_ns, eval_time_ns, scope)?;
         let mut vector = Vec::new();
         for mut series in samples_by_series.into_values() {
-            series.values.sort_by_key(|sample| sample.timestamp_ns);
-            if let Some(value) =
-                evaluate_counter_function(function, &series.values, window_start_ns, eval_time_ns)
-            {
+            function.prepare_series(&mut series);
+            let window = function.window(&series.values, window_ns, eval_time_ns);
+            if let Some(value) = function.evaluate(window) {
                 vector.push(PromVectorSample {
                     labels: series.labels,
                     timestamp_ns: eval_time_ns,
@@ -1088,27 +1172,27 @@ impl RedDBServer {
         Ok(vector)
     }
 
-    fn prometheus_counter_function_matrix(
+    fn prometheus_range_function_matrix(
         &self,
-        function: PromCounterFunction,
+        function: PromRangeFunction,
         selector: PromSelector,
         window_ns: u64,
         range: PromQueryRange,
         scope: &MetricsRequestScope,
+        window_work_left: &mut usize,
     ) -> RedDBResult<Vec<PromRangeSeries>> {
         let fetch_start_ns = range.start_ns.saturating_sub(window_ns);
         let samples_by_series =
             self.prometheus_samples_by_series(&selector, fetch_start_ns, range.end_ns, scope)?;
         let mut matrix = Vec::new();
         for mut series in samples_by_series.into_values() {
-            series.values.sort_by_key(|sample| sample.timestamp_ns);
+            function.prepare_series(&mut series);
             let mut values = Vec::new();
             let mut step = range.start_ns;
             while step <= range.end_ns {
-                let window_start_ns = step.saturating_sub(window_ns);
-                if let Some(value) =
-                    evaluate_counter_function(function, &series.values, window_start_ns, step)
-                {
+                let window = function.window(&series.values, window_ns, step);
+                function.charge_window(window.len(), window_work_left)?;
+                if let Some(value) = function.evaluate(window) {
                     values.push(PromRangeValue {
                         timestamp_ns: step,
                         value,
@@ -1221,6 +1305,79 @@ fn prometheus_receipt_key(
     hex::encode(crate::crypto::sha256(&material))
 }
 
+struct PromLabelQuery {
+    start: u64,
+    end: u64,
+    limit: usize,
+    selectors: Vec<PromSelector>,
+}
+
+impl PromLabelQuery {
+    fn parse(query: &BTreeMap<String, String>) -> Result<Self, String> {
+        let mut params = Self {
+            start: 0,
+            end: u64::MAX,
+            limit: 0,
+            selectors: Vec::new(),
+        };
+        let timestamp = |raw: &str| match raw.parse::<jiff::Timestamp>() {
+            Ok(ts) => {
+                u64::try_from(ts.as_nanosecond()).map_err(|_| "timestamp out of range".to_string())
+            }
+            Err(_) => parse_prom_timestamp_ns(raw),
+        };
+        let mut add = |key: &str, value: &str| -> Result<(), String> {
+            let value = percent_decode(value)?;
+            match percent_decode(key)?.as_str() {
+                "start" => params.start = timestamp(&value)?,
+                "end" => params.end = timestamp(&value)?,
+                "limit" => {
+                    params.limit = value
+                        .parse()
+                        .map_err(|_| "invalid label limit".to_string())?
+                }
+                "match[]" => {
+                    let text = value.trim();
+                    let selector = if let Some(inner) =
+                        text.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+                    {
+                        let matchers = parse_prom_label_matchers(inner)?;
+                        if !matchers.iter().any(|m| match m.op {
+                            PromLabelMatcherOp::Equal => !m.value.is_empty(),
+                            PromLabelMatcherOp::NotEqual => m.value.is_empty(),
+                        }) {
+                            return Err("match[] must exclude empty label sets".to_string());
+                        }
+                        PromSelector {
+                            metric: String::new(),
+                            matchers,
+                        }
+                    } else {
+                        parse_prom_selector(text)?
+                    };
+                    params.selectors.push(selector);
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        if let Some(raw) = query.get("") {
+            for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                add(key, value)?;
+            }
+        } else {
+            for (key, value) in query {
+                add(key, value)?;
+            }
+        }
+        if params.start > params.end {
+            return Err("start must be at or before end".to_string());
+        }
+        Ok(params)
+    }
+}
+
 fn prometheus_query_param(
     query: &BTreeMap<String, String>,
     body: Option<&[u8]>,
@@ -1280,8 +1437,7 @@ fn parse_prom_query_range(
     if step_ns == 0 {
         return Err("invalid query_range: step must be positive".to_string());
     }
-    let steps = ((end_ns - start_ns) / step_ns) + 1;
-    if steps > 11_000 {
+    if (end_ns - start_ns) / step_ns >= 11_000 {
         return Err("invalid query_range: too many points; increase step".to_string());
     }
     Ok(PromQueryRange {
@@ -1292,13 +1448,39 @@ fn parse_prom_query_range(
 }
 
 fn parse_prom_timestamp_ns(input: &str) -> Result<u64, String> {
-    let seconds = input
-        .parse::<f64>()
-        .map_err(|_| format!("invalid query_range timestamp '{input}'"))?;
-    if !seconds.is_finite() || seconds < 0.0 {
-        return Err(format!("invalid query_range timestamp '{input}'"));
+    let invalid = || format!("invalid query_range timestamp '{input}'");
+    let unsigned = input.strip_prefix(['+', '-']).unwrap_or(input);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<isize>().map_err(|_| invalid())?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = whole.bytes().chain(fraction.bytes());
+    if (whole.is_empty() && fraction.is_empty()) || !digits.clone().all(|d| d.is_ascii_digit()) {
+        return Err(invalid());
     }
-    Ok((seconds * 1_000_000_000.0).round() as u64)
+    if digits.clone().all(|d| d == b'0') {
+        return Ok(0);
+    }
+    if input.starts_with('-') {
+        return Err(invalid());
+    }
+
+    let Some(nanosecond_digits) = (whole.len() + 9).checked_add_signed(exponent) else {
+        return Ok(0);
+    };
+    let mut nanos = 0_u64;
+    for _ in 0..nanosecond_digits {
+        let digit = digits.next().unwrap_or(b'0') - b'0';
+        nanos = nanos
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(u64::from(digit)))
+            .ok_or_else(invalid)?;
+    }
+    if digits.next().is_some_and(|digit| digit >= b'5') {
+        nanos = nanos.checked_add(1).ok_or_else(invalid)?;
+    }
+    Ok(nanos)
 }
 
 fn parse_prom_step_ns(input: &str) -> Result<u64, String> {
@@ -1331,6 +1513,8 @@ fn parse_prom_step_ns(input: &str) -> Result<u64, String> {
 }
 
 fn parse_prom_expression(input: &str) -> Result<PromExpression, String> {
+    use PromRangeFunction::OverTime;
+
     let input = input.trim();
     if let Some((left, op, right)) = split_top_level_arithmetic(input, &['+', '-']) {
         return Ok(PromExpression::Arithmetic {
@@ -1372,19 +1556,24 @@ fn parse_prom_expression(input: &str) -> Result<PromExpression, String> {
         return Ok(aggregate);
     }
     for (name, function) in [
-        ("rate", PromCounterFunction::Rate),
-        ("irate", PromCounterFunction::IRate),
-        ("increase", PromCounterFunction::Increase),
+        ("rate", PromRangeFunction::Rate),
+        ("irate", PromRangeFunction::IRate),
+        ("increase", PromRangeFunction::Increase),
+        ("avg_over_time", OverTime(PromAggregateOp::Avg)),
+        ("min_over_time", OverTime(PromAggregateOp::Min)),
+        ("max_over_time", OverTime(PromAggregateOp::Max)),
+        ("count_over_time", OverTime(PromAggregateOp::Count)),
+        ("sum_over_time", OverTime(PromAggregateOp::Sum)),
     ] {
-        let prefix = format!("{name}(");
         if let Some(inner) = input
-            .strip_prefix(&prefix)
+            .strip_prefix(name)
+            .and_then(|rest| rest.trim_start().strip_prefix('('))
             .and_then(|rest| rest.strip_suffix(')'))
         {
-            let (selector_text, window_text) = parse_range_vector_inner(inner)?;
+            let (selector_text, window_text) = parse_range_vector_inner(inner.trim())?;
             let selector = parse_prom_selector(selector_text)?;
             let window_ns = parse_prom_duration_ns(window_text)?;
-            return Ok(PromExpression::CounterFunction {
+            return Ok(PromExpression::RangeFunction {
                 function,
                 selector,
                 window_ns,
@@ -1394,7 +1583,7 @@ fn parse_prom_expression(input: &str) -> Result<PromExpression, String> {
 
     if input.contains('(') || input.contains(')') || input.contains('[') || input.contains(']') {
         return Err(format!(
-            "unsupported PromQL '{input}': expected selector or rate/irate/increase(selector[window])"
+            "unsupported PromQL '{input}': expected a selector or a supported function of selector[window]"
         ));
     }
     parse_prom_selector(input).map(PromExpression::Selector)
@@ -1745,13 +1934,12 @@ fn parse_quoted_matcher_value(input: &str) -> Result<(String, &str), String> {
 }
 
 fn selector_matches(selector: &PromSelector, labels: &BTreeMap<String, String>) -> bool {
-    selector.matchers.iter().all(|matcher| match matcher.op {
-        PromLabelMatcherOp::Equal => labels
-            .get(&matcher.name)
-            .is_some_and(|value| value == &matcher.value),
-        PromLabelMatcherOp::NotEqual => labels
-            .get(&matcher.name)
-            .is_none_or(|value| value != &matcher.value),
+    selector.matchers.iter().all(|matcher| {
+        let value = labels.get(&matcher.name).map_or("", String::as_str);
+        match matcher.op {
+            PromLabelMatcherOp::Equal => value == matcher.value.as_str(),
+            PromLabelMatcherOp::NotEqual => value != matcher.value.as_str(),
+        }
     })
 }
 
@@ -1784,6 +1972,20 @@ fn prometheus_labels_for_point(point: &crate::storage::TimeSeriesData) -> BTreeM
     labels
 }
 
+fn prometheus_timestamp_json(timestamp_ns: u64) -> JsonValue {
+    let seconds = timestamp_ns / 1_000_000_000;
+    let nanos = timestamp_ns % 1_000_000_000;
+    let mut text = seconds.to_string();
+    if nanos != 0 {
+        use std::fmt::Write;
+        write!(&mut text, ".{nanos:09}").expect("write timestamp to string");
+        while text.ends_with('0') {
+            text.pop();
+        }
+    }
+    JsonValue::Decimal(text)
+}
+
 fn prometheus_vector_response(samples: Vec<PromVectorSample>) -> HttpResponse {
     let result = samples
         .into_iter()
@@ -1793,7 +1995,7 @@ fn prometheus_vector_response(samples: Vec<PromVectorSample>) -> HttpResponse {
             object.insert(
                 "value".to_string(),
                 JsonValue::Array(vec![
-                    crate::json!(sample.timestamp_ns as f64 / 1_000_000_000.0),
+                    prometheus_timestamp_json(sample.timestamp_ns),
                     JsonValue::String(format_prometheus_value(sample.value)),
                 ]),
             );
@@ -1844,52 +2046,77 @@ fn align_range_values_to_steps(
     aligned
 }
 
-fn evaluate_counter_function(
-    function: PromCounterFunction,
-    samples: &[PromRangeValue],
-    window_start_ns: u64,
-    eval_time_ns: u64,
-) -> Option<f64> {
-    let window = samples
-        .iter()
-        .copied()
-        .filter(|sample| {
-            sample.timestamp_ns >= window_start_ns
-                && sample.timestamp_ns <= eval_time_ns
-                && !is_prometheus_stale_marker(sample.value)
-        })
-        .collect::<Vec<_>>();
-    if window.len() < 2 {
-        return None;
+impl PromRangeFunction {
+    fn prepare_series(self, series: &mut PromRangeSeries) {
+        if matches!(self, Self::OverTime(_)) {
+            series.labels.remove("__name__");
+        }
+        series
+            .values
+            .retain(|sample| !is_prometheus_stale_marker(sample.value));
+        series.values.sort_by_key(|sample| sample.timestamp_ns);
     }
 
-    match function {
-        PromCounterFunction::Increase => Some(counter_increase(&window)),
-        PromCounterFunction::Rate => {
-            let first = window.first()?;
-            let last = window.last()?;
-            let elapsed =
-                (last.timestamp_ns.checked_sub(first.timestamp_ns)? as f64) / 1_000_000_000.0;
-            if elapsed <= 0.0 {
-                None
-            } else {
-                Some(counter_increase(&window) / elapsed)
+    fn window(
+        self,
+        samples: &[PromRangeValue],
+        window_ns: u64,
+        eval_time_ns: u64,
+    ) -> &[PromRangeValue] {
+        let end = samples.partition_point(|sample| sample.timestamp_ns <= eval_time_ns);
+        let start = samples[..end].partition_point(|sample| {
+            let age_ns = eval_time_ns - sample.timestamp_ns;
+            match self {
+                Self::OverTime(_) => age_ns >= window_ns,
+                _ => age_ns > window_ns,
             }
-        }
-        PromCounterFunction::IRate => {
-            let previous = window[window.len() - 2];
-            let last = window[window.len() - 1];
-            let elapsed =
-                (last.timestamp_ns.checked_sub(previous.timestamp_ns)? as f64) / 1_000_000_000.0;
-            if elapsed <= 0.0 {
-                return None;
+        });
+        &samples[start..end]
+    }
+
+    fn charge_window(self, samples: usize, remaining: &mut usize) -> RedDBResult<()> {
+        let work = match self {
+            Self::OverTime(PromAggregateOp::Count) => 1,
+            Self::IRate => samples.min(2),
+            _ => samples,
+        };
+        *remaining = remaining.checked_sub(work.max(1)).ok_or_else(|| {
+            RedDBError::Query("query_range exceeds the window work limit, increase step or narrow the selected series".into())
+        })?;
+        Ok(())
+    }
+
+    fn evaluate(self, window: &[PromRangeValue]) -> Option<f64> {
+        match self {
+            Self::OverTime(op) => aggregate_values(window.iter().map(|sample| sample.value), op),
+            _ if window.len() < 2 => None,
+            Self::Increase => Some(counter_increase(window)),
+            Self::Rate => {
+                let first = window.first()?;
+                let last = window.last()?;
+                let elapsed =
+                    (last.timestamp_ns.checked_sub(first.timestamp_ns)? as f64) / 1_000_000_000.0;
+                if elapsed <= 0.0 {
+                    None
+                } else {
+                    Some(counter_increase(window) / elapsed)
+                }
             }
-            let delta = if last.value >= previous.value {
-                last.value - previous.value
-            } else {
-                last.value
-            };
-            Some(delta / elapsed)
+            Self::IRate => {
+                let previous = window[window.len() - 2];
+                let last = window[window.len() - 1];
+                let elapsed = (last.timestamp_ns.checked_sub(previous.timestamp_ns)? as f64)
+                    / 1_000_000_000.0;
+                if elapsed <= 0.0 {
+                    return None;
+                }
+                let delta = if last.value >= previous.value {
+                    last.value - previous.value
+                } else {
+                    last.value
+                };
+                Some(delta / elapsed)
+            }
         }
     }
 }
@@ -1933,7 +2160,7 @@ fn aggregate_vector(
     groups
         .into_values()
         .filter_map(|(labels, values, timestamp_ns)| {
-            aggregate_values(&values, op).map(|value| PromVectorSample {
+            aggregate_values(values.iter().copied(), op).map(|value| PromVectorSample {
                 labels,
                 timestamp_ns,
                 value,
@@ -1976,7 +2203,7 @@ fn aggregate_matrix(
             values: by_timestamp
                 .into_iter()
                 .filter_map(|(timestamp_ns, values)| {
-                    aggregate_values(&values, op).map(|value| PromRangeValue {
+                    aggregate_values(values.iter().copied(), op).map(|value| PromRangeValue {
                         timestamp_ns,
                         value,
                     })
@@ -2005,16 +2232,28 @@ fn aggregate_labels(
     }
 }
 
-fn aggregate_values(values: &[f64], op: PromAggregateOp) -> Option<f64> {
-    if values.is_empty() {
+fn aggregate_values(
+    values: impl ExactSizeIterator<Item = f64> + Clone,
+    op: PromAggregateOp,
+) -> Option<f64> {
+    let count = values.len();
+    if count == 0 {
         return None;
     }
     match op {
-        PromAggregateOp::Sum => Some(values.iter().sum()),
-        PromAggregateOp::Avg => Some(values.iter().sum::<f64>() / values.len() as f64),
-        PromAggregateOp::Min => values.iter().copied().reduce(f64::min),
-        PromAggregateOp::Max => values.iter().copied().reduce(f64::max),
-        PromAggregateOp::Count => Some(values.len() as f64),
+        PromAggregateOp::Sum => Some(values.sum()),
+        PromAggregateOp::Avg => {
+            let sum = values.clone().sum::<f64>();
+            if sum.is_infinite() {
+                let scaled_sum = values.map(|value| value / f64::MAX).sum::<f64>();
+                Some(scaled_sum / count as f64 * f64::MAX)
+            } else {
+                Some(sum / count as f64)
+            }
+        }
+        PromAggregateOp::Min => values.reduce(f64::min),
+        PromAggregateOp::Max => values.reduce(f64::max),
+        PromAggregateOp::Count => Some(count as f64),
     }
 }
 
@@ -2287,7 +2526,7 @@ fn prometheus_matrix_response(series: Vec<PromRangeSeries>) -> HttpResponse {
                         .into_iter()
                         .map(|value| {
                             JsonValue::Array(vec![
-                                crate::json!(value.timestamp_ns as f64 / 1_000_000_000.0),
+                                prometheus_timestamp_json(value.timestamp_ns),
                                 JsonValue::String(format_prometheus_value(value.value)),
                             ])
                         })
@@ -3086,6 +3325,128 @@ fn valid_label_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
+mod prom_timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn vector_and_matrix_preserve_adjacent_nanoseconds_on_the_wire() {
+        let samples = [
+            (1_704_067_200_000_999_999, "1704067200.000999999"),
+            (1_704_067_200_001_000_000, "1704067200.001"),
+            (2_000_000_000, "2"),
+            (u64::MAX, "18446744073.709551615"),
+        ];
+        let vector = prometheus_vector_response(
+            samples
+                .iter()
+                .map(|&(timestamp_ns, _)| PromVectorSample {
+                    labels: BTreeMap::new(),
+                    timestamp_ns,
+                    value: 7.0,
+                })
+                .collect(),
+        );
+        let matrix = prometheus_matrix_response(vec![PromRangeSeries {
+            labels: BTreeMap::new(),
+            values: samples
+                .iter()
+                .map(|&(timestamp_ns, _)| PromRangeValue {
+                    timestamp_ns,
+                    value: 7.0,
+                })
+                .collect(),
+        }]);
+        for response in [vector, matrix] {
+            let body = String::from_utf8_lossy(&response.body);
+            for (_, expected) in samples {
+                assert!(body.contains(&format!("[{expected},\"7\"]")), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn absent_labels_compare_as_empty_strings() {
+        for (op, value, expected) in [
+            ("=", "", true),
+            ("!=", "", false),
+            ("=", "api", false),
+            ("!=", "api", true),
+        ] {
+            let selector = parse_prom_selector(&format!("up{{service{op}\"{value}\"}}")).unwrap();
+            for labels in [
+                BTreeMap::new(),
+                BTreeMap::from([("service".into(), String::new())]),
+            ] {
+                assert_eq!(selector_matches(&selector, &labels), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_windows_charge_repeated_visits_across_functions() {
+        let samples = [1, 2, 3, 4].map(|timestamp_ns| PromRangeValue {
+            timestamp_ns,
+            value: 1.0,
+        });
+        let sum = PromRangeFunction::OverTime(PromAggregateOp::Sum);
+        let mut remaining = 5;
+        let first = sum.window(&samples, 3, 3);
+        sum.charge_window(first.len(), &mut remaining).unwrap();
+        assert_eq!(sum.evaluate(first), Some(3.0));
+        let next = sum.window(&samples, 3, 4);
+        assert!(sum.charge_window(next.len(), &mut remaining).is_err());
+        assert_eq!(remaining, 2);
+        PromRangeFunction::IRate
+            .charge_window(usize::MAX, &mut remaining)
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(sum.charge_window(0, &mut remaining).is_err());
+        let mut remaining = 1;
+        PromRangeFunction::OverTime(PromAggregateOp::Count)
+            .charge_window(usize::MAX, &mut remaining)
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn timestamps_round_only_at_nanosecond_precision() {
+        for (input, expected) in [
+            ("1704067200.001", 1_704_067_200_001_000_000),
+            ("1704067200.000999999", 1_704_067_200_000_999_999),
+            ("1.704067200001e9", 1_704_067_200_001_000_000),
+            ("+1.", 1_000_000_000),
+            (".5", 500_000_000),
+            ("-0", 0),
+            ("1E-3", 1_000_000),
+            ("0.00000000049", 0),
+            ("0.9999999995", 1_000_000_000),
+            ("18446744073.709551615", u64::MAX),
+        ] {
+            assert_eq!(parse_prom_timestamp_ns(input), Ok(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn timestamps_reject_invalid_and_out_of_range_input() {
+        for input in [
+            "",
+            ".",
+            "1.2.3",
+            "1.000000000x",
+            "-1",
+            "NaN",
+            "inf",
+            "1e",
+            "18446744073.7095516155",
+            "18446744073.709551616",
+            "1e100",
+        ] {
+            assert!(parse_prom_timestamp_ns(input).is_err(), "{input}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tenant_scope_tests {
     use super::*;
     use crate::auth::{AuthConfig, AuthStore, Role};
@@ -3673,6 +4034,25 @@ mod tenant_scope_tests {
             "expected pub_metric: {pub_body}"
         );
 
+        let metric_names = |key| {
+            server.route(promql_request(
+                "GET",
+                "/api/v1/label/__name__/values",
+                key,
+                Some("A"),
+                BTreeMap::new(),
+                Vec::new(),
+            ))
+        };
+        assert_eq!(metric_names(&deny_key).status, 403);
+        let visible = metric_names(&partial_key);
+        assert_eq!(visible.status, 200);
+        let body = String::from_utf8_lossy(&visible.body);
+        assert!(
+            body.contains("\"pub_metric\"") && !body.contains("sec_metric"),
+            "{body}"
+        );
+
         let sec_res = server.route(promql_request(
             "GET",
             "/api/v1/query",
@@ -3739,6 +4119,17 @@ mod tenant_scope_tests {
             Vec::new(),
         ));
         assert_eq!(get_a.status, 200);
+        for path in ["/api/v1/labels", "/prometheus/api/v1/label/job/values"] {
+            let res = server.route(promql_request(
+                "GET",
+                path,
+                &alice_key,
+                Some("B"),
+                BTreeMap::new(),
+                Vec::new(),
+            ));
+            assert_eq!(res.status, 403, "{path}");
+        }
         let body_a = String::from_utf8_lossy(&get_a.body);
         assert!(
             body_a.contains("\"101\"") && !body_a.contains("\"202\""),

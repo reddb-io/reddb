@@ -18,6 +18,7 @@ mod document_scan;
 mod enhanced_select;
 mod expression_residual;
 mod filter_compiled;
+mod gapfill;
 mod helpers;
 mod hybrid;
 pub(super) mod indexed_scan;
@@ -143,6 +144,9 @@ fn execute_runtime_table_query_materialized_with_exists(
     let own = super::single_table_fields::own_fields(db, query)?;
     let query = own.as_ref();
     validate_projection_functions(&query.select_items)?;
+    if gapfill::requested(query) {
+        return gapfill::execute(db, query, exists);
+    }
     let effective_projections = effective_table_projections(query);
     if let Some(index) = cron_occurrences::projection_index(query) {
         return cron_occurrences::execute(db, query, index_store, index, &effective_projections);
