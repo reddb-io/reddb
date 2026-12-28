@@ -894,6 +894,37 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
 }
 
 #[test]
+fn json_build_array_preserves_document_numbers_qualified_by_table_or_alias() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":2,"docs":0,"d":0,"items":[1],"n":18446744073709551615})"#,
+    );
+
+    for sql in [
+        "SELECT JSON_BUILD_ARRAY(docs.body.n,JSON_ARRAY_LENGTH(body.items)) AS value \
+         FROM docs WHERE id=2",
+        "SELECT JSON_BUILD_ARRAY(d.body.n,JSON_ARRAY_LENGTH(body.items)) AS value \
+         FROM docs AS d WHERE id=2",
+    ] {
+        assert_eq!(
+            scalar(&rt, sql),
+            Value::Json(b"[18446744073709551615,1]".to_vec()),
+            "{sql}"
+        );
+    }
+    let sql = "SELECT JSON_EXTRACT_PATH_TEXT(\
+        JSON_BUILD_ARRAY(docs.body.n,JSON_ARRAY_LENGTH(body.items)), '0') AS value \
+        FROM docs WHERE id=2";
+    assert_eq!(
+        scalar(&rt, sql),
+        Value::text("18446744073709551615"),
+        "{sql}"
+    );
+}
+
+#[test]
 fn json_builders_keep_dotted_document_numbers_distinct_from_objects() {
     let rt = runtime();
     exec(&rt, "CREATE DOCUMENT docs");
