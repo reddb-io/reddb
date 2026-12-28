@@ -1,6 +1,8 @@
 import { RedDBError } from './protocol.js'
 
 const MAX_LSN = (1n << 64n) - 1n
+const WATCH_NUMERIC_FIELDS = ['lsn', 'committed_at', 'dropped_event_count']
+const WATCH_FIELDS = ['key', 'op', 'before', 'after', ...WATCH_NUMERIC_FIELDS]
 
 export class KvClient {
   constructor(client, collection = 'kv_default') {
@@ -108,19 +110,27 @@ export class KvClient {
 
   async *#watchPage(key, options, cancel) {
     const closed = this.client.kvWatchSignal
-    const signal = closed ? AbortSignal.any([closed, cancel]) : cancel
-    const { promise: aborted, resolve: onAbort } = Promise.withResolvers()
-    signal.addEventListener('abort', onAbort, { once: true })
+    closed?.throwIfAborted()
+    const controller = new AbortController()
+    let resolveAbort
+    const aborted = new Promise(resolve => { resolveAbort = resolve })
+    const onAbort = event => {
+      controller.abort(event.target.reason)
+      resolveAbort()
+    }
+    closed?.addEventListener('abort', onAbort, { once: true })
+    cancel.addEventListener('abort', onAbort, { once: true })
     let page
     try {
-      page = await Promise.race([this.#readWatchPage(key, options, signal), aborted])
+      page = await Promise.race([this.#readWatchPage(key, options, controller.signal), aborted])
     } catch (error) {
-      if (!signal.aborted) throw error
+      if (!controller.signal.aborted) throw error
     } finally {
-      signal.removeEventListener('abort', onAbort)
+      closed?.removeEventListener('abort', onAbort)
+      cancel.removeEventListener('abort', onAbort)
     }
     if (cancel.aborted) return
-    signal.throwIfAborted()
+    closed?.throwIfAborted()
     const { text, nextLsn, onCursor } = page
     const blocks = text.split('\n\n')
     for (const [index, block] of blocks.entries()) {
@@ -132,12 +142,12 @@ export class KvClient {
       if (index === blocks.length - 1) {
         throw new RedDBError('INVALID_RESPONSE', 'kv.watch event ended before its blank line')
       }
-      if (!isWatchEvent(event)) {
+      if (!isWatchEvent(event, nextLsn != null)) {
         throw new RedDBError('INVALID_RESPONSE', 'kv.watch expected a KV change event')
       }
       yield event
       if (cancel.aborted) return
-      signal.throwIfAborted()
+      closed?.throwIfAborted()
     }
     if (nextLsn != null) await onCursor(nextLsn)
   }
@@ -178,12 +188,12 @@ export class KvClient {
     const cursor = onCursor ? response.headers.get('X-RedDB-Next-LSN') : null
     let nextLsn
     if (cursor != null) {
-      if (!/^\d{1,20}$/.test(cursor)) {
-        throw new RedDBError('INVALID_RESPONSE', 'kv.watch expected a decimal cursor')
-      }
-      nextLsn = BigInt(cursor)
-      if (nextLsn > MAX_LSN || (sinceLsn != null && nextLsn < sinceLsn)) {
-        throw new RedDBError('INVALID_RESPONSE', 'kv.watch cursor is out of range or moved backwards')
+      nextLsn = /^\d{1,20}$/.test(cursor) ? BigInt(cursor) : null
+      if (nextLsn == null || nextLsn > MAX_LSN || (sinceLsn != null && nextLsn < sinceLsn)) {
+        await response.body?.cancel().catch(() => {})
+        throw new RedDBError('INVALID_RESPONSE', nextLsn == null
+          ? 'kv.watch expected a decimal cursor'
+          : 'kv.watch cursor is out of range or moved backwards')
       }
     }
     const text = (await response.text()).replace(/\r\n?/g, '\n')
@@ -195,12 +205,13 @@ export class KvClient {
   }
 }
 
-function isWatchEvent(event) {
+function isWatchEvent(event, checkpoint) {
   if (!event || typeof event !== 'object' || Array.isArray(event)) return false
+  if (checkpoint && !WATCH_FIELDS.every(name => Object.hasOwn(event, name))) return false
   if ('key' in event || 'op' in event) {
     if (typeof event.key !== 'string' || !['insert', 'update', 'delete'].includes(event.op)) return false
   }
-  for (const name of ['lsn', 'committed_at', 'dropped_event_count']) {
+  for (const name of WATCH_NUMERIC_FIELDS) {
     if (!(name in event)) continue
     const value = event[name]
     if (!Number.isInteger(value) || value < 0 || value > Number(MAX_LSN)) return false

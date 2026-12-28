@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 
 import { connect, KvClient, RedDB } from '../src/index.js'
 import { connect as connectBrowser } from '../src/index.browser.js'
@@ -111,10 +112,23 @@ test('kv.getMany preserves input order', async () => {
   assert.deepEqual(await kv.getMany(['c', 'a', 'b']), [3, 1, null])
 })
 
+const insert = {
+  key: 'x', op: 'insert', before: null, after: 1, lsn: 1, committed_at: 1700000000000, dropped_event_count: 0,
+}
+const update = { ...insert, op: 'update', before: 1, after: 2, lsn: 2 }
+
+function watchBody(...events) {
+  return events.map(event => `event: kv\ndata: ${JSON.stringify(event)}\n\n`).join('')
+}
+
+function httpKv(kvWatchSignal) {
+  return new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init, kvWatchSignal })
+}
+
 test('kv.watch resumes exact and prefix reads after a fully filtered page', async t => {
   const first = 9007199254740993n
   const seen = []
-  const event = { key: 'fare42', op: 'update', after: 95 }
+  const event = { ...update, key: 'fare42', after: 95, lsn: Number(first + 1n) }
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const { pathname, search } = new URL(url)
     if (pathname === '/query') return Response.json({ ok: true, rows: [{ value: 1 }] })
@@ -124,7 +138,7 @@ test('kv.watch resumes exact and prefix reads after a fully filtered page', asyn
     assert.equal(init.headers.get('x-reddb-read-only'), 'true')
     seen.push(pathname + search)
     const empty = search === '?since_lsn=0&limit=2'
-    return new Response(empty ? '' : `event: kv\ndata: ${JSON.stringify(event)}\n\n`, {
+    return new Response(empty ? '' : watchBody(event), {
       headers: { 'X-RedDB-Next-LSN': String(empty ? first : first + 2n) },
     })
   })
@@ -153,9 +167,9 @@ test('kv.watch resumes exact and prefix reads after a fully filtered page', asyn
 })
 
 test('kv.watch does not checkpoint an abandoned batch or guess a missing cursor', async t => {
-  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const kv = httpKv()
   const options = { onCursor: () => assert.fail('no completed cursor') }
-  const body = 'event: kv\ndata: {"lsn":1}\n\nevent: kv\ndata: {"lsn":2}\n\n'
+  const body = watchBody(insert, update)
   const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(body))
   fetch.mock.mockImplementationOnce(async () => new Response(body, {
     headers: { 'X-RedDB-Next-LSN': '2' },
@@ -164,7 +178,38 @@ test('kv.watch does not checkpoint an abandoned batch or guess a missing cursor'
     assert.equal(change.lsn, 1)
     break
   }
-  assert.deepEqual(await Array.fromAsync(kv.watch('x', options)), [{ lsn: 1 }, { lsn: 2 }])
+  assert.deepEqual(await Array.fromAsync(kv.watch('x', options)), [insert, update])
+})
+
+test('kv.watch without onCursor still reads legacy events and ignores the cursor header', async t => {
+  const kv = httpKv()
+  const events = [{ after: 1 }, { lsn: 2 }, { key: 'x', op: 'delete', before: 2 }]
+  t.mock.method(globalThis, 'fetch', async () => new Response(watchBody(...events), {
+    headers: { 'X-RedDB-Next-LSN': 'ignored' },
+  }))
+  assert.deepEqual(await Array.fromAsync(kv.watch('x')), events)
+})
+
+test('kv.watch releases the close listener before yielding on older runtimes', async t => {
+  const closed = new AbortController()
+  const kv = httpKv(closed.signal)
+  const headers = new Headers({ 'X-RedDB-Next-LSN': '1' })
+  t.mock.method(globalThis, 'fetch', async () => ({ status: 200, headers, text: async () => watchBody(insert) }))
+  const { withResolvers } = Promise
+  const { any } = AbortSignal
+  const cursors = []
+  try {
+    Promise.withResolvers = undefined
+    AbortSignal.any = undefined
+    const page = kv.watch('x', { onCursor: n => cursors.push(n) })
+    assert.deepEqual(await page.next(), { value: insert, done: false })
+    assert.equal(getEventListeners(closed.signal, 'abort').length, 0)
+    assert.equal((await page.next()).done, true)
+    assert.deepEqual(cursors, [1n])
+  } finally {
+    Promise.withResolvers = withResolvers
+    AbortSignal.any = any
+  }
 })
 
 test('kv.watch refuses to move a local cursor to a different primary', async t => {
@@ -185,7 +230,7 @@ test('kv.watch refuses to move a local cursor to a different primary', async t =
 })
 
 test('kv.watch rejects invalid positions without making a request', async t => {
-  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const kv = httpKv()
   const request = t.mock.method(globalThis, 'fetch', async () => new Response(''))
   for (const sinceLsn of [-1, 1.5, NaN, Number.MAX_SAFE_INTEGER + 1, -1n, 1n << 64n]) {
     await assert.rejects(kv.watch('x', { sinceLsn }).next(), { code: 'INVALID_ARGUMENT' })
@@ -194,10 +239,14 @@ test('kv.watch rejects invalid positions without making a request', async t => {
 })
 
 test('kv.watch reads the whole CRLF page before saving the last position', async t => {
-  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const kv = httpKv()
   const last = (1n << 64n) - 1n
+  const body = watchBody(
+    { ...insert, lsn: Number(last - 1n) },
+    { ...update, op: 'delete', after: null, lsn: Number(last) },
+  )
   t.mock.method(globalThis, 'fetch', async () => new Response(
-    'event: kv\r\ndata: {"after":1}\r\n\r\nevent: kv\r\ndata: {"after":2}\r\n\r\n',
+    body.replaceAll('\n', '\r\n'),
     { headers: { 'X-RedDB-Next-LSN': String(last) } },
   ))
   const received = []
@@ -206,26 +255,36 @@ test('kv.watch reads the whole CRLF page before saving the last position', async
     onCursor: async n => { received.push(n) },
   })
   for await (const event of page) received.push(event.after)
-  assert.deepEqual(received, [1, 2, last])
+  assert.deepEqual(received, [1, null, last])
 })
 
-test('kv.watch refuses malformed and regressing page positions', async t => {
-  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+test('kv.watch cancels the unread body before rejecting malformed or regressing positions', async t => {
+  const closed = new AbortController()
+  const kv = httpKv(closed.signal)
   const request = t.mock.method(globalThis, 'fetch')
   for (const value of ['', '0xf', '-1', '10', '18446744073709551616']) {
-    request.mock.mockImplementationOnce(async () => new Response('', {
+    let cancelled = false
+    const body = new ReadableStream({
+      async cancel() {
+        await new Promise(resolve => setImmediate(resolve))
+        cancelled = true
+      },
+    })
+    request.mock.mockImplementationOnce(async () => new Response(body, {
       headers: { 'X-RedDB-Next-LSN': value },
     }))
     const page = kv.watch('x', { sinceLsn: 11, onCursor: () => assert.fail('invalid cursor') })
     await assert.rejects(page.next(), { code: 'INVALID_RESPONSE' })
+    assert.equal(cancelled, true)
+    assert.equal(getEventListeners(closed.signal, 'abort').length, 0)
   }
 })
 
 test('kv.watch leaves a failed page unacknowledged and propagates persistence errors', async t => {
-  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const kv = httpKv()
   const headers = { 'X-RedDB-Next-LSN': '2' }
   const request = t.mock.method(globalThis, 'fetch', async () => new Response('', { headers }))
-  request.mock.mockImplementationOnce(async () => new Response('data: {"lsn":1}\n\ndata: {', { headers }))
+  request.mock.mockImplementationOnce(async () => new Response(watchBody(insert) + 'data: {', { headers }))
   const first = kv.watch('x', { onCursor: () => assert.fail('partially decoded page') })
   assert.equal((await first.next()).value.lsn, 1)
   await assert.rejects(first.next(), SyntaxError)
@@ -234,14 +293,14 @@ test('kv.watch leaves a failed page unacknowledged and propagates persistence er
 })
 
 test('kv.watch never checkpoints partial HTTP or unfinished SSE pages', async t => {
-  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const kv = httpKv()
   const headers = { 'X-RedDB-Next-LSN': '2' }
   const request = t.mock.method(globalThis, 'fetch')
-  const event = 'event: kv\ndata: {"lsn":1}\n\n'
+  const event = watchBody(insert)
   for (const [status, body, code] of [
     [206, event, 'HTTP_ERROR'],
     [200, event + 'event: kv\n\n', 'INVALID_RESPONSE'],
-    [200, event + 'event: kv\ndata: {"lsn":2}\n', 'INVALID_RESPONSE'],
+    [200, event + watchBody(update).slice(0, -1), 'INVALID_RESPONSE'],
   ]) {
     request.mock.mockImplementationOnce(async () => new Response(body, { status, headers }))
     const page = kv.watch('x', { onCursor: () => assert.fail('incomplete page') })
@@ -298,21 +357,23 @@ test('kv.watch reports a rejected static token without retrying or saving a curs
 })
 
 test('kv.watch rejects malformed events without yielding or checkpointing them', async t => {
-  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const kv = httpKv()
   const request = t.mock.method(globalThis, 'fetch')
   const cursors = []
   for (const invalid of [
-    null, [], {}, 'change', 1, { error: 'failed' }, { lsn: -1 }, { lsn: '2' },
-    { key: 1, op: 'update', lsn: 2 }, { key: 'x', op: 'other', after: 2 },
-    { key: 'x', lsn: 2 }, { lsn: 2, committed_at: null }, { lsn: 2, dropped_event_count: 1.5 },
+    null, [], {}, 'change', 1, { error: 'failed' }, { after: 1 }, { lsn: 2, error: 'failed' },
+    ...Object.keys(update).map(field => ({ ...update, [field]: undefined })),
+    { ...update, key: 1 }, { ...update, op: 'other' },
+    { ...update, lsn: -1 }, { ...update, lsn: '2' }, { ...update, lsn: 1e21 },
+    { ...update, committed_at: null }, { ...update, dropped_event_count: 1.5 },
   ]) {
-    const body = `data: {"lsn":1}\n\ndata: ${JSON.stringify(invalid)}\n\n`
+    const body = watchBody(insert, invalid)
     request.mock.mockImplementationOnce(async () => new Response(body, {
       headers: { 'X-RedDB-Next-LSN': '2' },
     }))
     const page = kv.watch('x', { onCursor: n => cursors.push(n) })
-    assert.deepEqual(await page.next(), { value: { lsn: 1 }, done: false })
-    await assert.rejects(page.next(), { code: 'INVALID_RESPONSE' })
+    assert.deepEqual(await page.next(), { value: insert, done: false })
+    await assert.rejects(page.next(), { code: 'INVALID_RESPONSE' }, JSON.stringify(invalid))
   }
   assert.deepEqual(cursors, [])
 })
@@ -345,7 +406,7 @@ test('kv.watch close after a yield prevents further events and the final checkpo
   const cursors = []
   t.mock.method(globalThis, 'fetch', async url => {
     if (new URL(url).pathname === '/query') return Response.json({ ok: true, rows: [{ value: 1 }] })
-    return new Response('data: {"lsn":1}\n\ndata: {"lsn":2}\n\n', {
+    return new Response(watchBody(insert, update), {
       headers: { 'X-RedDB-Next-LSN': '2' },
     })
   })
@@ -416,7 +477,8 @@ test('kv.watch return cancels a pending next without waiting for a response or c
     started.resolve(init.signal)
     return response.promise
   })
-  const kv = new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init })
+  const closed = new AbortController()
+  const kv = httpKv(closed.signal)
   const page = kv.watch('x', { onCursor: n => cursors.push(n) })
   const pending = page.next()
   const signal = await started.promise
@@ -424,6 +486,7 @@ test('kv.watch return cancels a pending next without waiting for a response or c
   assert.equal(signal.aborted, true)
   assert.deepEqual(await pending, { value: undefined, done: true })
   assert.deepEqual(await stopped, { value: 'stopped', done: true })
+  assert.equal(getEventListeners(closed.signal, 'abort').length, 0)
   response.resolve(new Response('', { headers: { 'X-RedDB-Next-LSN': '7' } }))
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(cursors, [])
