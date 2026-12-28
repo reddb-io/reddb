@@ -1528,7 +1528,19 @@ impl UnifiedStore {
                 let reason = match manager.checkpoint_mutations_since(before) {
                     None => "the mutation journal no longer reaches the previous checkpoint",
                     Some(ids) if ids.len() <= CHECKPOINT_BATCH_ROWS => continue,
-                    Some(ids) => match self.delta_not_ready(&name, &manager, &ids) {
+                    Some(ids) => match self.delta_not_ready(
+                        &name,
+                        &manager,
+                        &ids,
+                        &excluded,
+                        &pending,
+                        versions.get(&name).is_some_and(|version| {
+                            version
+                                .deferred_rows
+                                .as_ref()
+                                .is_none_or(|rows| !rows.is_empty())
+                        }),
+                    ) {
                         None => {
                             if manager.has_backing() {
                                 sparse_candidates.push((name, manager));

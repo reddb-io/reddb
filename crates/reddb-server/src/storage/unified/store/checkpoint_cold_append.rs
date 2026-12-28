@@ -36,6 +36,49 @@ pub(super) fn classified_row(entity: &UnifiedEntity) -> bool {
     classified && entity.branch_version().is_none()
 }
 
+pub(super) fn can_append_point(
+    entity: &UnifiedEntity,
+    base_max_id: Option<u64>,
+    excluded: &std::collections::HashSet<u64>,
+) -> bool {
+    matches!(&entity.data, EntityData::TimeSeries(_))
+        && matches!(&entity.kind, EntityKind::TimeSeriesPoint(_))
+        && base_max_id.is_some_and(|max| entity.id.raw() > max)
+        && !excluded.contains(&entity.xmin)
+        && entity.xmax == 0
+        && entity.branch_version().is_none()
+}
+
+#[test]
+fn point_append_needs_a_known_lower_published_id_and_an_undeleted_point() {
+    use reddb_engine::storage::entity::{TimeSeriesData, TimeSeriesPointKind};
+    let mut point = UnifiedEntity::new(
+        EntityId::new(42),
+        EntityKind::TimeSeriesPoint(Box::new(TimeSeriesPointKind {
+            series: "ticks".into(),
+            metric: "cpu".into(),
+        })),
+        EntityData::TimeSeries(Box::new(TimeSeriesData {
+            metric: "cpu".into(),
+            series_id: None,
+            timestamp_ns: 7,
+            value: 1.0,
+            tags: Default::default(),
+            fields: Default::default(),
+        })),
+    );
+    assert!(!classified_row(&point));
+    let visible = Default::default();
+    assert!(!can_append_point(&point, None, &visible));
+    assert!(!can_append_point(&point, Some(43), &visible));
+    assert!(!can_append_point(&point, Some(42), &visible));
+    assert!(can_append_point(&point, Some(41), &visible));
+    point.xmin = 9;
+    assert!(!can_append_point(&point, Some(41), &[9].into()));
+    point.xmax = 1;
+    assert!(!can_append_point(&point, Some(41), &visible));
+}
+
 /// What a checkpoint publishes for a changed row, as
 /// `apply_sparse_checkpoint_tree` decides it. The postings of the row must be
 /// those of that image.
@@ -1493,7 +1536,17 @@ impl UnifiedStore {
                             let eligible = manager.get_with(*id, |entity| {
                                 changed_xid_high_water_mark =
                                     changed_xid_high_water_mark.max(entity.max_transaction_id());
-                                if !classified_row(entity) || current.pending_vault.contains(id) {
+                                if current.pending_vault.contains(id) {
+                                    return false;
+                                }
+                                if !classified_row(entity)
+                                    && !(can_append_point(
+                                        entity,
+                                        base_max_id,
+                                        &current.excluded_xids,
+                                    ) && removed.is_empty()
+                                        && deferred.is_empty())
+                                {
                                     return false;
                                 }
                                 if current.excluded_xids.contains(&entity.xmin) {
