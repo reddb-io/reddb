@@ -246,6 +246,145 @@ fn json_paths_filter_and_project_document_columns() {
 }
 
 #[test]
+fn json_document_mutations_only_touch_matching_arrays() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT orders");
+    for doc in [
+        r#"{"name":"empty","items":[]}"#,
+        r#"{"name":"one","items":[{"sku":"A"}]}"#,
+        r#"{"name":"two","items":[{"sku":"A"},{"sku":"B"}]}"#,
+        r#"{"name":"missing"}"#,
+        r#"{"name":"absent","items":null}"#,
+    ] {
+        exec(&rt, &format!("INSERT INTO orders DOCUMENT VALUES ({doc})"));
+    }
+    let changed = exec(
+        &rt,
+        "UPDATE orders SET name = 'changed' WHERE JSON_ARRAY_LENGTH(body.items) = 0",
+    );
+    assert_eq!(changed.affected_rows, 1);
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT name AS value FROM orders WHERE JSON_ARRAY_LENGTH(body.items) = 0"
+        ),
+        Value::text("changed")
+    );
+    let removed = exec(
+        &rt,
+        "DELETE FROM orders WHERE JSONB_EXTRACT_PATH_TEXT(body.items,'-1','sku') = 'A'",
+    );
+    assert_eq!(removed.affected_rows, 1);
+    let rows = exec(&rt, "SELECT name FROM orders ORDER BY name");
+    let expected = ["absent", "changed", "missing", "two"];
+    assert_eq!(rows.result.records.len(), expected.len());
+    for (row, name) in rows.result.records.iter().zip(expected) {
+        assert_eq!(row.get("name"), Some(&Value::text(name)));
+    }
+}
+
+#[test]
+fn null_json_paths_never_match_negated_comparisons_in_writes() {
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE targets (id INTEGER, n INTEGER)");
+    exec(
+        &rt,
+        "INSERT INTO targets (id,n) VALUES (1,10),(2,20),(3,NULL)",
+    );
+    for (expr, count) in [
+        ("JSON_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(id,NULL),'1')", 3),
+        (
+            "JSONB_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT('n',n),'missing')",
+            3,
+        ),
+        ("JSON_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(n),'0')", 1),
+    ] {
+        let nulls = exec(&rt, &format!("SELECT id FROM targets WHERE {expr} IS NULL"));
+        assert_eq!(nulls.result.records.len(), count);
+        for filter in [
+            format!("{expr} <> 'keep'"),
+            format!("NOT ({expr} = 'keep')"),
+        ] {
+            let condition = format!("({filter}) AND n IS NULL");
+            let query = if count == 3 { &filter } else { &condition };
+            for prefix in [
+                "SELECT id FROM targets",
+                "UPDATE targets SET n=7",
+                "DELETE FROM targets",
+            ] {
+                let sql = format!("{prefix} WHERE {query}");
+                let answer = exec(&rt, &sql);
+                assert!(answer.result.records.is_empty(), "{sql}");
+                assert_eq!(answer.affected_rows, 0, "{sql}");
+            }
+        }
+    }
+    assert_eq!(exec(&rt, "SELECT id FROM targets").result.records.len(), 3);
+}
+
+#[test]
+fn json_keys_and_path_types_are_checked_before_mutations() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT orders");
+    exec(
+        &rt,
+        r#"INSERT INTO orders DOCUMENT VALUES ({"name":"only","items":[1]})"#,
+    );
+    for expression in [
+        "JSON_BUILD_OBJECT(NULL,body)",
+        "JSON_EXTRACT_PATH_TEXT('[1]',0)",
+        "JSONB_EXTRACT_PATH_TEXT(body,'items',0)",
+    ] {
+        for sql in [
+            format!("SELECT {expression} AS value FROM orders"),
+            format!("SELECT name FROM orders WHERE {expression} IS NOT NULL"),
+            format!("UPDATE orders SET name = 'changed' WHERE {expression} IS NULL"),
+            format!("DELETE FROM orders WHERE {expression} IS NULL"),
+        ] {
+            assert!(rt.execute_query(&sql).is_err(), "{sql}");
+        }
+    }
+    assert_eq!(
+        scalar(&rt, "SELECT name AS value FROM orders"),
+        Value::text("only")
+    );
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT JSON_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT('k',1,'k',2),'k') AS value"
+        ),
+        Value::text("2")
+    );
+}
+
+#[test]
+fn document_json_paths_keep_numbers_distinct_from_tagged_objects() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"n":18446744073709551615,"a":[18446744073709551615],"obj":{"$decimal":"18446744073709551615"}})"#,
+    );
+    let Value::Json(wire) = scalar(&rt, "SELECT body AS value FROM docs") else {
+        panic!("expected a JSON body");
+    };
+    let text = std::str::from_utf8(&wire).unwrap();
+    assert_eq!(text.matches("$decimal").count(), 2, "{text}");
+    for path in ["'n'", "'a','0'", "'obj','$decimal'"] {
+        let expr = format!("JSON_EXTRACT_PATH_TEXT(body,{path})");
+        let sql = format!("SELECT {expr} AS value FROM docs WHERE {expr} = '18446744073709551615'");
+        assert_eq!(scalar(&rt, &sql), Value::text("18446744073709551615"));
+    }
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT JSONB_EXTRACT_PATH_TEXT(body,'n','$decimal') AS value FROM docs"
+        ),
+        Value::Null
+    );
+}
+
+#[test]
 fn extract_calendar_fields_preserve_dates_before_and_after_the_epoch() {
     let rt = runtime();
     for (field, input, expected) in [

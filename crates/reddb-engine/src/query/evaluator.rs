@@ -78,6 +78,10 @@ use reddb_types::{DataType, Value};
 /// every consumer just provides a `Row` impl that resolves a
 /// `FieldRef` to a `Value`.
 pub trait Row {
+    fn source_record(&self) -> Option<&crate::query::unified::UnifiedRecord> {
+        None
+    }
+
     /// Resolve a column / property reference. Returns `None` when the
     /// reference is unknown (the evaluator surfaces this as
     /// [`EvalError::UnknownColumn`]) or `Some(Value::Null)` when the
@@ -955,12 +959,18 @@ fn eval_function(
         return Ok(Value::Null);
     }
 
-    let arg_values: Vec<Value> = args
+    let mut arg_values: Vec<Value> = args
         .iter()
         .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
         .collect::<Result<Vec<_>, _>>()?;
     let sql_name = name.to_ascii_uppercase();
     if reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
+        super::runtime::sql_json::prepare_document_inputs(
+            &sql_name,
+            row.source_record(),
+            args,
+            &mut arg_values,
+        );
         return super::runtime::sql_json::evaluate(&sql_name, &arg_values).ok_or_else(|| {
             EvalError::UnknownFunction {
                 name: name.into(),

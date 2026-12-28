@@ -70,6 +70,10 @@ pub(in crate::runtime) fn may_have_undeclared_field(
 }
 
 impl crate::storage::query::evaluator::Row for RecordRow<'_> {
+    fn source_record(&self) -> Option<&UnifiedRecord> {
+        Some(self.record)
+    }
+
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.resolve(
             field,

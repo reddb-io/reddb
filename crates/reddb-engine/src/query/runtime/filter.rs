@@ -98,9 +98,25 @@ pub fn is_null_without_null_input(
         return false;
     }
     let mut null_inputs = 0;
+    let mut json_comparison = false;
     for (expression, _) in sides {
         crate::query::parameters::visit_expr(expression, &mut |part| {
             null_inputs += match part {
+                Expr::FunctionCall { name, .. }
+                    if matches!(
+                        name.to_ascii_uppercase().as_str(),
+                        "JSON_EXTRACT_PATH_TEXT"
+                            | "JSONB_EXTRACT_PATH_TEXT"
+                            | "JSONB_TYPEOF"
+                            | "JSON_BUILD_ARRAY"
+                            | "JSON_BUILD_OBJECT"
+                            | "JSON_TYPEOF"
+                            | "JSON_ARRAY_LENGTH"
+                    ) =>
+                {
+                    json_comparison = true;
+                    0
+                }
                 Expr::Literal { value, .. } => i32::from(value.is_null()),
                 Expr::Column { field, .. } => {
                     i32::from(column(field).is_none_or(|value| value.is_null()))
@@ -116,7 +132,7 @@ pub fn is_null_without_null_input(
             };
         });
     }
-    null_inputs == 0
+    json_comparison || null_inputs == 0
 }
 
 /// Whether a row passes the conditions that an outer `AND` joins. They are

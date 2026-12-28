@@ -190,9 +190,17 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
             Expr::FunctionCall { name, args, .. } => {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
-                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART" | "EMBED"
-                ) || name.eq_ignore_ascii_case("JSON_BUILD_OBJECT")
-                    || (args.len() > 1 && name.eq_ignore_ascii_case("ROUND"))
+                    "CONFIG"
+                        | "KV"
+                        | "__SECRET_REF"
+                        | "__KV_REF"
+                        | "CHR"
+                        | "SPLIT_PART"
+                        | "EMBED"
+                        | "JSON_BUILD_OBJECT"
+                        | "JSON_EXTRACT_PATH_TEXT"
+                        | "JSONB_EXTRACT_PATH_TEXT"
+                ) || (args.len() > 1 && name.eq_ignore_ascii_case("ROUND"))
                     || ConditionalFunction::from_name(name).is_some()
                     || reddb_types::sql_array::is_array_function(name)
                 {
@@ -314,6 +322,9 @@ pub(super) fn has_odd_value(
 impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
     for NativeExpressionHost<'_>
 {
+    fn source_record(&self) -> Option<&UnifiedRecord> {
+        Some(self.record)
+    }
     type Error = crate::RedDBError;
     fn unevaluated(
         &self,
@@ -436,11 +447,17 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             reddb_engine::query::runtime::expression::RuntimeExpressionHost::evaluate_function(
                 self, name, args,
             );
-        if name == "JSON_BUILD_OBJECT" && result.is_none() {
-            self.wrong_type.set(true);
-            return Err(crate::RedDBError::Query(
-                "JSON_BUILD_OBJECT requires non-null scalar keys and valid JSON values".into(),
-            ));
+        if result.is_none() {
+            let message = match name {
+                "JSON_BUILD_OBJECT" => {
+                    "JSON_BUILD_OBJECT requires non-null scalar keys and valid JSON values"
+                }
+                "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT" => {
+                    "JSON path extraction requires a JSON value and text path segments"
+                }
+                _ => return Ok(result),
+            };
+            return Err(crate::RedDBError::Query(message.into()));
         }
         Ok(result)
     }
@@ -524,6 +541,10 @@ struct NativeExpressionHost<'a> {
     wrong_type: Cell<bool>,
 }
 impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeExpressionHost<'_> {
+    fn source_record(&self) -> Option<&UnifiedRecord> {
+        Some(self.record)
+    }
+
     fn secret_query_input(&self, value: Value) -> Option<Value> {
         super::execution_context::secret_query_input(value)
     }

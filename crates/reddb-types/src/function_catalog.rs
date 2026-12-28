@@ -71,7 +71,6 @@ pub struct FunctionEntry {
     pub arg_types: &'static [DataType],
     pub return_type: DataType,
     pub kind: FunctionKind,
-    /// The last argument type repeats for additional arguments.
     pub variadic: bool,
 }
 

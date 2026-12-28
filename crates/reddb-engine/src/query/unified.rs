@@ -72,6 +72,12 @@ impl UnifiedResult {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct RecordExtras {
+    fields: HashMap<Arc<str>, Value>,
+    document_numbers: Box<[(String, Value)]>,
+}
+
 /// A single result record containing mixed data.
 ///
 /// Per Roadmap #1 (issue #156), table-column data uses a
@@ -101,8 +107,7 @@ pub struct UnifiedRecord {
     values: Vec<Value>,
     /// Late-arriving / out-of-schema columns. Lazily allocated and boxed so
     /// schema-backed scan records pay 8 B inline instead of 48 B.
-    #[allow(clippy::box_collection)]
-    overflow: Option<Box<HashMap<Arc<str>, Value>>>,
+    overflow: Option<Box<RecordExtras>>,
     /// Matched nodes (for graph data)
     pub nodes: HashMap<String, MatchedNode>,
     /// Matched edges (for graph data)
@@ -249,7 +254,10 @@ impl UnifiedRecord {
     pub fn with_capacity(capacity: usize) -> Self {
         let mut rec = Self::default();
         if capacity > 0 {
-            rec.overflow = Some(Box::new(HashMap::with_capacity(capacity)));
+            rec.overflow = Some(Box::new(RecordExtras {
+                fields: HashMap::with_capacity(capacity),
+                ..Default::default()
+            }));
         }
         rec
     }
@@ -307,7 +315,21 @@ impl UnifiedRecord {
     /// Schemaless overflow map, if any.
     #[inline]
     pub fn overflow(&self) -> Option<&HashMap<Arc<str>, Value>> {
-        self.overflow.as_deref()
+        self.overflow.as_ref().map(|extra| &extra.fields)
+    }
+
+    pub fn set_document_numbers(&mut self, numbers: Vec<(String, Value)>) {
+        if !numbers.is_empty() || self.overflow.is_some() {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .document_numbers = numbers.into_boxed_slice();
+        }
+    }
+
+    pub(in crate::query) fn document_numbers(&self) -> &[(String, Value)] {
+        self.overflow
+            .as_ref()
+            .map_or(&[], |extra| &extra.document_numbers)
     }
 
     /// Look up the slot index of `column` in the shared schema.
@@ -393,7 +415,7 @@ impl UnifiedRecord {
                 return Some(v);
             }
         }
-        self.overflow.as_ref().and_then(|m| m.get(column))
+        self.overflow().and_then(|m| m.get(column))
     }
 
     /// Drop an internal projection from the row, including the fields
@@ -406,7 +428,7 @@ impl UnifiedRecord {
             }
         }
         if let Some(fields) = &mut self.overflow {
-            fields.remove(column);
+            fields.fields.remove(column);
         }
     }
 
@@ -421,7 +443,7 @@ impl UnifiedRecord {
 
     /// Number of visible fields across both representations.
     pub fn field_count(&self) -> usize {
-        self.values.len() + self.overflow.as_ref().map(|m| m.len()).unwrap_or(0)
+        self.values.len() + self.overflow().map(|m| m.len()).unwrap_or(0)
     }
 
     /// Whether the record has a field with this column name.
@@ -435,7 +457,7 @@ impl UnifiedRecord {
     /// ordering should sort by name.
     pub fn iter_fields(&self) -> Box<dyn Iterator<Item = (&Arc<str>, &Value)> + '_> {
         let schema_iter = self.schema.iter().zip(self.values.iter());
-        let overflow_iter = self.overflow.iter().flat_map(|m| m.iter());
+        let overflow_iter = self.overflow.iter().flat_map(|extra| extra.fields.iter());
         Box::new(schema_iter.chain(overflow_iter))
     }
 
@@ -444,7 +466,10 @@ impl UnifiedRecord {
     /// schema slot is rewritten in-place; overflow values likewise.
     pub fn values_mut(&mut self) -> Box<dyn Iterator<Item = &mut Value> + '_> {
         let schema_iter = self.values.iter_mut();
-        let overflow_iter = self.overflow.iter_mut().flat_map(|m| m.values_mut());
+        let overflow_iter = self
+            .overflow
+            .iter_mut()
+            .flat_map(|extra| extra.fields.values_mut());
         Box::new(schema_iter.chain(overflow_iter))
     }
 
@@ -452,7 +477,7 @@ impl UnifiedRecord {
     pub fn column_names(&self) -> Vec<Arc<str>> {
         let mut out: Vec<Arc<str>> = Vec::with_capacity(self.field_count());
         out.extend(self.schema.iter().cloned());
-        if let Some(m) = &self.overflow {
+        if let Some(m) = self.overflow() {
             out.extend(m.keys().cloned());
         }
         out
@@ -528,7 +553,7 @@ impl UnifiedRecord {
     /// first use. Callers that need to bulk-insert raw HashMap
     /// entries (legacy code that hasn't been migrated) can use this.
     pub fn overflow_mut(&mut self) -> &mut HashMap<Arc<str>, Value> {
-        self.overflow.get_or_insert_with(Default::default).as_mut()
+        &mut self.overflow.get_or_insert_with(Default::default).fields
     }
 
     /// Insert into overflow with a borrowed `&str` key. Useful for

@@ -5,12 +5,64 @@ use crate::json::Value as Json;
 use reddb_rql::limits::JSON_LITERAL_MAX_DEPTH;
 use reddb_types::{value_compare::partial_compare_values, Value};
 
+pub(in crate::query) fn prepare_document_inputs(
+    name: &str,
+    source: Option<&crate::query::unified::UnifiedRecord>,
+    args: &[reddb_rql::ast::Expr],
+    values: &mut [Value],
+) {
+    use reddb_rql::ast::{Expr, FieldRef};
+    if !matches!(
+        name,
+        "JSON_EXTRACT_PATH_TEXT"
+            | "JSONB_EXTRACT_PATH_TEXT"
+            | "JSON_BUILD_ARRAY"
+            | "JSON_BUILD_OBJECT"
+    ) {
+        return;
+    }
+    let Some(source) = source else { return };
+    let numbers = source.document_numbers();
+    if numbers.is_empty() {
+        return;
+    }
+    for (arg, value) in args.iter().zip(values) {
+        if !matches!(arg, Expr::Column { field: FieldRef::TableColumn { column, .. }, .. } if column == "body")
+            || source.get("body") != Some(&*value)
+        {
+            continue;
+        }
+        let Value::Json(bytes) = value else { continue };
+        let Ok(Json::Object(mut fields)) = crate::json::from_slice(bytes) else {
+            continue;
+        };
+        for (key, number) in numbers {
+            if let Some(field) = fields.get_mut(key.as_str()) {
+                if *field == number.to_json() {
+                    *field = number.to_stored_json();
+                }
+            }
+        }
+        if let Ok(stored) = crate::json::to_vec(&Json::Object(fields)) {
+            *bytes = stored;
+        }
+    }
+}
+
 pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
     if matches!(name, "JSON_BUILD_ARRAY" | "JSON_BUILD_OBJECT") {
         return build_json(name == "JSON_BUILD_OBJECT", args);
     }
     if let ("__SQL_JSON_ARRAY_TEXT_VALUES", [input]) = (name, args) {
         return json_array_text_values(input);
+    }
+    if matches!(name, "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT")
+        && args
+            .iter()
+            .skip(1)
+            .any(|v| !v.is_null() && v.as_text().is_none())
+    {
+        return None;
     }
     if args.iter().any(Value::is_null) {
         return Some(Value::Null);
@@ -33,7 +85,7 @@ pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
             Some(json_text_at_path(&json, path))
         }
         ("JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT", [input, path @ ..])
-            if !path.is_empty() && path.iter().all(|step| step.as_text().is_some()) =>
+            if !path.is_empty() =>
         {
             if let Value::Array(values) = input {
                 let index = path[0].as_text()?.parse::<i64>().ok();
@@ -102,23 +154,18 @@ fn build_json(object: bool, args: &[Value]) -> Option<Value> {
         if !args.len().is_multiple_of(2) {
             return None;
         }
-        out.push('{');
-        for (i, pair) in args.chunks_exact(2).enumerate() {
+        let mut fields = crate::json::Map::new();
+        for pair in args.chunks_exact(2) {
             if matches!(pair[0], Value::Null | Value::Json(_) | Value::Array(_)) {
                 return None;
-            }
-            if i > 0 {
-                out.push(',');
             }
             let key = match &pair[0] {
                 Value::Text(key) => key.to_string(),
                 other => other.display_string(),
             };
-            Json::String(key).write_compact_to(&mut out).ok()?;
-            out.push(':');
-            element(&pair[1]).write_compact_to(&mut out).ok()?;
+            fields.insert(key, element(&pair[1]));
         }
-        out.push('}');
+        Json::Object(fields).write_compact_to(&mut out).ok()?;
     } else {
         out.push('[');
         for (i, value) in args.iter().enumerate() {

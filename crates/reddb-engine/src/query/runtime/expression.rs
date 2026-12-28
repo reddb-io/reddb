@@ -9,6 +9,10 @@ use reddb_types::Value;
 /// calls receive raw arguments; their evaluated defaults must use the supplied
 /// callback so nesting limits and lazy evaluation remain in the same walk.
 pub trait RuntimeExpressionHost {
+    fn source_record(&self) -> Option<&crate::query::unified::UnifiedRecord> {
+        None
+    }
+
     fn secret_query_input(&self, value: Value) -> Option<Value>;
     fn resolve_field(&self, field: &FieldRef) -> Option<Value>;
     fn evaluate_special_function(
@@ -24,6 +28,10 @@ pub trait RuntimeExpressionHost {
 /// A missing value remains distinct from an operating error, including in lazy
 /// defaults, CASE, boolean branches and function arguments.
 pub trait FallibleRuntimeExpressionHost {
+    fn source_record(&self) -> Option<&crate::query::unified::UnifiedRecord> {
+        None
+    }
+
     type Error;
     fn secret_query_input(&self, value: Value) -> Result<Option<Value>, Self::Error>;
     fn resolve_field(&self, field: &FieldRef) -> Result<Option<Value>, Self::Error>;
@@ -57,6 +65,9 @@ pub trait FallibleRuntimeExpressionHost {
 struct OptionalExpressionHost<'a, H>(&'a H);
 impl<H: RuntimeExpressionHost> FallibleRuntimeExpressionHost for OptionalExpressionHost<'_, H> {
     type Error = std::convert::Infallible;
+    fn source_record(&self) -> Option<&crate::query::unified::UnifiedRecord> {
+        self.0.source_record()
+    }
     fn secret_query_input(&self, value: Value) -> Result<Option<Value>, Self::Error> {
         Ok(self.0.secret_query_input(value))
     }
@@ -230,6 +241,12 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             if reddb_rql::known_functions::has_wrong_argument(&upper, &types) {
                 host.unevaluated(true, format_args!("{upper} of {types:?}"))?;
             }
+            super::sql_json::prepare_document_inputs(
+                &upper,
+                host.source_record(),
+                args,
+                &mut values,
+            );
             let value = host.evaluate_function(&upper, &values)?;
             let failed = match &value {
                 None => true,

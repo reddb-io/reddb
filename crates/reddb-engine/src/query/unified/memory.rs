@@ -127,7 +127,15 @@ fn record_heap_bytes(record: &UnifiedRecord) -> usize {
             .fold(0, usize::saturating_add),
     );
     if let Some(overflow) = &record.overflow {
-        bytes = bytes.saturating_add(map_bytes(overflow, |key, value| {
+        bytes = bytes
+            .saturating_add(size_of::<RecordExtras>())
+            .saturating_add(std::mem::size_of_val(&*overflow.document_numbers));
+        for (key, value) in &overflow.document_numbers {
+            bytes = bytes
+                .saturating_add(key.capacity())
+                .saturating_add(value_heap_bytes(value));
+        }
+        bytes = bytes.saturating_add(map_bytes(&overflow.fields, |key, value| {
             arc_text_bytes(key).saturating_add(value_heap_bytes(value))
         }));
     }
