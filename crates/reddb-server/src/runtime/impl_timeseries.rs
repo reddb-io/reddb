@@ -1630,8 +1630,7 @@ pub(crate) fn hydrate_timeseries_entity_ref<'a>(
     let Some(series_id) = point.series_id else {
         return std::borrow::Cow::Borrowed(entity);
     };
-    let Some(tags) = resolve_timeseries_series_tags(store, entity.kind.collection(), series_id)
-    else {
+    let Some(tags) = kept_series_tags(store, entity.kind.collection(), series_id) else {
         return std::borrow::Cow::Borrowed(entity);
     };
     let mut hydrated = entity.clone();
@@ -3320,6 +3319,48 @@ mod hydration_tests {
             panic!("point")
         };
         assert!(original.tags.is_empty());
+    }
+
+    #[test]
+    fn repeated_points_reuse_paged_series_tags_until_the_dictionary_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("point-tags.rdb");
+        let open = || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+        {
+            let runtime = open();
+            runtime.execute_query("CREATE TIMESERIES latency").unwrap();
+            runtime
+                .execute_query(
+                    r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
+                       ('cpu',1,{"host":"a"},1796601600000000000),
+                       ('cpu',2,{"host":"a"},1796601601000000000)"#,
+                )
+                .unwrap();
+            runtime.checkpoint().unwrap();
+        }
+        let runtime = open();
+        let store = runtime.db().store();
+        let dictionary = store.get_collection(TIMESERIES_SERIES_COLLECTION).unwrap();
+        let points =
+            series_catalog_rows(&store.get_collection("latency").unwrap(), |_| true).unwrap();
+        assert_eq!(points.len(), 2);
+        let read = |point| {
+            let hydrated = hydrate_timeseries_entity_ref(&store, point);
+            let EntityData::TimeSeries(data) = &hydrated.data else {
+                panic!("point")
+            };
+            data.tags.clone()
+        };
+        let first = read(&points[0]);
+        assert_eq!(first.get("host"), Some(&encoded_json_tag_probe("a")));
+        let (next, metrics) = reddb_engine::storage::scan_metrics::capture(|| read(&points[1]));
+        assert_eq!(next, first);
+        assert_eq!(metrics.logical_page_reads, 0);
+
+        let entries = series_catalog_rows(&dictionary, |_| true).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(dictionary.delete(entries[0].id).unwrap());
+        assert!(read(&points[0]).is_empty());
     }
 
     #[test]

@@ -1348,6 +1348,78 @@ fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
     cols.len() > original_len
 }
 
+fn filtered_source_columns(
+    db: &RedDB,
+    query: &TableQuery,
+    projections: &[Projection],
+    filter: &Filter,
+) -> Vec<String> {
+    let table = query.table.as_str();
+    let alias = query.alias.as_deref().unwrap_or(table);
+    if query.sessionize.is_some()
+        || query.expand.is_some()
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || !effective_table_group_by_exprs(query).is_empty()
+        || effective_table_having_filter(query).is_some()
+        || projections.iter().any(|p| match p {
+            Projection::Column(name) | Projection::Alias(name, _) => name.contains('.'),
+            Projection::Field(
+                FieldRef::TableColumn {
+                    table: owner,
+                    column,
+                },
+                _,
+            ) => column.contains('.') || !(owner.is_empty() || owner == table || owner == alias),
+            _ => true,
+        })
+        || query.order_by.iter().any(|clause| {
+            clause.expr.is_some()
+                || !matches!(&clause.field, FieldRef::TableColumn { table: owner, column }
+                if (owner.is_empty() || owner == table || owner == alias) && !column.contains('.'))
+        })
+    {
+        return Vec::new();
+    }
+    let Some(contract) = db.collection_contract_arc(table) else {
+        return Vec::new();
+    };
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        || super::helpers::filters_metadata(filter, table)
+        || contract.declared_columns.iter().any(|column| {
+            column.name == "*"
+                || column.name.contains('.')
+                || reddb_engine::query::runtime::field_resolution::legacy_runtime_system_alias(
+                    &column.name,
+                )
+                .is_some()
+        })
+    {
+        return Vec::new();
+    }
+    let mut columns = extract_select_column_names(projections);
+    if columns.is_empty() {
+        return columns;
+    }
+    append_order_by_columns(&mut columns, query);
+    let mut fields = std::collections::BTreeSet::from_iter(columns);
+    crate::runtime::authz::policy_columns::collect_filter_columns(
+        filter,
+        table,
+        Some(alias),
+        &mut fields,
+    );
+    if fields.iter().any(|name| {
+        !contract
+            .declared_columns
+            .iter()
+            .any(|column| column.name == *name)
+    }) {
+        return Vec::new();
+    }
+    fields.into_iter().collect()
+}
+
 fn project_added_order_by_columns(
     db: &RedDB,
     records: Vec<UnifiedRecord>,
@@ -4704,8 +4776,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
                     .unwrap_or(usize::MAX);
 
-                // The canonical parent still evaluates WHERE, ORDER BY and window
-                // functions before applying aliases. Keep its source fields available.
                 let select_cols = if !context.query.order_by.is_empty()
                     || effective_projections.iter().any(|p| {
                         matches!(
@@ -4716,7 +4786,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         )
                     })
                 {
-                    Vec::new()
+                    filtered_source_columns(db, context.query, &effective_projections, filter)
                 } else {
                     extract_select_column_names(&effective_projections)
                 };
@@ -5791,6 +5861,39 @@ mod tests {
     }
 
     #[test]
+    fn filtered_aliases_keep_implicit_and_quoted_predicate_inputs() {
+        let runtime = rt();
+        for sql in [
+            r#"CREATE TABLE evolving (seq INTEGER, "kind" TEXT)"#,
+            "INSERT INTO evolving (seq, kind) VALUES (1, 'zeta'), (2, 'alpha')",
+            "ALTER TABLE evolving ADD COLUMN red_kind TEXT",
+            r#"CREATE TABLE named_star (id INTEGER, "*" INTEGER)"#,
+            r#"INSERT INTO named_star (id, "*") VALUES (1, 7), (2, 8)"#,
+            r#"CREATE TABLE typed_items (id INTEGER, "metadata" TEXT, red_entity_type TEXT)"#,
+            "INSERT INTO typed_items (id, metadata, red_entity_type) VALUES (1, NULL, 'vector'), (2, NULL, 'table')",
+            "CREATE TABLE invoices (seq INTEGER, score INTEGER, segment INTEGER, note TEXT)",
+            "INSERT INTO invoices (seq, score, segment, note) VALUES (1, 9, 2, 'A'), (2, 6, 1, 'B'), (3, 5, 2, 'C'), (4, 8, 2, 'D')",
+        ] {
+            exec(&runtime, sql);
+        }
+        for (sql, expected) in [
+            ("SELECT seq AS n FROM evolving WHERE seq > 0 ORDER BY red_kind LIMIT 1", 2),
+            (r#"SELECT id AS n FROM named_star WHERE "*" = 7"#, 1),
+            ("SELECT id AS n FROM typed_items WHERE metadata IS NULL ORDER BY id", 2),
+            ("SELECT seq AS n FROM invoices WHERE segment = 2 ORDER BY score DESC LIMIT 1 OFFSET 1", 4),
+            ("SELECT seq AS n FROM invoices WHERE segment = 2 ORDER BY n DESC LIMIT 1", 4),
+        ] {
+            let result = runtime.execute_query(sql).expect(sql);
+            assert_eq!(result.result.records.len(), 1, "{sql}");
+            let row = &result.result.records[0];
+            assert_eq!(row.get("n"), Some(&Value::Integer(expected)), "{sql}");
+            for hidden in ["*", "score", "segment", "note", "metadata", "red_entity_type"] {
+                assert!(row.get(hidden).is_none(), "{sql}: {hidden}");
+            }
+        }
+    }
+
+    #[test]
     fn projected_filtered_scans_do_not_clone_unreturned_payloads() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
         use crate::storage::unified::entity::RowData;
@@ -5863,6 +5966,16 @@ mod tests {
                 ordered.result.records[1].get("id"),
                 Some(&Value::Integer(4094))
             );
+            let aliased = "SELECT cohort AS bucket FROM projected_scan WHERE id > 5 ORDER BY id DESC LIMIT 2 OFFSET 1";
+            runtime.execute_query(aliased).expect("warm alias");
+            runtime.invalidate_result_cache();
+            let (answer, alias_cost) = measure_allocations(|| runtime.execute_query(aliased));
+            let rows = answer.expect("aliased projection").result.records;
+            assert_eq!(rows.len(), 2);
+            for row in &rows {
+                assert_eq!(row.get("bucket"), Some(&Value::Integer(0)));
+                assert!(row.get("id").is_none() && row.get("payload").is_none());
+            }
             let selected = runtime
                 .execute_query("SELECT payload FROM projected_scan WHERE id = 4096")
                 .expect("selected payload");
@@ -5871,11 +5984,13 @@ mod tests {
                 selected.result.records[0].get("payload"),
                 Some(&Value::Blob(vec![7; payload_bytes]))
             );
-            allocations
+            (allocations, alias_cost)
         };
         for columnar in [false, true] {
-            let baseline = observe(0, columnar);
-            let measured = observe(8192, columnar);
+            let (baseline, alias_baseline) = observe(0, columnar);
+            let (measured, alias_measured) = observe(8192, columnar);
+            assert!(alias_measured.allocated_bytes <= alias_baseline.allocated_bytes + 1024 * 1024,
+                "alias with hidden order key copied the payload: {alias_baseline:?} -> {alias_measured:?}");
             eprintln!(
                 "projected scan allocation bytes (columnar={columnar}): {} -> {}",
                 baseline.allocated_bytes, measured.allocated_bytes
