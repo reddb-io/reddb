@@ -1,6 +1,11 @@
 use super::*;
 
 impl UnifiedStore {
+    /// Make `physical` valid with the next catalog, in the same write.
+    pub(crate) fn publish_physical_header_with_catalog(&self, physical: PhysicalFileHeader) {
+        *self.next_physical_header.lock() = Some(physical);
+    }
+
     pub fn update_physical_file_header(
         &self,
         physical: PhysicalFileHeader,
