@@ -1153,26 +1153,62 @@ fn aggregate_rows(
     // a row policy would test an empty column and admit the row.
     let record_schema = manager.column_schema();
     let stored = super::super::record_search::StoredRows::of(db, table_name);
+    let mut needs_series_tags = !nested_fields.is_empty();
+    if let Some(filter) = effective_filter
+        .as_ref()
+        .filter(|_| !needs_series_tags && !declared_table)
+    {
+        crate::runtime::join_filter::visit_filter_fields(filter, &mut |field| {
+            if let FieldRef::TableColumn { table, column } = field {
+                needs_series_tags |= table.eq_ignore_ascii_case("tags")
+                    || column
+                        .split('.')
+                        .next()
+                        .is_some_and(|root| root.eq_ignore_ascii_case("tags"));
+            }
+        });
+    }
+    let mut series_tags = None;
     let initial_sensitive_query = sensitive_query;
     let mut doc_agg_result = None;
     let mut matched_count = 0u64;
     let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
-        // Apply WHERE to the same logical tags as a non-aggregate table scan.
-        let hydrated;
-        let entity = if compiled_filter.is_some()
-            || !matches!(&entity.data, crate::storage::EntityData::TimeSeries(_))
-        {
-            hydrated = stored.read(entity);
-            hydrated.as_ref()
-        } else {
-            entity
+        use crate::storage::EntityData;
+        use std::borrow::Cow;
+
+        let hydrated = match &entity.data {
+            EntityData::TimeSeries(point) => {
+                let mut row = Cow::Borrowed(entity);
+                if let Some(id) = point
+                    .series_id
+                    .filter(|_| needs_series_tags && point.tags.is_empty())
+                {
+                    let dictionary = match &series_tags {
+                        Some(tags) => tags,
+                        None => series_tags.insert(
+                            crate::runtime::load_timeseries_series_tags_map(&store, table_name)?,
+                        ),
+                    };
+                    let tags = dictionary.get(&id).ok_or_else(|| {
+                        RedDBError::Internal(format!(
+                            "the tags of series {id} in '{table_name}' are missing"
+                        ))
+                    })?;
+                    if let EntityData::TimeSeries(point) = &mut row.to_mut().data {
+                        point.tags.clone_from(tags);
+                        point.series_id = None;
+                    }
+                }
+                row
+            }
+            _ => stored.read(entity),
         };
-        if !crate::runtime::masking::stored_row_admitted(db, table_name, entity) {
+        if !crate::runtime::masking::stored_row_admitted(db, table_name, &hydrated) {
             return Ok(true);
         }
-        let masked_entity = crate::runtime::masking::mask_entity_ref(
+        let masked_entity = crate::runtime::masking::mask_entity_cow(
             table_name,
-            entity,
+            hydrated,
             agg_mask_schema.as_deref().map(Vec::as_slice),
         );
         let entity = masked_entity.as_ref();
@@ -2189,6 +2225,12 @@ fn validate_h3_resolution_value(function_name: &str, resolution: i64) -> RedDBRe
     )))
 }
 
+struct NestedField {
+    field: FieldRef,
+    name: String,
+    path: Vec<String>,
+}
+
 /// The fields inside an object that the groups and the aggregates read.
 ///
 /// In a table that is a field below a declared column. Any other name before
@@ -2199,7 +2241,7 @@ fn nested_fields(
     alias: &str,
     groups: &[AggregateGroupBinding],
     aggregates: &[Projection],
-) -> Vec<FieldRef> {
+) -> Vec<NestedField> {
     fn visit_projection(projection: &Projection, visit: &mut impl FnMut(&Expr)) {
         if let Some((expr, _)) = reddb_rql::sql_lowering::projection_to_expr(projection) {
             visit_expr(&expr, visit);
@@ -2227,12 +2269,41 @@ fn nested_fields(
                 _ => false,
             }
     };
-    let mut fields = Vec::new();
+    let series = contract.as_ref().is_some_and(|contract| {
+        matches!(
+            contract.declared_model,
+            crate::catalog::CollectionModel::TimeSeries(_)
+        )
+    });
+    let mut fields: Vec<NestedField> = Vec::new();
     let mut collect = |expr: &Expr| {
-        if let Expr::Column { field, .. } = expr {
-            if !fields.contains(field) && in_object(field) {
-                fields.push(field.clone());
-            }
+        let Expr::Column { field, .. } = expr else {
+            return;
+        };
+        let FieldRef::TableColumn {
+            table: parent,
+            column,
+        } = field
+        else {
+            return;
+        };
+        if fields.iter().any(|bound| &bound.field == field) || (!series && !in_object(field)) {
+            return;
+        }
+        let name = field_ref_name(field);
+        let path = if series
+            && (parent.eq_ignore_ascii_case(table) || parent.eq_ignore_ascii_case(alias))
+        {
+            parse_runtime_document_path(column)
+        } else {
+            parse_runtime_document_path(&name)
+        };
+        if !series || path.first().is_some_and(|root| root == "tags") {
+            fields.push(NestedField {
+                field: field.clone(),
+                name,
+                path,
+            });
         }
     };
     for group in groups {
@@ -2246,24 +2317,22 @@ fn nested_fields(
 
 /// Give the record each of `fields` under its full name. Returns the fields
 /// that the row lacks and that now hold NULL.
-fn set_nested_fields<'a>(record: &mut UnifiedRecord, fields: &'a [FieldRef]) -> Vec<&'a FieldRef> {
+fn set_nested_fields<'a>(
+    record: &mut UnifiedRecord,
+    fields: &'a [NestedField],
+) -> Vec<&'a FieldRef> {
     let mut absent = Vec::new();
-    for field in fields {
-        let FieldRef::TableColumn { table, column } = field else {
-            continue;
-        };
-        let name = format!("{table}.{column}");
-        if record.get(&name).is_some() {
+    for NestedField { field, name, path } in fields {
+        if record.get(name).is_some() {
             continue;
         }
-        let path = parse_runtime_document_path(&name);
         let value = path.split_first().and_then(|(root, tail)| {
             resolve_runtime_document_path_from_value(record.get(root)?, tail)
         });
         match value {
-            Some(value) => record.set(&name, value),
+            Some(value) => record.set(name, value),
             None if resolve_runtime_field(record, field, None, None).is_some() => {
-                record.set(&name, Value::Null);
+                record.set(name, Value::Null);
                 absent.push(field);
             }
             None => {}

@@ -10,6 +10,14 @@ VALUES ('temperature_c', 18, {"sensor":"s1"}, 1704067200000000000);
 SELECT timestamp, value FROM readings
 WHERE metric = 'temperature_c' ORDER BY timestamp;</code></pre>
 
+<h2 id="latest">Read the newest sample from each sensor</h2>
+<pre><code class="language-sql">SELECT tags.sensor AS sensor, timestamp, value
+FROM readings
+WHERE metric = 'temperature_c'
+LATEST ON timestamp PARTITION BY tags.sensor;</code></pre>
+<p>The filter runs first. Each sensor contributes one row, ordered by sensor. Missing sensor tags form one group. Use <code>PARTITION BY metric, tags.sensor</code> for one row per metric and sensor. Apply <code>LIMIT</code> and <code>OFFSET</code> to page through the groups.</p>
+<p>If timestamps tie, either sample can be returned. To choose a specific row, use <code>SELECT DISTINCT ON (tags.sensor) *</code> with <code>ORDER BY tags.sensor, timestamp DESC, rid DESC</code>.</p>
+
 <h2 id="operational-data">Choose what to record</h2>
 <p>Use the <a href="{{page:collections/api-metrics}}">metrics profile</a> for Prometheus samples and service dashboards. For a timestamped row with several fields and explicit time partitions, consider a <a href="{{page:collections/api-metrics}}#chunks">hypertable</a>.</p>
 <p>If you need the message or trace ID behind an individual failure, keep that event in a <a href="{{page:collections/streams}}">stream</a>.</p>
