@@ -111,7 +111,7 @@ static BORROWED_DOC_SCAN_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static RESIDENT_DOC_WORKERS_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
-fn resolve_doc_scan_workers(db: &RedDB, row_count: usize) -> usize {
+fn resolve_doc_scan_workers(db: &RedDB, manager: &SegmentManager) -> usize {
     #[cfg(test)]
     {
         let forced = RESIDENT_DOC_WORKERS_OVERRIDE.load(AtomicOrdering::Acquire);
@@ -119,7 +119,24 @@ fn resolve_doc_scan_workers(db: &RedDB, row_count: usize) -> usize {
             return forced;
         }
     }
-    super::aggregate::resolve_htap_morsel_plan(db, row_count).workers
+    let row_count = manager.count();
+    if !manager.has_backing() {
+        return super::aggregate::resolve_htap_morsel_plan(db, row_count).workers;
+    }
+    if row_count < 2 * RESIDENT_DOC_MORSEL_ROWS {
+        return 1;
+    }
+    let capacity = if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
+        if rt.hardware_governor().mode()
+            == crate::utils::hardware_governor::HardwareGreedMode::Yielding
+        {
+            return 1;
+        }
+        rt.auto_tuning_plan().htap_parallel_workers
+    } else {
+        crate::storage::query::batch::default_htap_workers()
+    };
+    (row_count / RESIDENT_DOC_MORSEL_ROWS).min(capacity).max(1)
 }
 
 #[cfg(test)]
@@ -687,26 +704,26 @@ impl<'a> ResolvedDocValue<'a> {
     }
 }
 
+fn take_compact_json_string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let bytes = input.strip_prefix(b"\"")?;
+    for (i, byte) in bytes.iter().copied().enumerate() {
+        match byte {
+            b'"' => {
+                *input = &bytes[i + 1..];
+                return Some(&bytes[..i]);
+            }
+            b'\\' | 0..=31 | 127..=255 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Compare a single string member without building a JSON tree. Accept only
 /// compact, unescaped ASCII objects with string, boolean, null or object values.
 /// Any uncertainty (including a malformed suffix) leaves the normal resolver
 /// in charge. Bounds keep both stack use and duplicate checks small.
 fn compact_json_text_eq(raw: &[u8], key: &str, expected: &str) -> Option<bool> {
-    fn string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-        let bytes = input.strip_prefix(b"\"")?;
-        for (i, byte) in bytes.iter().copied().enumerate() {
-            match byte {
-                b'"' => {
-                    *input = &bytes[i + 1..];
-                    return Some(&bytes[..i]);
-                }
-                b'\\' | 0..=31 | 127..=255 => return None,
-                _ => {}
-            }
-        }
-        None
-    }
-
     fn object<'a>(
         input: &mut &'a [u8],
         key: &[u8],
@@ -723,7 +740,7 @@ fn compact_json_text_eq(raw: &[u8], key: &str, expected: &str) -> Option<bool> {
         }
         let mut keys: [&[u8]; 8] = [&[]; 8];
         for index in 0..keys.len() {
-            let name = string(input)?;
+            let name = take_compact_json_string(input)?;
             if keys[..index]
                 .iter()
                 .any(|other| name.eq_ignore_ascii_case(other))
@@ -736,11 +753,11 @@ fn compact_json_text_eq(raw: &[u8], key: &str, expected: &str) -> Option<bool> {
                 if name != key {
                     return None;
                 }
-                *found = Some(string(input)?);
+                *found = Some(take_compact_json_string(input)?);
             } else {
                 match input.first()? {
                     b'"' => {
-                        string(input)?;
+                        take_compact_json_string(input)?;
                     }
                     b'{' => object(input, key, depth + 1, found)?,
                     b't' => *input = input.strip_prefix(b"true")?,
@@ -1326,6 +1343,40 @@ impl DocFilterNode {
     }
 }
 
+#[inline]
+fn fold_text_any(state: FilterVerdict, needle: &Value, item: Option<&[u8]>) -> FilterVerdict {
+    match (state, needle, item) {
+        (FilterVerdict::True, _, _) => FilterVerdict::True,
+        (_, Value::Null, _) | (_, _, None) => FilterVerdict::Unknown,
+        (_, Value::Text(text), Some(item)) if item == text.as_bytes() => FilterVerdict::True,
+        _ => state,
+    }
+}
+
+fn compact_json_text_any(raw: &[u8], needle: &Value) -> Option<FilterVerdict> {
+    if !matches!(needle, Value::Text(_) | Value::Null) {
+        return None;
+    }
+    let mut input = raw.strip_prefix(b"[")?.strip_suffix(b"]")?;
+    let mut state = FilterVerdict::False;
+    if input.is_empty() {
+        return Some(state);
+    }
+    loop {
+        let item = if let Some(rest) = input.strip_prefix(b"null") {
+            input = rest;
+            None
+        } else {
+            Some(take_compact_json_string(&mut input)?)
+        };
+        state = fold_text_any(state, needle, item);
+        if input.is_empty() {
+            return Some(state);
+        }
+        input = input.strip_prefix(b",")?;
+    }
+}
+
 fn evaluate_doc_equal_any(
     needle: &Value,
     resolved: ResolvedDocValue<'_>,
@@ -1339,6 +1390,9 @@ fn evaluate_doc_equal_any(
         | ResolvedDocValue::Borrowed(BorrowedDocValue::Secret { .. })
         | ResolvedDocValue::Owned(Value::Secret(_)) => return Ok(FilterVerdict::BailSecret),
         ResolvedDocValue::Borrowed(BorrowedDocValue::Json(bytes)) => {
+            if let Some(verdict) = compact_json_text_any(bytes, needle) {
+                return Ok(verdict);
+            }
             reddb_engine::query::runtime::values::decode_json_array(bytes).unwrap_or(Value::Null)
         }
         ResolvedDocValue::Borrowed(BorrowedDocValue::Other { offset }) => {
@@ -1347,14 +1401,7 @@ fn evaluate_doc_equal_any(
                     body,
                     offset,
                     FilterVerdict::False,
-                    |state, item| match (state, needle, item) {
-                        (FilterVerdict::True, _, _) => FilterVerdict::True,
-                        (_, Value::Null, _) | (_, _, None) => FilterVerdict::Unknown,
-                        (_, Value::Text(text), Some(item)) if item == text.as_ref() => {
-                            FilterVerdict::True
-                        }
-                        _ => state,
-                    },
+                    |state, item| fold_text_any(state, needle, item.map(str::as_bytes)),
                 )?;
                 if let Some(verdict) = verdict {
                     return Ok(verdict);
@@ -1533,6 +1580,7 @@ fn materialize_borrowed_document_record(
     table_name: &str,
     projected_roots: Option<&[&str]>,
     body_slots: &[usize],
+    projection: Option<&DirectDocProjection>,
     observed: Option<&DocumentScanCounters>,
 ) -> Result<Option<UnifiedRecord>, DocBodyError> {
     let projected_roots = projected_roots.filter(|cols| cols.len() <= MAX_DOC_ROOT_FIELDS);
@@ -1552,6 +1600,11 @@ fn materialize_borrowed_document_record(
     }
     if projected_roots.is_none() || body.is_some() {
         return whole_document_record(doc, table_name, body);
+    }
+    if let Some(projection) = projection {
+        if let Some(row) = projection.read(doc.body, &offsets)? {
+            return Ok(Some(row));
+        }
     }
     let mut record =
         UnifiedRecord::with_capacity(12 + projected_roots.map_or(8, |cols| cols.len()));
@@ -1658,6 +1711,127 @@ fn entity_record_contains_secret_on_cols(record: &UnifiedRecord, cols: Option<&[
 
 // ── Path 1: Paged Document SELECT (Filtered, Unfiltered, & Nested Dotted) ───
 
+struct DirectDocField {
+    literal: usize,
+    root: usize,
+    tail: Vec<CompiledDocumentSegment>,
+}
+
+struct DirectDocProjection {
+    fields: Vec<DirectDocField>,
+    source: Arc<Vec<Arc<str>>>,
+    labels: Arc<Vec<Arc<str>>>,
+    hidden: Vec<usize>,
+}
+
+impl DirectDocProjection {
+    fn compile(
+        roots: &[String],
+        paths: &[usize],
+        projections: &[Projection],
+        uses_document_projection: bool,
+    ) -> Option<Self> {
+        let mut fields = Vec::new();
+        let mut source = Vec::<Arc<str>>::new();
+        let mut labels = Vec::<Arc<str>>::new();
+        for (index, &literal) in paths.iter().enumerate() {
+            let path = &roots[literal];
+            if source.iter().any(|key| key.as_ref() == path) {
+                if index < projections.len() {
+                    return None;
+                }
+                continue;
+            }
+            let mut parts = parse_runtime_document_path(path).into_iter();
+            let mut name = parts.next()?;
+            if name == "body" {
+                name = parts.next()?;
+                if !path.starts_with("body.")
+                    || !parts.as_slice().is_empty()
+                    || matches!(name.as_str(), "body" | "rid" | "entity_id")
+                {
+                    return None;
+                }
+            }
+            let root = roots.iter().position(|key| *key == name)?;
+            if let Some(projection) = projections.get(index) {
+                if root != literal
+                    && !uses_document_projection
+                    && !matches!(projection, Projection::Field(_, _))
+                {
+                    return None;
+                }
+                let label = reddb_engine::query::labels::projection_name(projection);
+                if labels.iter().any(|key| key.as_ref() == label) {
+                    return None;
+                }
+                labels.push(Arc::from(label));
+            }
+            source.push(Arc::from(path.as_str()));
+            fields.push(DirectDocField {
+                literal,
+                root,
+                tail: parts.map(CompiledDocumentSegment::from).collect(),
+            });
+        }
+        let hidden = (labels.len()..source.len()).rev().collect();
+        Some(Self {
+            fields,
+            source: Arc::new(source),
+            labels: Arc::new(labels),
+            hidden,
+        })
+    }
+
+    fn read(
+        &self,
+        body: &[u8],
+        offsets: &[Option<u32>],
+    ) -> Result<Option<UnifiedRecord>, DocBodyError> {
+        let mut values = Vec::with_capacity(self.fields.len());
+        for field in &self.fields {
+            if field.literal != field.root && offsets[field.literal].is_some() {
+                return Ok(None);
+            }
+            let Some(offset) = offsets[field.root] else {
+                return Ok(None);
+            };
+            let borrowed = decode_borrowed_value_at_offset(body, offset)?;
+            if matches!(borrowed, BorrowedDocValue::Secret { .. }) {
+                return Ok(None);
+            }
+            let value = if field.tail.is_empty() {
+                borrowed.to_owned_value(body)?
+            } else {
+                if matches!(borrowed, BorrowedDocValue::Json(bytes) if bytes.starts_with(document_body_codec::MAGIC))
+                {
+                    return Ok(None);
+                }
+                let Some(value) = resolve_nested_from_borrowed(borrowed, body, &field.tail)?
+                    .to_owned_value(body)?
+                else {
+                    return Ok(None);
+                };
+                value
+            };
+            if matches!(value, Value::Secret(_)) {
+                return Ok(None);
+            }
+            values.push(value);
+        }
+        Ok(Some(UnifiedRecord::with_schema(
+            Arc::clone(&self.source),
+            values,
+        )))
+    }
+}
+
+struct DocSelectRoots {
+    names: Vec<String>,
+    body_slots: Vec<usize>,
+    projection: Option<DirectDocProjection>,
+}
+
 /// Collect top-level root names needed by `projections` + `order_by` so
 /// materialized `UnifiedRecord`s only decode required RDOC fields.
 /// Returns `None` when `SELECT *` or `"body"` or an unanalyzable expression
@@ -1667,12 +1841,14 @@ fn collect_needed_select_roots(
     order_by: &[OrderByClause],
     table_name: &str,
     table_alias: &str,
-) -> Option<(Vec<String>, Vec<usize>)> {
+    uses_document_projection: bool,
+) -> Option<DocSelectRoots> {
     if projections.is_empty() {
         return None;
     }
     let mut roots = DocRootRegistry::default();
     let mut body_slots = Vec::new();
+    let mut paths = Vec::new();
     let mut push_field = |field: &FieldRef| -> Option<()> {
         let FieldRef::TableColumn { table, column } = field else {
             return None;
@@ -1693,7 +1869,7 @@ fn collect_needed_select_roots(
         if root.eq_ignore_ascii_case("metadata") {
             return None;
         }
-        roots.intern(path)?;
+        paths.push(roots.intern(path)?);
         if let Some(rest) = path.strip_prefix("body.") {
             let inner = rest.split(['.', '[']).next().filter(|s| !s.is_empty())?;
             body_slots.push(roots.intern(inner)?);
@@ -1721,7 +1897,13 @@ fn collect_needed_select_roots(
         }
         push_field(&order.field)?;
     }
-    Some((roots.names, body_slots))
+    let projection =
+        DirectDocProjection::compile(&roots.names, &paths, projections, uses_document_projection);
+    Some(DocSelectRoots {
+        names: roots.names,
+        body_slots,
+        projection,
+    })
 }
 
 /// Zero-copy leaf-batched borrowed scan for paged `CollectionModel::Document`
@@ -1776,6 +1958,7 @@ pub(super) fn try_scan_paged_document_records(
         &filter_roots,
         want_projected_roots.as_deref(),
         &[],
+        None,
         limit,
         snapshot,
     )?;
@@ -1817,11 +2000,20 @@ pub(super) fn try_execute_paged_document_path_select(
         table_name,
         table_alias,
     );
-    let needed_roots =
-        collect_needed_select_roots(effective_projections, &order_by, table_name, table_alias);
-    let (projected_roots, body_slots) = match &needed_roots {
-        Some((roots, slots)) => (Some(roots.as_slice()), slots.as_slice()),
-        None => (None, &[][..]),
+    let needed_roots = collect_needed_select_roots(
+        effective_projections,
+        &order_by,
+        table_name,
+        table_alias,
+        uses_document_projection,
+    );
+    let (projected_roots, body_slots, projection) = match &needed_roots {
+        Some(roots) => (
+            Some(roots.names.as_slice()),
+            roots.body_slots.as_slice(),
+            roots.projection.as_ref(),
+        ),
+        None => (None, &[][..], None),
     };
 
     let explicit_limit = query.limit;
@@ -1843,6 +2035,7 @@ pub(super) fn try_execute_paged_document_path_select(
         &filter_roots,
         projected_roots,
         body_slots,
+        projection,
         scan_limit,
         snapshot.as_ref(),
     )?
@@ -1876,20 +2069,26 @@ pub(super) fn try_execute_paged_document_path_select(
     }
 
     if !matches!(effective_projections, [Projection::All]) {
-        records = records
-            .iter()
-            .map(|record| {
-                project_runtime_record_with_db(
-                    Some(db),
-                    record,
-                    effective_projections,
-                    Some(table_name),
-                    Some(table_alias),
-                    uses_document_projection,
-                    false,
-                )
-            })
-            .collect::<RedDBResult<Vec<_>>>()?;
+        for record in &mut records {
+            if let Some(plan) = projection {
+                if record
+                    .columnar_schema()
+                    .is_some_and(|s| Arc::ptr_eq(s, &plan.source))
+                {
+                    record.drop_places(&plan.hidden, &plan.labels);
+                    continue;
+                }
+            }
+            *record = project_runtime_record_with_db(
+                Some(db),
+                record,
+                effective_projections,
+                Some(table_name),
+                Some(table_alias),
+                uses_document_projection,
+                false,
+            )?;
+        }
     }
 
     Ok(Some(records))
@@ -1964,6 +2163,7 @@ fn execute_borrowed_document_select_core(
     filter_roots: &DocRootRegistry,
     projected_roots: Option<&[String]>,
     body_slots: &[usize],
+    projection: Option<&DirectDocProjection>,
     limit: usize,
     snapshot: Option<&SnapshotContext>,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
@@ -1979,10 +2179,11 @@ fn execute_borrowed_document_select_core(
     let proj_root_strs: Option<Vec<&str>> =
         projected_roots.map(|cols| cols.iter().map(String::as_str).collect());
 
-    let workers = resolve_doc_scan_workers(db, manager.count());
+    let workers = resolve_doc_scan_workers(db, manager);
     let use_parallel = !cfg!(target_family = "wasm")
         && limit == usize::MAX
-        && !budget_active
+        && (!budget_active || manager.has_backing())
+        && !crate::runtime::function_budget::stored_function_active()
         && workers > 1
         && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
 
@@ -2013,6 +2214,7 @@ fn execute_borrowed_document_select_core(
                 table_name,
                 proj_root_strs.as_deref(),
                 body_slots,
+                projection,
                 observed.as_ref(),
             ) {
                 Ok(Some(rec)) => {
@@ -2464,6 +2666,7 @@ fn execute_borrowed_document_select_core(
         if bail_flag.load(AtomicOrdering::Acquire) {
             return Ok(None);
         }
+        cancel.check()?;
         record_completed_scan(metrics, observed.as_ref());
         return Ok(Some(flatten_worker_select_chunks(worker_accs)));
     }
@@ -2901,7 +3104,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
     let root_strs = all_roots.as_str_slice();
     let observed = scan_metrics::active().then(DocumentScanCounters::default);
     let group_count = group_sources.len();
-    let workers = resolve_doc_scan_workers(db, manager.count());
+    let workers = resolve_doc_scan_workers(db, manager);
 
     let process_borrowed_doc = |acc: &mut WorkerDocAggTable<'_>,
                                 doc: &BorrowedDocumentEnvelope<'_>|
@@ -3209,14 +3412,14 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         };
 
     let use_parallel = !cfg!(target_family = "wasm")
-        && !budget_active
+        && !crate::runtime::function_budget::stored_function_active()
         && workers > 1
         && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
 
     // ── Resident Path (`!manager.has_backing()`, `B-42b`) ───────────────────
     if !manager.has_backing() {
         #[cfg(not(target_family = "wasm"))]
-        if use_parallel {
+        if use_parallel && !budget_active {
             let seg_ids = manager.segment_ids();
             if seg_ids.len() == 1 {
                 let only_seg_id = seg_ids[0];
@@ -3469,7 +3672,12 @@ pub(super) fn try_accumulate_paged_document_aggregate(
 
     // ── Paged Path (`manager.has_backing()`, `B-42`) ────────────────────────
     #[cfg(not(target_family = "wasm"))]
-    if use_parallel {
+    if use_parallel
+        && group_count == 0
+        && agg_ops
+            .iter()
+            .all(|op| matches!(op, DocAggOp::CountOnly { .. }))
+    {
         let bail_flag = AtomicBool::new(false);
         let cancel_err: parking_lot::Mutex<Option<RedDBError>> = parking_lot::Mutex::new(None);
         let cancel_ref = &cancel;
@@ -3523,6 +3731,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         if bail_flag.load(AtomicOrdering::Acquire) {
             return Ok(PagedDocumentAggOutcome::Fallback);
         }
+        cancel.check()?;
         record_completed_scan(metrics, observed.as_ref());
         return Ok(merge_worker_agg_tables(worker_accs));
     }
@@ -3785,6 +3994,146 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn paged_scans_with_a_request_deadline_count_worker_reads_and_observe_cancellation() {
+        use crate::runtime::query_budget::{RequestCancellation, Scope};
+        use crate::runtime::resource_limits::ResourceLimits;
+        use std::sync::atomic::AtomicU64;
+        use std::time::Duration;
+
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+        let _enabled = ScopedBorrowedDocScanOverride::force(true);
+        let (_dir, rt) = make_paged_runtime();
+        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
+            .unwrap();
+        let padding = Value::text("d".repeat(320));
+        for i in 1..=1024 {
+            insert_scan_fixture(
+                &rt,
+                i,
+                &[
+                    ("n", &Value::Integer(i as i64)),
+                    ("tenant", &Value::text(format!("group{}", i % 5))),
+                    ("meta", &Value::Json(br#"{"org":"team"}"#.to_vec())),
+                    ("padding", &padding),
+                ],
+            );
+        }
+        rt.checkpoint().unwrap();
+        let request = RequestCancellation::new();
+        let _installed = request.install();
+        let limits = ResourceLimits {
+            max_query_duration: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let slots = AtomicU64::new(0);
+        let _budget = Scope::enter(&limits, &slots).unwrap();
+        let select = "SELECT n FROM catalog_fixture_rows WHERE meta.org = 'team'";
+        let aggregate =
+            "SELECT COUNT(*) AS c FROM catalog_fixture_rows WHERE meta.org = 'team' AND n > 12";
+        let grouped = "SELECT tenant, COUNT(*) AS c FROM catalog_fixture_rows WHERE n > 12 GROUP BY tenant ORDER BY tenant";
+        for sql in [select, aggregate, grouped] {
+            let _serial = ScopedResidentDocWorkersOverride::force(1);
+            let _ = query_records(&rt, sql);
+            let _ = take_last_borrowed_doc_scan_metrics();
+            let (expected, serial) = scan_metrics::capture(|| query_records(&rt, sql));
+            let serial_scan = take_last_borrowed_doc_scan_metrics().expect(sql);
+            assert!(serial_scan.leaf_visits >= 8, "{sql}");
+            assert!(
+                serial.logical_page_reads >= serial_scan.leaf_visits,
+                "{sql}"
+            );
+            let _parallel = ScopedResidentDocWorkersOverride::force(4);
+            let _ = take_last_borrowed_doc_scan_metrics();
+            let (actual, parallel) = scan_metrics::capture(|| query_records(&rt, sql));
+            let metrics = take_last_borrowed_doc_scan_metrics().expect(sql);
+            assert_eq!(metrics.workers_used > 1, sql != grouped, "{sql}");
+            assert_eq!(serial_scan.leaf_visits, metrics.leaf_visits, "{sql}");
+            assert!(parallel.logical_page_reads >= metrics.leaf_visits, "{sql}");
+            assert_eq!(parallel.document_scan.unwrap().scanned, 1024, "{sql}");
+            assert_records_eq(&actual, &expected, sql);
+        }
+        let _parallel = ScopedResidentDocWorkersOverride::force(4);
+        let _ = take_last_borrowed_doc_scan_metrics();
+        assert_eq!(query_records(&rt, &format!("{select} LIMIT 5")).len(), 5);
+        assert_eq!(
+            take_last_borrowed_doc_scan_metrics().unwrap().workers_used,
+            1
+        );
+        request.cancel();
+        let failure = rt.execute_query(select).err().expect("cancelled request");
+        assert!(failure.to_string().contains("query_cancelled"), "{failure}");
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn paged_ties_and_floating_sums_match_sequential_order_with_an_overlay() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+        let _enabled = ScopedBorrowedDocScanOverride::force(true);
+        let (_dir, rt) = make_paged_runtime();
+        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
+            .unwrap();
+        let padding = Value::text("z".repeat(320));
+        for i in 1..=1024 {
+            let mut body = Vec::new();
+            document_body_codec::encode(
+                &[
+                    ("n", &Value::Integer(i as i64)),
+                    ("rank_key", &Value::Integer(1)),
+                    ("x", &Value::Float(if i == 1024 { 1e16 } else { 0.0 })),
+                    (
+                        "meta",
+                        &Value::Json(if i == 1 || i == 1024 {
+                            br#"{"org":"team"}"#.to_vec()
+                        } else {
+                            br#"{"org":"other"}"#.to_vec()
+                        }),
+                    ),
+                    ("padding", &padding),
+                ],
+                &mut body,
+            )
+            .unwrap();
+            let mut fields = StdHashMap::from([("body".to_string(), Value::Json(body))]);
+            if i == 1 {
+                fields.insert("envelope_extra".to_string(), Value::Boolean(true));
+            }
+            insert_raw_document_entity(&rt, "catalog_fixture_rows", i, fields);
+        }
+        rt.checkpoint().unwrap();
+        for (i, x) in [(1025, -1e16), (1026, 1.0)] {
+            insert_scan_fixture(
+                &rt,
+                i,
+                &[("x", &Value::Float(x)), ("n", &Value::Integer(i as i64))],
+            );
+        }
+        let tied =
+            "SELECT n FROM catalog_fixture_rows WHERE meta.org = 'team' ORDER BY rank_key LIMIT 1";
+        let sum = "SELECT SUM(x) AS total FROM catalog_fixture_rows WHERE n > 0";
+        for sql in [tied, sum] {
+            let _serial = ScopedResidentDocWorkersOverride::force(1);
+            let expected = query_records(&rt, sql);
+            assert_eq!(expected.len(), 1);
+            let _parallel = ScopedResidentDocWorkersOverride::force(4);
+            let _ = take_last_borrowed_doc_scan_metrics();
+            let actual = query_records(&rt, sql);
+            assert_records_eq(&actual, &expected, sql);
+            let metrics = take_last_borrowed_doc_scan_metrics().expect(sql);
+            if sql == tied {
+                assert!(metrics.workers_used > 1);
+                assert!(metrics.fallback_entity_rows > 0);
+            } else {
+                assert_eq!(metrics.workers_used, 1);
+            }
+        }
+    }
+
+    #[test]
     fn a_user_kind_does_not_hide_the_document_from_body_predicates() {
         let _lock = borrowed_doc_scan_override_lock();
         let _bmp_lock = doc_bitmap_override_lock();
@@ -3831,6 +4180,60 @@ mod tests {
                 assert_eq!(rows[0].get(column), Some(&Value::Null), "{column}");
             }
             assert_eq!(rows[0].get("buyer"), Some(&Value::text("Ana")));
+        }
+    }
+
+    #[test]
+    fn document_path_projection_sorts_mixed_rows_without_returning_hidden_fields() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+        let (_dir, rt) = make_paged_runtime();
+        rt.execute_query("CREATE DOCUMENT orders").unwrap();
+        for json in [
+            r#"{"n":1,"rank_key":5,"items":[{"sku":"B"},{"sku":"x"}]}"#,
+            r#"{"n":2,"rank_key":1,"items":[{"sku":"A"}]}"#,
+            r#"{"n":3,"rank_key":6,"items":[]}"#,
+            r#"{"n":4,"rank_key":3,"items":[{"SKU":"D"}]}"#,
+            r#"{"n":5,"rank_key":2,"items":[{"sku":null}]}"#,
+            r#"{"n":6,"rank_key":4,"items":[{"sku":"A"}]}"#,
+        ] {
+            rt.execute_query(&format!("INSERT INTO orders DOCUMENT VALUES ({json})"))
+                .unwrap();
+        }
+        for paged in [false, true] {
+            if paged {
+                rt.checkpoint().unwrap();
+            }
+            let rows = check_selective_document_rows(
+                &rt,
+                "SELECT body.n AS rank_key, items[0].sku AS code FROM orders \
+                 WHERE body.n > 0 ORDER BY body.rank_key",
+            );
+            assert_eq!(rows.len(), 6);
+            for (row, (id, code)) in rows.iter().zip([
+                (2, Some("A")),
+                (5, None),
+                (4, Some("D")),
+                (6, Some("A")),
+                (1, Some("B")),
+                (3, None),
+            ]) {
+                assert_eq!(row.field_count(), 2);
+                assert_eq!(row.get("rank_key"), Some(&Value::Integer(id)));
+                assert_eq!(
+                    row.get("code"),
+                    Some(&code.map(Value::text).unwrap_or(Value::Null))
+                );
+            }
+            let limited = check_selective_document_rows(
+                &rt,
+                "SELECT body.n AS order_no, items[0].sku AS code FROM orders \
+                 WHERE body.n > 0 ORDER BY code ASC NULLS LAST, order_no DESC LIMIT 2",
+            );
+            assert_eq!(limited.len(), 2);
+            assert_eq!(limited[0].get("order_no"), Some(&Value::Integer(6)));
+            assert_eq!(limited[1].get("order_no"), Some(&Value::Integer(2)));
         }
     }
 
@@ -5966,6 +6369,62 @@ mod tests {
                         .map(|id| Some(Value::Integer(id)))
                         .collect::<Vec<_>>(),
                     "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_document_any_matches_json_decoder_and_validates_suffixes() {
+        use reddb_engine::query::runtime::values::{equal_any, runtime_values_equal};
+
+        for (raw, compact) in [
+            ("[]", true),
+            ("[null]", true),
+            (r#"["cor10","COR1",""]"#, true),
+            (r#"["a,b",null,"cor1"]"#, true),
+            (r#"["cor1",null,"x]"]"#, true),
+            (r#"["cor10",null]"#, true),
+            (r#"["cor\u0031"]"#, false),
+            (r#"["café"]"#, false),
+            (r#"[ "cor1" ]"#, false),
+            (r#"["cor1",7,false,{}]"#, false),
+            (r#"["cor1",["x"]]"#, false),
+            (r#"["cor1",]"#, false),
+            (r#"["cor1",nullx]"#, false),
+            (r#"["cor1"]trailing"#, false),
+            (r#"["cor1","unterminated]"#, false),
+            (r#""cor1""#, false),
+        ] {
+            let bytes = raw.as_bytes();
+            let array = Value::Json(bytes.to_vec());
+            for needle in [
+                Value::text("cor1"),
+                Value::text(""),
+                Value::text("café"),
+                Value::Null,
+                Value::Integer(7),
+            ] {
+                let expected = match equal_any(&needle, &array, |a, b| {
+                    Ok::<_, ()>(runtime_values_equal(a, b))
+                })
+                .unwrap()
+                {
+                    Some(true) => FilterVerdict::True,
+                    Some(false) => FilterVerdict::False,
+                    None => FilterVerdict::Unknown,
+                };
+                let fast = compact_json_text_any(bytes, &needle);
+                assert_eq!(
+                    fast,
+                    (compact && !matches!(needle, Value::Integer(_))).then_some(expected),
+                    "{needle:?} = ANY({raw})"
+                );
+                let resolved = ResolvedDocValue::Borrowed(BorrowedDocValue::Json(bytes));
+                assert_eq!(
+                    evaluate_doc_equal_any(&needle, resolved, &[], false).unwrap(),
+                    expected,
+                    "{needle:?} = ANY({raw})"
                 );
             }
         }
