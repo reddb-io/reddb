@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 232" width="1200" height="232" role="img" aria-labelledby="title desc">
+  <title id="title">RedDB command line — red server</title>
+  <desc id="desc">The red connect client connects to the RedDB server on 127.0.0.1 port 5050. The server owns flights.rdb.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1">
+      <stop stop-color="#10151e"/>
+      <stop offset="1" stop-color="#070a10"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ff2056" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#ff2056" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#b3c4db" stroke-opacity=".08"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="232" rx="20"/></clipPath>
+    <linearGradient id="rule">
+      <stop stop-color="#ff2056"/><stop offset="1" stop-color="#ff2056" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="disk">
+      <stop stop-color="#2f192b"/><stop offset=".35" stop-color="#63203b"/><stop offset="1" stop-color="#2b1223"/>
+    </linearGradient>
+    <g id="page" stroke="#ff577e" stroke-width="2.5">
+      <path d="M-52 0V22A52 15 0 0 0 52 22V0Z" fill="url(#disk)"/>
+      <ellipse rx="52" ry="15" fill="#42162a"/>
+      <circle cx="30" cy="23" r="2" fill="#fff"/>
+    </g>
+  </defs>
+  <g clip-path="url(#frame)" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">
+    <rect width="1200" height="232" fill="url(#bg)"/>
+    <ellipse cx="85" cy="0" rx="465" ry="208.8" fill="url(#glow)"/>
+    <rect width="1200" height="232" fill="url(#grid)"/>
+    <text x="62" y="55" font-size="22" fill="#ff537b" letter-spacing="3">COMMAND LINE</text>
+    <text x="60" y="121" font-size="58" font-weight="bold" letter-spacing="-2">red server</text>
+    <rect x="64" y="144" width="190" height="4" fill="url(#rule)"/>
+    <text x="62" y="190" fill="#c2cfdf" font-size="24">127.0.0.1<tspan fill="#ff6489">:5050</tspan></text>
+    <ellipse cx="1000" cy="153" rx="260" ry="162" fill="url(#glow)" opacity=".5"/>
+    <g fill="none" stroke="#fc426c" stroke-width="3">
+      <path d="M593 96H747M881 96H1019" stroke-dasharray="5 8"/>
+      <path d="M683 87 695 96 683 105M953 87 965 96 953 105"/>
+    </g>
+    <g transform="translate(550 96)">
+      <rect x="-62" y="-47" width="124" height="94" rx="12" fill="#101520" stroke="#617088" stroke-width="2.5"/>
+      <path d="M-61 -21H61" stroke="#3d4554" stroke-width="2"/>
+      <circle cx="-45" cy="-33" r="4" fill="#ff537b"/><circle cx="-31" cy="-33" r="4" fill="#8394ab"/><circle cx="-17" cy="-33" r="4" fill="#65758a"/>
+      <path d="M-31 -2 -14 13 -31 28M-1 27H25" fill="none" stroke="#f0f6fc" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g transform="translate(814 96)">
+      <rect x="-66" y="-47" width="132" height="40" rx="9" fill="#181c29" stroke="#8e9eb5" stroke-width="2.5"/>
+      <rect x="-66" y="7" width="132" height="40" rx="9" fill="#181c29" stroke="#8e9eb5" stroke-width="2.5"/>
+      <path d="M-45 -27H-15M-45 27H-15" stroke="#b4c1d2" stroke-width="5" stroke-linecap="round"/>
+      <circle cx="42" cy="-27" r="5" fill="#57deab"/><circle cx="42" cy="27" r="5" fill="#57deab"/>
+    </g>
+    <use xlink:href="#page" x="1066" y="113"/><use xlink:href="#page" x="1066" y="86"/><use xlink:href="#page" x="1066" y="59"/>
+    <g font-size="23" text-anchor="middle">
+      <text x="550" y="193">red connect</text><text x="814" y="193">red server</text><text x="1066" y="193">flights.rdb</text>
+    </g>
+    <path d="M0 230H1200" stroke="#ff2056" stroke-width="4"/>
+  </g>
+</svg>
