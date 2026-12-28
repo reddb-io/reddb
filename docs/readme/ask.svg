@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 260" width="1200" height="260" role="img" aria-labelledby="title desc">
+  <title id="title">ASK — from a question to a cited answer</title>
+  <desc id="desc">The meeting point at Lisbon airport is the Blue desk. Citation 1 points to the Lisbon record in airport_guides.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1">
+      <stop stop-color="#10151e"/>
+      <stop offset="1" stop-color="#070a10"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ff2056" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#ff2056" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#b3c4db" stroke-opacity=".08"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="260" rx="20"/></clipPath>
+    <linearGradient id="rule">
+      <stop stop-color="#ff2056"/><stop offset="1" stop-color="#ff2056" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#frame)" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">
+    <rect width="1200" height="260" fill="url(#bg)"/>
+    <ellipse cx="85" cy="0" rx="465" ry="234" fill="url(#glow)"/>
+    <rect width="1200" height="260" fill="url(#grid)"/>
+    <text x="62" y="60" font-size="22" fill="#ff537b" letter-spacing="3">NATURAL LANGUAGE</text>
+    <text x="60" y="132" font-size="64" font-weight="bold" letter-spacing="-2">ASK <tspan fill="#ff537b">$1</tspan></text>
+    <rect x="63" y="156" width="190" height="4" fill="url(#rule)"/>
+    <text x="62" y="206" font-size="28" fill="#d3deeb">Where do we meet at LIS?</text>
+    <ellipse cx="936" cy="125" rx="305" ry="180" fill="url(#glow)" opacity=".6"/>
+    <rect x="634" y="31" width="416" height="86" rx="14" fill="#16141f" stroke="#ac3458" stroke-width="2"/>
+    <path d="M670 57H698Q703 57 703 62V80Q703 85 698 85H682L670 95V85Q665 85 665 80V62Q665 57 670 57Z" stroke="#ff6086" stroke-width="3" fill="none" stroke-linejoin="round"/>
+    <path d="M675 68H693M675 75H687" stroke="#ff6086" stroke-width="3" stroke-linecap="round"/>
+    <text x="733" y="84" font-size="32" font-weight="bold">Blue desk</text>
+    <rect x="942" y="51" width="82" height="46" rx="12" fill="#45172a" stroke="#ff5279" stroke-width="2"/>
+    <text x="983" y="82" fill="#ffa2ba" text-anchor="middle" font-size="25">[^1]</text>
+    <path d="M1024 74H1092Q1115 74 1115 97V145" fill="none" stroke="#ff537b" stroke-width="3" stroke-dasharray="6 6"/>
+    <path d="M1107 134 1115 148 1123 134Z" fill="#ff537b"/>
+    <rect x="716" y="155" width="438" height="78" rx="13" fill="#10141e" stroke="#454354" stroke-width="2"/>
+    <text x="742" y="205" fill="#8dccff" font-weight="bold" font-size="34">{}</text>
+    <text x="811" y="202" font-size="24">airport_guides <tspan fill="#93a0b4">·</tspan> <tspan fill="#8dccff">LIS</tspan></text>
+    <path d="M0 258H1200" stroke="#ff2056" stroke-width="4"/>
+  </g>
+</svg>

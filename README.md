@@ -35,6 +35,8 @@ You should see **Blue desk** for Lisbon and **Orange desk** for Madrid. Try repl
 <summary><strong>Run the same query locally with Node.js</strong></summary>
 
 With Node.js 22 or later, save this as `airports.mjs`. The SDK opens a fresh in-memory database on each run.
+The SDK binds values on each `db.query(sql, values)` call. The first value goes to `$1`, the second
+to `$2`, and so on. Keep the placeholders unquoted and pass the values separately.
 
 ```js
 import { connect } from '@reddb-io/sdk'
@@ -43,7 +45,7 @@ const db = await connect('memory://')
 try {
   await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY, city TEXT)')
   await db.query(`INSERT INTO flight_airports (code, city)
-    VALUES ('LIS', 'Lisbon'), ('MAD', 'Madrid')`)
+    VALUES ($1, $2), ($3, $4)`, ['LIS', 'Lisbon', 'MAD', 'Madrid'])
 
   await db.query('CREATE DOCUMENT airport_guides')
   await db.query(`INSERT INTO airport_guides DOCUMENT VALUES
@@ -57,9 +59,9 @@ try {
     FROM flight_airports a
     JOIN airport_guides g
       ON g.airport_code = a.code
-    WHERE a.code IN ('LIS', 'MAD')
+    WHERE a.code IN ($1, $2)
     ORDER BY a.code
-  `)
+  `, ['LIS', 'MAD'])
   console.table(rows)
 } finally {
   await db.close()
@@ -93,7 +95,60 @@ Choose a [model](https://docs.reddb.io/guide/collection-models/) for each collec
 In the [route planner](https://docs.reddb.io/lab/route-selection/), **BFS** picks the direct flight.
 **Dijkstra** finds a cheaper route through Madrid for €95. Change the direct fare to see when the two algorithms agree.
 
-## Start a local server
+## Get a cited answer with `ASK`
+
+<img src="./docs/readme/ask.svg" width="100%" alt="ASK uses the Lisbon arrival guide to answer a question about the meeting point. The citation links the Blue desk answer to its source.">
+
+Ask a question about your records in plain language. For a factual lookup, the model proposes
+a read-only query. RedDB runs it with your permissions and sends the results to the model for
+a cited answer. The provider can receive your question, schema details and selected data.
+
+With Ollama running locally, set `REDDB_AI_MODEL` to the name of an installed chat model before
+starting RedDB. On a database with the airport guides, try this statement.
+
+```sql
+ASK 'Where do we meet at LIS?'
+USING ollama
+```
+
+To ask the same question in the [Node.js example](#quick-start), add these lines after
+`console.table(rows)` in `airports.mjs` and run it again.
+
+```js
+const question =
+  'Where do we meet at LIS?'
+const result = await db.query(
+  'ASK $1 USING ollama',
+  [question]
+)
+console.log(result.answer)
+console.log(result.sources_flat)
+```
+
+Look for **Blue desk** in the answer. A citation such as `[^1]` points to `result.sources_flat[0]`,
+where you can check the record behind the answer.
+
+To preview the first proposed action, use `ASK $1 USING ollama PLAN`. RedDB still calls the model,
+then stops before executing the action or generating an answer.
+See the [ASK reference](./docs/legacy/query/search-commands.md#ask) and [provider setup](./docs/legacy/guides/ai-providers.md).
+
+## Choose a deployment
+
+Start with who needs to share the data and where it should live between runs.
+
+| Deployment | When to use it |
+| --- | --- |
+| [Embedded](https://docs.reddb.io/guide/embedded/) | One app owns the database. Use `memory://` for a test or `file:///` with an absolute path to keep data on disk. |
+| [Browser](https://docs.reddb.io/guide/embedded/#browser) | Run RedDB in a WebAssembly worker. Saved files stay local to the site and browser profile. |
+| [Server](https://docs.reddb.io/guide/server/) | Several clients share one database over the network. The server owns the files. |
+| [Primary and replicas](https://docs.reddb.io/guide/server/#primary) | Spread reads across replicas. Use the primary for writes and for reads that must see the latest write. |
+| [Cluster](https://docs.reddb.io/guide/cluster/) | Split a collection into ranges with different writers. Keep multi-writer clusters on a private network because they lack login support. |
+| [Serverless](https://docs.reddb.io/guide/serverless/) | Stop compute between runs. A new writer restores data from remote storage using the same database key. |
+
+For managed hosting, create a database on [RedDB Cloud](https://reddb.io/).
+Check [driver support](https://docs.reddb.io/guide/drivers/#coverage) for your deployment.
+
+### Start a local server
 
 <img src="./docs/readme/server.svg" width="100%" alt="The red connect client talks to red server on 127.0.0.1 port 5050. The server stores data in flights.rdb.">
 
@@ -112,14 +167,21 @@ red connect --query "SELECT 'LIS' AS code" 127.0.0.1:5050
 
 Press **Ctrl+C** in the first terminal to stop the server.
 
+**Prepared statements.** Add `--pg-bind 127.0.0.1:5432` to the server command to enable the
+[PostgreSQL listener](https://docs.reddb.io/guide/postgresql/#pgx). With Go’s `pgx` driver, call
+`conn.Prepare(ctx, name, sql)` once on a connection, then reuse that name with
+`conn.Query(ctx, name, value1, value2)` to bind new values to `$1` and `$2`.
+
+Running [RedDB in Docker](https://docs.reddb.io/guide/server/#container)? Mount a persistent volume at `/data`.
+
 For a [cold backup](./docs/legacy/operations/backup.md), **stop the server and copy the entire data directory**.
 The files beside the `.rdb` file can contain the newest writes.
 
 ## Build with RedDB
 
-- **Embed the engine** with the [Rust client](./crates/reddb-client/), [JavaScript SDK](./drivers/js/) or [WebAssembly package](./packages/browser/). [Open a database](https://docs.reddb.io/guide/embedded/) in memory or on disk.
-- **Connect to a server** over RedWire, HTTP, gRPC or the [PostgreSQL listener](https://docs.reddb.io/guide/postgresql/). See [Docker and replication](https://docs.reddb.io/guide/server/) and [driver support](https://docs.reddb.io/guide/drivers/#coverage).
-- **Ask questions about your data** with `ASK` and a [configured AI provider](./docs/legacy/guides/ai-providers.md). Connect agents through [MCP](./packages/mcp/) or [ACP](./docs/legacy/api/acp.md).
+- **Embedded** · [Rust client](./crates/reddb-client/) · [JavaScript SDK](./drivers/js/) · [WebAssembly](./packages/browser/)
+- **Server** · [RedWire, HTTP and gRPC](https://docs.reddb.io/guide/drivers/) · [PostgreSQL clients](https://docs.reddb.io/guide/postgresql/)
+- **Agents** · [MCP tools](./packages/mcp/) · [ACP sessions with ASK](./docs/legacy/api/acp.md)
 
 ### Reference
 
