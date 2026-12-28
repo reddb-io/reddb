@@ -276,6 +276,7 @@ fn latest_tagged_series(
 
 fn resident_series_maximum(
     manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
+    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
     series: u64,
 ) -> RedDBResult<Option<(UnifiedEntity, SegmentScanStats)>> {
     use crate::storage::{EntityId, SegmentManager};
@@ -305,8 +306,8 @@ fn resident_series_maximum(
         point
     } else {
         let mut points = HashMap::new();
-        stats = crate::runtime::function_budget::scan(
-            |visit| manager.for_each_entity_zoned_with_stats(&[], visit),
+        let Some(scanned) = crate::runtime::function_budget::scan(
+            |visit| manager.scan_resident_if_all_visible(snapshot, visit),
             |entity| {
                 let EntityData::TimeSeries(point) = &entity.data else {
                     return true;
@@ -326,7 +327,11 @@ fn resident_series_maximum(
                 }
                 true
             },
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
+        stats = scanned;
         if manager.has_backing() || revisions != manager.checkpoint_revisions() {
             return Ok(None);
         }
@@ -4216,7 +4221,7 @@ fn execute_runtime_canonical_table_query_inner(
                         &effective_projections,
                         tag_series_candidates.as_ref(),
                     ) {
-                        Some(id) => resident_series_maximum(&manager, id)?,
+                        Some(id) => resident_series_maximum(&manager, snapshot.as_ref(), id)?,
                         None => None,
                     }
                 } else {
