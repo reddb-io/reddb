@@ -25,7 +25,8 @@ pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<
     };
     runtime.check_query_privilege(shape).ok()?;
     let contract = runtime.db().collection_contract_arc(table)?;
-    let requested = if check_select && items.iter().any(|item| matches!(item, ReturningItem::All)) {
+    let whole = items.iter().any(|item| matches!(item, ReturningItem::All));
+    let requested = if whole {
         contract
             .table_def
             .as_ref()?
@@ -42,7 +43,7 @@ pub(super) fn describe(runtime: &RedDBRuntime, shape: &QueryExpr) -> Option<Vec<
             })
             .collect::<Option<Vec<_>>>()?
     };
-    if check_select {
+    if check_select || whole {
         runtime
             .check_insert_conflict_select_columns(table, requested.clone())
             .ok()?;

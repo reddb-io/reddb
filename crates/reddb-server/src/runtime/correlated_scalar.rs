@@ -8,6 +8,7 @@ use super::nested_from::{Has, Relation};
 use super::query_exec::execute_runtime_table_query;
 use super::query_exec::lateral::{bind_outer_row, outer_column, replace_outer_columns};
 use super::statement_frame::ReadFrame;
+use super::virtual_columns::expand_virtual_generated_columns;
 use super::RedDBRuntime;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::{RedDBError, RedDBResult};
@@ -315,6 +316,7 @@ impl RedDBRuntime {
                 alias: Some(format!("\0correlation{index}")),
             });
         }
+        expand_virtual_generated_columns(self, &mut outer)?;
         let index_store = Some(&self.inner.index_store);
         let mut result =
             execute_runtime_table_query(&self.inner.db.snapshot(), &outer, index_store)?;
@@ -340,11 +342,15 @@ impl RedDBRuntime {
             for (index, _, select) in &mut projections {
                 super::function_budget::charge(1)?;
                 super::query_budget::charge(1)?;
-                let run = |select: &TableQuery| {
+                let run = |select: &mut TableQuery| {
+                    // The names of the outer row are values by now.
+                    expand_virtual_generated_columns(self, select)?;
                     execute_runtime_table_query(&self.inner.db.snapshot(), select, index_store)
                 };
                 let inner_result = match select {
-                    ScalarSelect::Stored(inner) => run(&bind_outer_row(table, inner, &outer_row)?)?,
+                    ScalarSelect::Stored(inner) => {
+                        run(&mut bind_outer_row(table, inner, &outer_row)?)?
+                    }
                     ScalarSelect::Bound {
                         select,
                         outer_columns,
@@ -364,7 +370,7 @@ impl RedDBRuntime {
                         if lent {
                             bound.source = rows.take();
                         }
-                        let result = run(&bound);
+                        let result = run(&mut bound);
                         if lent {
                             *rows = bound.source.take();
                         }

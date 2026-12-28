@@ -211,7 +211,7 @@ impl RedDBRuntime {
         }
         self.forget_delivery_rows(&added);
         if let Some(keys) = self.inner.pending_queue_dedup.write().get_mut(&conn_id) {
-            keys.retain(|(_, _, id)| !added.contains(id));
+            keys.retain(|key| !added.contains(&key.row));
         }
         self.inner.queue_hot_index.invalidate_txn_dirty(conn_id);
     }

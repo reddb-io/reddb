@@ -361,21 +361,23 @@ impl RedDBRuntime {
             return Ok(Vec::new());
         }
         let mut tiers = Rollups::new(contract);
-        if !replay {
+        let recent = if replay {
+            None
+        } else {
             let store = self.db().store();
             let raw = store
                 .get_collection(&contract.name)
                 .ok_or_else(|| RedDBError::NotFound(contract.name.clone()))?;
             let recent = self.inner.last_rollups.lock().take();
-            let recent = recent.filter(|last| last.current(&raw));
-            let keep_from = contract.metrics_raw_retention_ms.map_or(0, |retention| {
-                (crate::utils::now_unix_nanos().min(u128::from(u64::MAX)) as u64)
-                    .saturating_sub(retention.saturating_mul(1_000_000))
-            });
-            for tier in &mut tiers {
-                tier.recent = recent.as_ref().map(|last| Arc::clone(&last.by_id));
-                tier.keep_from = keep_from;
-            }
+            recent.filter(|last| last.current(&raw))
+        };
+        let keep_from = contract.metrics_raw_retention_ms.map_or(0, |retention| {
+            (crate::utils::now_unix_nanos().min(u128::from(u64::MAX)) as u64)
+                .saturating_sub(retention.saturating_mul(1_000_000))
+        });
+        for tier in &mut tiers {
+            tier.recent = recent.as_ref().map(|last| Arc::clone(&last.by_id));
+            tier.keep_from = keep_from;
         }
         for entity in points {
             if let EntityData::TimeSeries(point) = &entity.data {

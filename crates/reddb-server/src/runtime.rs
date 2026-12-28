@@ -1372,6 +1372,7 @@ struct RuntimeInner {
     pub(crate) memory_line: memory_line::MemoryLine,
     memory_count: memory_accounting::LastCount,
     probe_answers: probe_answers::ProbeAnswers,
+    room_on_disk: room_on_disk::RoomOnDisk,
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
@@ -1593,11 +1594,10 @@ struct RuntimeInner {
         >,
     >,
     /// Per-connection push idempotency keys written by an open transaction.
-    /// Each entry is `(queue, dedup_key, metadata_entity_id)`. COMMIT checks
-    /// the queue/key subject for first-committer-wins conflicts; ROLLBACK
+    /// COMMIT checks each of them for first-committer-wins conflicts; ROLLBACK
     /// removes the uncommitted metadata row so later producer retries enqueue
     /// normally.
-    pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<(String, String, EntityId)>>>,
+    pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<mvcc_lifecycle::PushedKey>>>,
     /// Per-connection changes to queue deliveries, each with its transaction
     /// or savepoint. ROLLBACK undoes them, the newest first.
     pending_queue_changes:
@@ -2226,6 +2226,7 @@ mod dml_target_scan;
 mod dump;
 mod durability_setting;
 pub(crate) mod engine_config_keys;
+mod enum_lists;
 pub use dump::{RestoredOwners, RowExpiry};
 mod event_filter;
 pub mod evidence_export;
@@ -2239,6 +2240,10 @@ mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;
+mod identity_columns;
+#[cfg(test)]
+mod identity_tests;
+pub(crate) use identity_columns::note_restore;
 mod impl_audit_control;
 mod impl_backup;
 mod impl_catalog_accessors;
@@ -2317,6 +2322,7 @@ pub(crate) mod temporary_tables;
 mod transaction_changes;
 #[cfg(test)]
 mod transaction_events_tests;
+mod transaction_text;
 pub(crate) mod transactional_replication;
 pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
@@ -2348,7 +2354,7 @@ mod impl_timeseries;
 mod table_projection;
 pub(crate) use impl_timeseries::{
     intern_timeseries_series, load_timeseries_series_tags_map, resolve_timeseries_series_tags,
-    TimeseriesBatchInterner, TimeseriesSeriesCache,
+    TimeseriesBatchInterner, TimeseriesSeriesCache, TimeseriesTagCache,
 };
 #[cfg(test)]
 mod failed_write_tests;
@@ -2374,6 +2380,11 @@ mod short_way_tests;
 mod short_write_tests;
 mod side_values;
 mod single_table_fields;
+mod spatial_read;
+#[cfg(test)]
+mod spatial_read_tests;
+#[cfg(test)]
+mod unique_update_tests;
 pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
 mod not_null_rows;
 mod old_index_entries;
@@ -2498,7 +2509,10 @@ pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
 pub mod repair_secrets;
+#[cfg(not(target_family = "wasm"))]
+mod replica_saves;
 pub(crate) mod request_connection;
+mod room_on_disk;
 mod tree_writer;
 pub(crate) use red_schema::{
     render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection, view_names,
@@ -2543,6 +2557,7 @@ mod vcs_queue;
 mod vector_index;
 pub mod vector_turbo_kind;
 pub(crate) mod where_subquery;
+mod whole_list;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;

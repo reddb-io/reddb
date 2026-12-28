@@ -480,10 +480,11 @@ jobs:
       - uses: ./.github/actions/test-native-drivers
         with:
           ffi-library: ${{ github.workspace }}/target/debug/libreddb_ffi.so
-      - name: Scoped S3 credential rotation contracts
+      - name: Tests of the optional features and of S3 credential rotation
         run: |
           cargo check --locked --all --features backend-s3
-          cargo test --locked -p reddb-io-server --lib --features backend-s3 storage::backend::s3::tests
+          cargo test --locked -p reddb-io-server --features backend-s3,backend-d1,backend-turso,http-tls-pq,otel,turbo-crash-inject --lib -- storage::backend:: server::tls telemetry::otel
+          cargo test --locked -p reddb-io-server --features backend-s3,backend-d1,backend-turso,http-tls-pq,otel,turbo-crash-inject --test integration_turbo_crash_inject
           cargo test --locked -p reddb-io-server --features backend-s3 --test operational_backup_restore
           cargo test --locked -p reddb-io-server --features backend-s3 --test s3_rotating_credentials_live --no-run
           cargo test --locked -p reddb-io-server --features backend-s3 --test operational_offline_r2_live --no-run

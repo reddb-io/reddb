@@ -106,9 +106,41 @@ pub fn decode(flag: ValueFlag, bytes: &[u8]) -> Result<Vec<u8>, ValueCodecError>
     }
 }
 
+pub fn decode_lz4_into<'a>(
+    bytes: &[u8],
+    output: &'a mut [u8],
+) -> Result<&'a [u8], ValueCodecError> {
+    let len = decoded_length(ValueFlag::Lz4, bytes)?;
+    let dest = output
+        .get_mut(..len)
+        .ok_or_else(|| ValueCodecError::Lz4Decode("output buffer too small".into()))?;
+    let written = lz4_flex::block::decompress_into(&bytes[4..], dest)
+        .map_err(|e| ValueCodecError::Lz4Decode(e.to_string()))?;
+    Ok(&dest[..written])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_output_respects_each_block_length_and_errors() {
+        let mut scratch = [0; 4096];
+        for data in [vec![42; 4096], b"a short sentence".repeat(32)] {
+            let (flag, bytes) = encode(&data);
+            assert_eq!(flag, ValueFlag::Lz4);
+            assert_eq!(decode_lz4_into(&bytes, &mut scratch).unwrap(), data);
+            assert!(decode_lz4_into(&bytes, &mut scratch[..data.len() - 1]).is_err());
+            let mut short = bytes;
+            short[..4].copy_from_slice(&1_u32.to_le_bytes());
+            assert!(decode_lz4_into(&short, &mut scratch).is_err());
+        }
+        assert_eq!(
+            decode_lz4_into(&[3, 0, 0], &mut scratch),
+            Err(ValueCodecError::TruncatedHeader)
+        );
+        assert!(decode_lz4_into(&[2, 0, 0, 0, 0xff], &mut scratch).is_err());
+    }
 
     #[test]
     fn round_trip_compressible_text() {

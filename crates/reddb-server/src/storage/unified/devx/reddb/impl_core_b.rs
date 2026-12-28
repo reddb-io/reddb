@@ -407,6 +407,20 @@ impl RedDB {
             "retention.exports",
             self.options.export_retention.to_string(),
         );
+        let mut physical = self.physical_health();
+        if !physical.issues.is_empty() {
+            let _publication = self.store.vault_publication_lock.lock();
+            physical = self.physical_health();
+        }
+        report.diagnostics.append(&mut physical.diagnostics);
+        for issue in physical.issues {
+            report.issue(issue.component, issue.message);
+        }
+        report.with_diagnostic("paged_mode", self.paged_mode.to_string())
+    }
+
+    fn physical_health(&self) -> HealthReport {
+        let mut report = HealthReport::healthy();
         if let Some(path) = self.path() {
             let metadata_for_native = self.physical_metadata();
             if let Some(native_state) = self.native_physical_state() {
@@ -956,6 +970,6 @@ impl RedDB {
                 report.issue("metadata", "physical metadata is missing or unreadable");
             }
         }
-        report.with_diagnostic("paged_mode", self.paged_mode.to_string())
+        report
     }
 }

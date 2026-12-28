@@ -5,6 +5,7 @@ use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::runtime::execution_context::current_connection_id;
 use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
+use crate::storage::unified::store::TheseRows;
 use crate::storage::unified::{DeferredStoreWalActions, EntityData, RowData};
 use reddb_engine::storage::store_wal::StoreWalAction;
 use std::sync::atomic::Ordering;
@@ -22,14 +23,10 @@ pub(super) const MAX_PENDING_RECORDS: usize = 65_536;
 
 /// In-memory index of durable primary outbox rows eliminating per-commit full
 /// scans of `OUTBOX_COLLECTION` and JSON re-decoding on the steady-state path.
-///
-/// Seeded on boot by `recover_transactional_replication()` and invalidated on
-/// any publication error or non-grouped transaction commit so recovery always
-/// fails closed to a full authoritative outbox scan.
 #[derive(Default)]
 pub(super) struct PrimaryOutboxTracker {
     seeded: bool,
-    ready_to_publish: std::collections::BTreeMap<u64, (EntityId, u64, Vec<DurableLogicalRecord>)>,
+    ready_to_publish: std::collections::BTreeMap<u64, ReadyOutbox>,
     unretired: std::collections::VecDeque<(u64, EntityId)>,
     /// Paged `.rdb` WAL coordinates `(lane_id, wal_generation, target_lsn)` for
     /// currently in-flight primary outboxes keyed by `last_lsn` (`B-39`). Lets
@@ -37,6 +34,12 @@ pub(super) struct PrimaryOutboxTracker {
     /// ~100 µs for sibling commits already durable in the SAME `.rdb` wave so
     /// all of them publish in ONE `wal_buffer` batch -> ONE `StreamWalBidi` frame.
     inflight_wal_coords: std::collections::HashMap<u64, (usize, u64, u64)>,
+}
+
+struct ReadyOutbox {
+    xid: u64,
+    last_lsn: u64,
+    records: Vec<DurableLogicalRecord>,
 }
 
 impl PrimaryOutboxTracker {
@@ -203,7 +206,8 @@ impl Drop for CommitReceiptScope {
 
 #[derive(Default)]
 pub(super) struct PendingLogicalChanges {
-    records: Vec<(u64, ChangeRecord)>,
+    /// Each with its transaction and the rows that it changes.
+    records: Vec<(u64, ChangeRecord, Option<TheseRows>)>,
     encoded_bytes: usize,
     rejected: bool,
 }
@@ -218,11 +222,11 @@ impl PendingLogicalChanges {
         self.encoded_bytes = self
             .records
             .iter()
-            .map(|(_, record)| record.encode_compact().len())
+            .map(|(_, record, _)| record.encode_compact().len())
             .sum();
     }
 
-    fn push(&mut self, xid: u64, record: ChangeRecord) -> RedDBResult<()> {
+    fn push(&mut self, xid: u64, record: ChangeRecord, rows: Option<TheseRows>) -> RedDBResult<()> {
         let bytes = record.encode_compact().len();
         if self.rejected
             || self.records.len() >= MAX_PENDING_RECORDS
@@ -232,7 +236,7 @@ impl PendingLogicalChanges {
             return Err(Self::limit_error());
         }
         self.encoded_bytes += bytes;
-        self.records.push((xid, record));
+        self.records.push((xid, record, rows));
         Ok(())
     }
 
@@ -242,6 +246,7 @@ impl PendingLogicalChanges {
         collection: &str,
         new_entity_id: EntityId,
         record: ChangeRecord,
+        rows: Option<TheseRows>,
     ) -> RedDBResult<()> {
         let bytes = record.encode_compact().len();
         if self.rejected
@@ -252,15 +257,15 @@ impl PendingLogicalChanges {
             return Err(Self::limit_error());
         }
         self.encoded_bytes += bytes;
-        if let Some(pos) = self.records.iter().rposition(|(entry_xid, entry)| {
+        if let Some(pos) = self.records.iter().rposition(|(entry_xid, entry, _)| {
             *entry_xid == xid
                 && entry.operation == ChangeOperation::Insert
                 && entry.collection == collection
                 && entry.entity_id == new_entity_id.raw()
         }) {
-            self.records.insert(pos, (xid, record));
+            self.records.insert(pos, (xid, record, rows));
         } else {
-            self.records.push((xid, record));
+            self.records.push((xid, record, rows));
         }
         Ok(())
     }
@@ -477,10 +482,11 @@ impl RedDBRuntime {
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
             .map(OpenXid::for_bookkeeping)
         {
+            let rows: Vec<_> = records.iter().map(|record| self.rows_of(record)).collect();
             let mut pending = self.inner.pending_logical_records.lock();
             let entry = pending.entry(current_connection_id()).or_default();
-            for record in records {
-                entry.push(xid, record)?;
+            for (record, rows) in records.into_iter().zip(rows) {
+                entry.push(xid, record, rows)?;
             }
             return Ok(());
         }
@@ -738,13 +744,14 @@ impl RedDBRuntime {
             .filter(|_| UnifiedStore::deferred_store_wal_capture_active())
             .map(OpenXid::for_bookkeeping)
         {
+            let rows = self.rows_of(&record);
             return self
                 .inner
                 .pending_logical_records
                 .lock()
                 .entry(current_connection_id())
                 .or_default()
-                .push(xid, record);
+                .push(xid, record, rows);
         }
         let mut records = vec![record];
         if self.primary_replication().is_none() || self.keep_records_for_statement(&mut records) {
@@ -787,12 +794,13 @@ impl RedDBRuntime {
             ownership_epoch: None,
         };
         self.capture_publication(&mut record);
+        let rows = self.rows_of(&record);
         self.inner
             .pending_logical_records
             .lock()
             .entry(current_connection_id())
             .or_default()
-            .push(xid, record)
+            .push(xid, record, rows)
     }
 
     /// Stage a predecessor `Delete(old_id)` immediately before the matching
@@ -833,12 +841,13 @@ impl RedDBRuntime {
             ownership_epoch: None,
         };
         self.capture_publication(&mut record);
+        let rows = self.rows_of(&record);
         self.inner
             .pending_logical_records
             .lock()
             .entry(current_connection_id())
             .or_default()
-            .insert_before_matching_insert(xid, collection, new_id, record)
+            .insert_before_matching_insert(xid, collection, new_id, record, rows)
     }
 
     /// Atomically delete one or more non-versioned KV entities in autocommit
@@ -989,7 +998,7 @@ impl RedDBRuntime {
 
         self.invalidate_result_cache_for_table(collection);
         if !self.sends_records_later() {
-            self.recover_transactional_replication()
+            self.publish_ready_outboxes_fast()
                 .map_err(|error| self.stored_but_not_replicated(error))?;
         }
         Ok(deleted_ids)
@@ -1075,7 +1084,7 @@ impl RedDBRuntime {
 
         self.invalidate_result_cache_for_table(collection);
         if !self.sends_records_later() {
-            self.recover_transactional_replication()
+            self.publish_ready_outboxes_fast()
                 .map_err(|error| self.stored_but_not_replicated(error))?;
         }
         Ok(())
@@ -1099,7 +1108,14 @@ impl RedDBRuntime {
         let retained: Vec<_> = pending
             .records
             .into_iter()
-            .filter(|(xid, _)| !self.snapshot_manager().is_aborted(*xid))
+            .filter(|(xid, ..)| !self.snapshot_manager().is_aborted(*xid))
+            // Rows that another client has dropped or emptied meanwhile. The
+            // replicas have followed that already.
+            .filter(|(_, _, rows)| {
+                rows.as_ref()
+                    .is_none_or(|rows| rows.are_still_there(&store))
+            })
+            .map(|(xid, record, _)| (xid, record))
             .collect();
         let mut outbox_xid = retained.first().map(|(xid, _)| *xid).unwrap_or(0);
         // Published deletes were staged at the mutation, in statement order. Other
@@ -1345,53 +1361,7 @@ impl RedDBRuntime {
         outbox.set_xmin(0);
         let outbox_action =
             StoreWalAction::upsert_entity(OUTBOX_COLLECTION, &outbox, None, store.format_version());
-        let mut retired_deletes = Vec::new();
-        if let Some(primary) = self.primary_replication() {
-            let durable_head = primary.durable_projection_lsn();
-            let mut tracker = self.inner.outbox_tracker.lock();
-            if tracker.seeded {
-                while retired_deletes.len() < 64
-                    && tracker
-                        .unretired
-                        .front()
-                        .is_some_and(|&(old_lsn, _)| old_lsn <= durable_head)
-                {
-                    let (_, old_id) = tracker.unretired.pop_front().expect("checked");
-                    retired_deletes.push(StoreWalAction::DeleteEntityRecord {
-                        collection: OUTBOX_COLLECTION.into(),
-                        entity_id: old_id.raw(),
-                    });
-                }
-            } else {
-                drop(tracker);
-                if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
-                    let _ =
-                        manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
-                            if !self.snapshot_manager().is_active(entity.xmin) {
-                                if let EntityData::Row(row) = &entity.data {
-                                    let is_outbox = row.get_field("key").and_then(|v| v.as_text())
-                                        == Some(OUTBOX_KEY);
-                                    let old_last_lsn =
-                                        row.get_field("last_lsn").and_then(|v| match v {
-                                            reddb_types::Value::UnsignedInteger(v) => Some(*v),
-                                            _ => None,
-                                        });
-                                    if is_outbox
-                                        && old_last_lsn
-                                            .is_some_and(|old_lsn| old_lsn <= durable_head)
-                                    {
-                                        retired_deletes.push(StoreWalAction::DeleteEntityRecord {
-                                            collection: OUTBOX_COLLECTION.into(),
-                                            entity_id: entity.id.raw(),
-                                        });
-                                    }
-                                }
-                            }
-                            true
-                        });
-                }
-            }
-        }
+        let retired_deletes = self.take_retired_outboxes(&store);
 
         store.get_or_create_collection(OUTBOX_COLLECTION);
         store
@@ -1479,9 +1449,14 @@ impl RedDBRuntime {
                     let mut tracker = self.inner.outbox_tracker.lock();
                     if tracker.seeded {
                         tracker.unretired.push_back((last, outbox_id));
-                        tracker
-                            .ready_to_publish
-                            .insert(last, (outbox_id, last, durable_records));
+                        tracker.ready_to_publish.insert(
+                            last,
+                            ReadyOutbox {
+                                xid: 0,
+                                last_lsn: last,
+                                records: durable_records,
+                            },
+                        );
                     }
                 }
                 self.inner.pending_outbox_lsns.lock().remove(&last);
@@ -1630,53 +1605,7 @@ impl RedDBRuntime {
         outbox.set_xmin(0);
         let outbox_action =
             StoreWalAction::upsert_entity(OUTBOX_COLLECTION, &outbox, None, store.format_version());
-        let mut retired_deletes = Vec::new();
-        if let Some(primary) = self.primary_replication() {
-            let durable_head = primary.durable_projection_lsn();
-            let mut tracker = self.inner.outbox_tracker.lock();
-            if tracker.seeded {
-                while retired_deletes.len() < 64
-                    && tracker
-                        .unretired
-                        .front()
-                        .is_some_and(|&(old_lsn, _)| old_lsn <= durable_head)
-                {
-                    let (_, old_id) = tracker.unretired.pop_front().expect("checked");
-                    retired_deletes.push(StoreWalAction::DeleteEntityRecord {
-                        collection: OUTBOX_COLLECTION.into(),
-                        entity_id: old_id.raw(),
-                    });
-                }
-            } else {
-                drop(tracker);
-                if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
-                    let _ =
-                        manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
-                            if !self.snapshot_manager().is_active(entity.xmin) {
-                                if let EntityData::Row(row) = &entity.data {
-                                    let is_outbox = row.get_field("key").and_then(|v| v.as_text())
-                                        == Some(OUTBOX_KEY);
-                                    let old_last_lsn =
-                                        row.get_field("last_lsn").and_then(|v| match v {
-                                            reddb_types::Value::UnsignedInteger(v) => Some(*v),
-                                            _ => None,
-                                        });
-                                    if is_outbox
-                                        && old_last_lsn
-                                            .is_some_and(|old_lsn| old_lsn <= durable_head)
-                                    {
-                                        retired_deletes.push(StoreWalAction::DeleteEntityRecord {
-                                            collection: OUTBOX_COLLECTION.into(),
-                                            entity_id: entity.id.raw(),
-                                        });
-                                    }
-                                }
-                            }
-                            true
-                        });
-                }
-            }
-        }
+        let retired_deletes = self.take_retired_outboxes(&store);
 
         store.get_or_create_collection(OUTBOX_COLLECTION);
         store
@@ -1764,9 +1693,14 @@ impl RedDBRuntime {
                     let mut tracker = self.inner.outbox_tracker.lock();
                     if tracker.seeded {
                         tracker.unretired.push_back((last_lsn, outbox_id));
-                        tracker
-                            .ready_to_publish
-                            .insert(first_lsn, (outbox_id, last_lsn, durable_records));
+                        tracker.ready_to_publish.insert(
+                            first_lsn,
+                            ReadyOutbox {
+                                xid: 0,
+                                last_lsn,
+                                records: durable_records,
+                            },
+                        );
                     }
                 }
                 self.inner.pending_outbox_lsns.lock().remove(&last_lsn);
@@ -1826,7 +1760,11 @@ impl RedDBRuntime {
                     .push_back((outbox.last_lsn, outbox.outbox_id));
                 tracker.ready_to_publish.insert(
                     outbox.first_lsn,
-                    (outbox.outbox_id, outbox.last_lsn, outbox.durable_records),
+                    ReadyOutbox {
+                        xid: 0,
+                        last_lsn: outbox.last_lsn,
+                        records: outbox.durable_records,
+                    },
                 );
             }
         }
@@ -2078,6 +2016,8 @@ impl RedDBRuntime {
     ) -> RedDBResult<LoggedRecords> {
         let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
+        let gone = actions.leave_out_rows_that_are_gone(&store);
+        records.retain(|record| !changes_rows(record) || !gone.contains(&record.collection));
         forget_outdated_rows(&store, &mut records)?;
         if records.is_empty() {
             store
@@ -2133,56 +2073,7 @@ impl RedDBRuntime {
                 records,
             })
             .collect();
-        let mut retired_deletes = Vec::new();
-        if let Some(primary) = self.primary_replication() {
-            let durable_head = primary.durable_projection_lsn();
-            let mut tracker = self.inner.outbox_tracker.lock();
-            if tracker.seeded {
-                // O(1) amortized retirement from the in-memory ordered queue
-                // instead of scanning all of `red.storage.metadata` under
-                // both global locks on every primary commit.
-                while retired_deletes.len() < 64
-                    && tracker
-                        .unretired
-                        .front()
-                        .is_some_and(|&(old_lsn, _)| old_lsn <= durable_head)
-                {
-                    let (_, old_id) = tracker.unretired.pop_front().expect("checked");
-                    retired_deletes.push(StoreWalAction::DeleteEntityRecord {
-                        collection: OUTBOX_COLLECTION.into(),
-                        entity_id: old_id.raw(),
-                    });
-                }
-            } else {
-                drop(tracker);
-                if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
-                    let _ =
-                        manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
-                            if !self.snapshot_manager().is_active(entity.xmin) {
-                                if let EntityData::Row(row) = &entity.data {
-                                    let is_outbox = row.get_field("key").and_then(|v| v.as_text())
-                                        == Some(OUTBOX_KEY);
-                                    let old_last_lsn =
-                                        row.get_field("last_lsn").and_then(|v| match v {
-                                            reddb_types::Value::UnsignedInteger(v) => Some(*v),
-                                            _ => None,
-                                        });
-                                    if is_outbox
-                                        && old_last_lsn
-                                            .is_some_and(|old_lsn| old_lsn <= durable_head)
-                                    {
-                                        retired_deletes.push(StoreWalAction::DeleteEntityRecord {
-                                            collection: OUTBOX_COLLECTION.into(),
-                                            entity_id: entity.id.raw(),
-                                        });
-                                    }
-                                }
-                            }
-                            true
-                        });
-                }
-            }
-        }
+        let retired_deletes = self.take_retired_outboxes(&store);
         store.get_or_create_collection(OUTBOX_COLLECTION);
         for outbox in &outboxes {
             let action = StoreWalAction::upsert_entity(
@@ -2299,7 +2190,11 @@ impl RedDBRuntime {
                     tracker.unretired.push_back((outbox.last_lsn, outbox.id));
                     tracker.ready_to_publish.insert(
                         outbox.first_lsn,
-                        (outbox.id, outbox.last_lsn, outbox.records),
+                        ReadyOutbox {
+                            xid: 0,
+                            last_lsn: outbox.last_lsn,
+                            records: outbox.records,
+                        },
                     );
                 }
             }
@@ -2352,6 +2247,50 @@ impl RedDBRuntime {
             changes,
             last_lsn: 0,
         })
+    }
+
+    fn take_retired_outboxes(&self, store: &UnifiedStore) -> Vec<StoreWalAction> {
+        let mut retired = Vec::new();
+        let Some(primary) = self.primary_replication() else {
+            return retired;
+        };
+        let removal = |id: EntityId| StoreWalAction::DeleteEntityRecord {
+            collection: OUTBOX_COLLECTION.into(),
+            entity_id: id.raw(),
+        };
+        let durable_head = primary.durable_projection_lsn();
+        let mut tracker = self.inner.outbox_tracker.lock();
+        if tracker.seeded {
+            while retired.len() < 64 {
+                match tracker.unretired.front() {
+                    Some(&(lsn, id)) if lsn <= durable_head => retired.push(removal(id)),
+                    _ => break,
+                }
+                tracker.unretired.pop_front();
+            }
+            return retired;
+        }
+        drop(tracker);
+        if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
+            let _ = manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
+                if self.snapshot_manager().is_active(entity.xmin) {
+                    return true;
+                }
+                if let EntityData::Row(row) = &entity.data {
+                    let is_outbox =
+                        row.get_field("key").and_then(|v| v.as_text()) == Some(OUTBOX_KEY);
+                    let last_lsn = row.get_field("last_lsn").and_then(|v| match v {
+                        reddb_types::Value::UnsignedInteger(v) => Some(*v),
+                        _ => None,
+                    });
+                    if is_outbox && last_lsn.is_some_and(|lsn| lsn <= durable_head) {
+                        retired.push(removal(entity.id));
+                    }
+                }
+                true
+            });
+        }
+        retired
     }
 
     pub(super) fn persist_logical_outbox(
@@ -2431,55 +2370,32 @@ impl RedDBRuntime {
                 schema: None,
             }),
         );
-        // Non-grouped transactions/DDL always re-scan authoritatively via
-        // `recover_transactional_replication`, so invalidate the fast tracker.
-        self.inner.outbox_tracker.lock().invalidate();
+        let first_lsn = durable_records.first().expect("nonempty outbox").lsn;
+        if durable_records
+            .iter()
+            .any(|record| record.catalog_transaction.is_some())
+        {
+            self.inner.outbox_tracker.lock().invalidate();
+        }
         outbox.set_xmin(outbox_xid);
         let action =
             StoreWalAction::upsert_entity(OUTBOX_COLLECTION, &outbox, None, store.format_version());
-        // Coalesce retirement of already-published outbox frontier rows into
-        // the SAME `.rdb` WAL write so steady-state commits do not pay an
-        // extra synchronous `store.delete(OUTBOX_COLLECTION, previous)` fsync.
-        let mut retired_deletes = Vec::new();
-        if let Some(primary) = self.primary_replication() {
-            let durable_head = primary.durable_projection_lsn();
-            if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
-                let _ = manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
-                    if !self.snapshot_manager().is_active(entity.xmin) {
-                        if let EntityData::Row(row) = &entity.data {
-                            let is_outbox =
-                                row.get_field("key").and_then(|v| v.as_text()) == Some(OUTBOX_KEY);
-                            let old_last_lsn = row.get_field("last_lsn").and_then(|v| match v {
-                                reddb_types::Value::UnsignedInteger(v) => Some(*v),
-                                _ => None,
-                            });
-                            if is_outbox
-                                && old_last_lsn.is_some_and(|old_lsn| old_lsn <= durable_head)
-                            {
-                                retired_deletes.push(StoreWalAction::DeleteEntityRecord {
-                                    collection: OUTBOX_COLLECTION.into(),
-                                    entity_id: entity.id.raw(),
-                                });
-                            }
-                        }
-                    }
-                    true
-                });
-            }
-        }
+        let retired_deletes = self.take_retired_outboxes(&store);
         // The caller holds the checkpoint fence. Install the outbox privately,
         // then persist it together with the transaction's data and any
         // already-published outbox retirements in one atomic WAL batch.
         store.get_or_create_collection(OUTBOX_COLLECTION);
-        store
-            .apply_replayed_action(&action, true)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        if let Err(error) = store.apply_replayed_action(&action, true) {
+            self.inner.outbox_tracker.lock().invalidate();
+            return Err(RedDBError::Internal(error.to_string()));
+        }
         actions.push(action);
         for delete_action in &retired_deletes {
             actions.push(delete_action.clone());
         }
         replication_crash_point("before_wal");
         if let Err(error) = store.append_deferred_store_wal_actions(actions) {
+            self.inner.outbox_tracker.lock().invalidate();
             store
                 .apply_replayed_action(
                     &StoreWalAction::DeleteEntityRecord {
@@ -2499,10 +2415,23 @@ impl RedDBRuntime {
         self.inner
             .logical_allocated_lsn
             .store(last, Ordering::Release);
+        {
+            let mut tracker = self.inner.outbox_tracker.lock();
+            if tracker.seeded {
+                tracker.unretired.push_back((last, outbox.id));
+                tracker.ready_to_publish.insert(
+                    first_lsn,
+                    ReadyOutbox {
+                        xid: outbox_xid,
+                        last_lsn: last,
+                        records: durable_records,
+                    },
+                );
+            }
+        }
         self.note_commit_receipt(last);
         replication_crash_point("after_wal");
         // The source transaction's visibility has not been committed yet.
-        // Projection and outbox retirement run only after MVCC finalization.
         Ok(())
     }
 
@@ -2604,7 +2533,15 @@ impl RedDBRuntime {
         record: ChangeRecord,
     ) -> RedDBResult<()> {
         let mut pending = self.inner.pending_logical_records.lock();
-        pending.entry(connection_id).or_default().push(xid, record)
+        let entry = pending.entry(connection_id).or_default();
+        entry.push(xid, record, None)
+    }
+
+    /// The rows that `record` changes, as they are now.
+    fn rows_of(&self, record: &ChangeRecord) -> Option<TheseRows> {
+        changes_rows(record)
+            .then(|| TheseRows::now(&self.inner.db.snapshot().store(), &record.collection))
+            .flatten()
     }
 
     fn create_replicated_catalog(
@@ -2730,7 +2667,7 @@ impl RedDBRuntime {
     ///
     /// Falls back transparently to full [`Self::recover_transactional_replication`]
     /// on boot reconciliation, unseeded tracker state, catalog DDL, or any error.
-    fn publish_ready_outboxes_fast(&self) -> RedDBResult<()> {
+    pub(super) fn publish_ready_outboxes_fast(&self) -> RedDBResult<()> {
         let Some(primary) = self.primary_replication() else {
             return Ok(());
         };
@@ -2741,7 +2678,7 @@ impl RedDBRuntime {
         // ready, so the order stays right without `logical_publication`.
         let sending = self.inner.logical_sending.lock();
         let published_head = primary.current_logical_lsn();
-        let ready: Vec<(EntityId, u64, Vec<DurableLogicalRecord>)> = {
+        let ready: Vec<ReadyOutbox> = {
             let mut tracker = self.inner.outbox_tracker.lock();
             if !tracker.seeded {
                 drop(tracker);
@@ -2756,13 +2693,12 @@ impl RedDBRuntime {
                 .copied()
                 .unwrap_or(u64::MAX);
             let mut drained = Vec::new();
-            while let Some((&first_lsn, (_, last_lsn, records))) =
-                tracker.ready_to_publish.first_key_value()
-            {
-                if *last_lsn >= min_inflight {
+            while let Some((&first_lsn, next)) = tracker.ready_to_publish.first_key_value() {
+                if next.last_lsn >= min_inflight || self.snapshot_manager().is_active(next.xid) {
                     break;
                 }
-                if records
+                if next
+                    .records
                     .iter()
                     .any(|record| record.catalog_transaction.is_some())
                 {
@@ -2777,7 +2713,7 @@ impl RedDBRuntime {
                     .expect("checked");
                 // A scan that met a later unfinished write has published this
                 // entry and left it here. The segment refuses a second copy.
-                if entry.1 > published_head {
+                if entry.last_lsn > published_head {
                     drained.push(entry);
                 }
             }
@@ -2786,7 +2722,7 @@ impl RedDBRuntime {
         if ready.is_empty() {
             return Ok(());
         }
-        let published_batches = ready.len();
+        let published_batches = ready.iter().filter(|outbox| outbox.xid == 0).count();
         let mut ready_iter = ready.into_iter();
         loop {
             let mut group: Vec<_> = ready_iter
@@ -2797,16 +2733,16 @@ impl RedDBRuntime {
                 break;
             }
             if let Err(err) = self.publish_transaction_outbox(
-                group
-                    .iter_mut()
-                    .flat_map(|(_, _, records)| records.drain(..)),
+                group.iter_mut().flat_map(|outbox| outbox.records.drain(..)),
                 false,
             ) {
                 self.inner.outbox_tracker.lock().invalidate();
                 return Err(err);
             }
         }
-        primary.note_primary_wave_outcome(published_batches);
+        if published_batches > 0 {
+            primary.note_primary_wave_outcome(published_batches);
+        }
         Ok(())
     }
 
@@ -3003,6 +2939,13 @@ impl RedDBRuntime {
         }
         Ok(())
     }
+}
+
+fn changes_rows(record: &ChangeRecord) -> bool {
+    matches!(
+        record.operation,
+        ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
+    )
 }
 
 /// Rows can still wait to be sent when their collection is dropped, or when the
@@ -3686,7 +3629,11 @@ mod receipt_tests {
             tracker.inflight_wal_coords.remove(&outbox.last_lsn);
             tracker.ready_to_publish.insert(
                 outbox.first_lsn,
-                (outbox.outbox_id, outbox.last_lsn, outbox.durable_records),
+                ReadyOutbox {
+                    xid: 0,
+                    last_lsn: outbox.last_lsn,
+                    records: outbox.durable_records,
+                },
             );
         }
         rt.inner.pending_outbox_lsns.lock().remove(&outbox.last_lsn);
@@ -3702,6 +3649,95 @@ mod receipt_tests {
             .unwrap();
         assert_eq!(b406_published(&rt, base), [base + 1, base + 2]);
         assert_eq!(primary.projection_stats().3 - written, 2);
+    }
+
+    #[test]
+    fn a_transaction_does_not_go_through_the_waiting_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("walk.rdb"));
+        rt.execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        rt.execute_query("CREATE KV cache").unwrap();
+        for id in 0..200 {
+            rt.execute_query(&format!("INSERT INTO items (id, n) VALUES ({id}, 0)"))
+                .unwrap();
+        }
+        let primary = rt.primary_replication().unwrap();
+        let waiting = || rt.inner.outbox_tracker.lock().unretired.len();
+        let base = primary.current_logical_lsn();
+        let mark = (u64::MAX, EntityId::new(u64::MAX));
+        rt.inner.outbox_tracker.lock().unretired.push_back(mark);
+
+        for id in 0..10 {
+            for sql in [
+                "BEGIN",
+                &format!("UPDATE items SET n = 1 WHERE id = {id}"),
+                &format!("UPDATE items SET n = 1 WHERE id = {}", id + 100),
+                "COMMIT",
+                &format!("KV PUT cache.k{id} = 'v'"),
+                &format!("KV DELETE cache.k{id}"),
+                "KV INCR cache.counted",
+            ] {
+                rt.execute_query(sql).unwrap();
+            }
+        }
+        {
+            let mut tracker = rt.inner.outbox_tracker.lock();
+            let marks = tracker.unretired.iter().filter(|row| **row == mark).count();
+            assert_eq!(marks, 1, "a statement read all records");
+            tracker.unretired.retain(|row| *row != mark);
+        }
+        assert_eq!(primary.current_logical_lsn(), base + 40);
+
+        primary.sync_durable_projections().unwrap();
+        for id in 0..10 {
+            for sql in [
+                "BEGIN",
+                &format!("DELETE FROM items WHERE id = {id}"),
+                "COMMIT",
+            ] {
+                rt.execute_query(sql).unwrap();
+            }
+        }
+        assert!(waiting() <= 10, "{} records still wait", waiting());
+        assert_eq!(primary.current_logical_lsn(), base + 50);
+        let listed = waiting();
+        rt.inner.outbox_tracker.lock().invalidate();
+        rt.recover_transactional_replication().unwrap();
+        assert_eq!(waiting(), listed);
+    }
+
+    #[test]
+    fn records_of_an_open_transaction_are_not_sent() {
+        use crate::runtime::index_store::MutationTestPhase;
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("open.rdb"));
+        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        rt.execute_query("INSERT INTO items (id) VALUES (1)")
+            .unwrap();
+        let base = rt.primary_replication().unwrap().current_logical_lsn();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook = {
+            let (rt, seen) = (rt.clone(), Arc::clone(&seen));
+            move |_: &str, phase| {
+                if phase == MutationTestPhase::TransactionWalCommitted {
+                    rt.publish_ready_outboxes_fast().unwrap();
+                    let logged = rt.inner.logical_allocated_lsn.load(Ordering::Acquire);
+                    let sent = rt.primary_replication().unwrap().current_logical_lsn();
+                    seen.lock().push((logged, sent));
+                }
+            }
+        };
+        rt.index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(hook)));
+        for sql in ["BEGIN", "INSERT INTO items (id) VALUES (2)", "COMMIT"] {
+            rt.execute_query(sql).unwrap();
+        }
+        rt.index_store_ref().set_mutation_test_hook(None);
+        assert_eq!(*seen.lock(), [(base + 1, base)]);
+        rt.execute_query("INSERT INTO items (id) VALUES (3)")
+            .unwrap();
+        assert_eq!(b406_published(&rt, base), [base + 1, base + 2]);
     }
 
     /// B-554: the next write also writes what a failed batch left out.

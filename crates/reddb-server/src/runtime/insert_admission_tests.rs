@@ -757,7 +757,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "serverless_collection_snapshot_bytes",
     ),
     ("runtime/impl_timeseries.rs", "intern"),
-    ("runtime/impl_timeseries.rs", "intern_timeseries_series"),
+    ("runtime/impl_timeseries.rs", "intern_timeseries_insert"),
     ("runtime/impl_timeseries.rs", "maintain_tag_index"),
     (
         "runtime/impl_timeseries.rs",

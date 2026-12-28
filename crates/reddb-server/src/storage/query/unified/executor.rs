@@ -317,8 +317,7 @@ impl UnifiedExecutor {
         let effective_projections = effective_graph_projections(query);
 
         // Prune only starts that cannot pass the full filter below.
-        let matches =
-            self.match_pattern_on(graph, &query.pattern, effective_filter.as_ref(), &mut stats)?;
+        let matches = self.match_pattern_on(graph, query, effective_filter.as_ref(), &mut stats)?;
 
         for matched in matches {
             self.check_work(1)?;
@@ -328,7 +327,7 @@ impl UnifiedExecutor {
             if !self.eval_filter_on_match(&effective_filter, &matched)? {
                 continue;
             }
-            let record = self.project_match(&matched, &effective_projections);
+            let record = self.project_match(matched, &effective_projections);
             result.records.push(record);
         }
 
@@ -614,10 +613,11 @@ impl UnifiedExecutor {
     fn match_pattern_on(
         &self,
         graph: &GraphStore,
-        pattern: &GraphPattern,
+        query: &GraphQuery,
         filter: Option<&Filter>,
         stats: &mut QueryStats,
     ) -> Result<Vec<PatternMatch>, ExecutionError> {
+        let pattern = &query.pattern;
         if pattern.nodes.is_empty() {
             return Ok(Vec::new());
         }
@@ -627,13 +627,75 @@ impl UnifiedExecutor {
         let comparison = self.first_node_comparison(pattern, filter);
         let mut matches = self.find_matching_nodes_on(graph, first, comparison, stats)?;
 
-        // Extend matches for each edge pattern
-        for edge_pattern in &pattern.edges {
+        let Some((last, prefix)) = pattern.edges.split_last() else {
+            return Ok(matches);
+        };
+        for edge in prefix {
             matches =
-                self.extend_matches_on(graph, matches, edge_pattern, &pattern.nodes, stats)?;
+                self.extend_matches_on(graph, matches, edge, &pattern.nodes, stats, |_, _| true)?;
+        }
+
+        let cap = match filter {
+            None => query.limit.map(|n| n.saturating_add(1)),
+            Some(_) => None,
+        };
+        let target_comparison = match (filter, query.limit) {
+            (
+                Some(Filter::Compare {
+                    field: FieldRef::TableColumn { table, column },
+                    op,
+                    value,
+                }),
+                None,
+            ) if !table.is_empty()
+                && table == &last.to
+                && !crate::runtime::masking::any_active_masking() =>
+            {
+                Some((column.as_str(), op, value))
+            }
+            _ => None,
+        };
+        let mut rejected = 0usize;
+        matches = self.extend_matches_on(
+            graph,
+            matches,
+            last,
+            &pattern.nodes,
+            stats,
+            |count, target| {
+                if Self::graph_limit_reached(count, cap) {
+                    return false;
+                }
+                if let Some((property, op, expected)) = target_comparison {
+                    if !self.node_matches_comparison(target, property, op, expected) {
+                        rejected += 1;
+                        return false;
+                    }
+                }
+                true
+            },
+        )?;
+        if let Some(check) = self.work_check {
+            for _ in 0..rejected {
+                check(1)?;
+            }
         }
 
         Ok(matches)
+    }
+
+    fn node_matches_comparison(
+        &self,
+        node: &StoredNode,
+        property: &str,
+        op: &CompareOp,
+        expected: &Value,
+    ) -> bool {
+        let builtin = Self::node_stored_property_value(node, property);
+        let actual = builtin
+            .as_ref()
+            .or_else(|| self.node_properties.get(&node.id)?.get(property));
+        actual.is_some_and(|v| self.compare_values(v, op, expected))
     }
 
     /// Find nodes matching a pattern
@@ -674,13 +736,7 @@ impl UnifiedExecutor {
             }
 
             if let Some((property, op, expected)) = comparison {
-                // WHERE resolves built-ins before user properties, unlike
-                // inline pattern filters. Use only the materialized graph.
-                let builtin = Self::node_stored_property_value(&node, property);
-                let actual = builtin
-                    .as_ref()
-                    .or_else(|| self.node_properties.get(&node.id)?.get(property));
-                if !actual.is_some_and(|v| self.compare_values(v, op, expected)) {
+                if !self.node_matches_comparison(&node, property, op, expected) {
                     continue;
                 }
             }
@@ -701,6 +757,7 @@ impl UnifiedExecutor {
         edge_pattern: &EdgePattern,
         node_patterns: &[NodePattern],
         stats: &mut QueryStats,
+        mut retain: impl FnMut(usize, &StoredNode) -> bool,
     ) -> Result<Vec<PatternMatch>, ExecutionError> {
         let mut extended = Vec::new();
 
@@ -793,7 +850,7 @@ impl UnifiedExecutor {
                         }
                     }
 
-                    if match_props {
+                    if match_props && retain(extended.len(), &target_node) {
                         let mut new_pm = pm.clone();
                         new_pm.nodes.insert(
                             target_pattern.alias.clone(),
@@ -1060,12 +1117,8 @@ impl UnifiedExecutor {
     }
 
     /// Get an index-agnostic view of matched records for projections
-    fn project_match(&self, matched: &PatternMatch, projections: &[Projection]) -> UnifiedRecord {
+    fn project_match(&self, matched: PatternMatch, projections: &[Projection]) -> UnifiedRecord {
         let mut record = UnifiedRecord::new();
-
-        // Copy all matched nodes and edges
-        record.nodes = matched.nodes.clone();
-        record.edges = matched.edges.clone();
 
         // Extract projected values
         for proj in projections {
@@ -1111,7 +1164,7 @@ impl UnifiedExecutor {
                             continue;
                         }
                     }
-                    if let Some(value) = self.get_field_value(field, matched) {
+                    if let Some(value) = self.get_field_value(field, &matched) {
                         let key = alias.clone().unwrap_or_else(|| self.field_to_string(field));
                         record.set(&key, value);
                     }
@@ -1146,6 +1199,8 @@ impl UnifiedExecutor {
             }
         }
 
+        record.nodes = matched.nodes;
+        record.edges = matched.edges;
         record
     }
 
@@ -1410,6 +1465,108 @@ mod first_node_tests {
     const ONE: &str = "MATCH (n)-[e:calls]->(m) WHERE n.rank = 0 RETURN m.rank AS r";
     const TWO: &str =
         "MATCH (n)-[e:calls]->(m)-[:calls]->(lastnode) WHERE n.rank = 0 RETURN lastnode.rank AS r";
+
+    #[test]
+    fn final_hop_retains_only_the_requested_prefix_and_preserves_work_charges() {
+        thread_local! { static CHARGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+        let mut exec = ring(8);
+        exec.work_check = Some(|n| {
+            CHARGES.with(|c| c.set(c.get() + n));
+            Ok(())
+        });
+        let mut q = graph_query("MATCH (a)-[r:calls]->(b)-[s:calls]->(c) RETURN a.rank AS r");
+        let all = exec.exec_graph_on(&exec.graph, &q).unwrap();
+        for limit in [0, 1, 4, 8, u64::MAX] {
+            q.limit = Some(limit);
+            let mut stats = QueryStats::default();
+            let retained = exec
+                .match_pattern_on(&exec.graph, &q, None, &mut stats)
+                .unwrap();
+            let probes = limit.saturating_add(1).min(8);
+            assert_eq!(retained.len() as u64, probes);
+            assert_eq!(stats.edges_scanned, 16);
+            CHARGES.with(|c| c.set(0));
+            let actual = exec.exec_graph_on(&exec.graph, &q).unwrap();
+            assert_eq!(CHARGES.with(|c| c.get()), 8 + 2 * 16 + probes);
+            assert_eq!(actual.len() as u64, limit.min(8));
+            for (a, b) in actual.records.iter().zip(&all.records) {
+                assert_eq!(a.get("r"), b.get("r"));
+                assert_eq!(a.nodes["c"].id, b.nodes["c"].id);
+                assert_eq!(a.edges["s"].from, b.edges["s"].from);
+            }
+        }
+    }
+
+    #[test]
+    fn final_hop_comparison_preserves_bindings_and_charges_rejected_paths() {
+        let mut exec = ring(8);
+        let props = Arc::make_mut(&mut exec.node_properties);
+        props.get_mut("p0").unwrap().clear();
+        props
+            .get_mut("p1")
+            .unwrap()
+            .insert("rank".into(), Value::Null);
+        props
+            .get_mut("p2")
+            .unwrap()
+            .insert("label".into(), Value::text("shadow"));
+        exec.graph
+            .add_edge_with_label("p1", "p2", "calls", 3.0)
+            .unwrap();
+        let mut q = graph_query("MATCH (a)-[e:calls]->(b) WHERE b.rank = 2 RETURN b.rank AS r");
+        let filtered = exec
+            .match_pattern_on(
+                &exec.graph,
+                &q,
+                q.filter.as_ref(),
+                &mut QueryStats::default(),
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 2);
+        for property in ["rank", "label", "missing"] {
+            let value = if property == "label" {
+                Value::text("name2")
+            } else {
+                Value::Integer(2)
+            };
+            q.filter = Some(Filter::compare(
+                FieldRef::column("b", property),
+                CompareOp::Eq,
+                value,
+            ));
+            for dir in [
+                EdgeDirection::Outgoing,
+                EdgeDirection::Incoming,
+                EdgeDirection::Both,
+            ] {
+                q.pattern.edges[0].direction = dir;
+                q.limit = None;
+                let actual = exec.exec_graph_on(&exec.graph, &q).unwrap();
+                q.limit = Some(u64::MAX);
+                let reference = exec.exec_graph_on(&exec.graph, &q).unwrap();
+                assert_eq!(actual.len(), reference.len());
+                for (a, b) in actual.records.iter().zip(&reference.records) {
+                    assert_eq!(a.get("r"), b.get("r"));
+                    assert_eq!(a.edges["e"].from, b.edges["e"].from);
+                    assert_eq!(a.edges["e"].to, b.edges["e"].to);
+                    assert_eq!(a.edges["e"].weight, b.edges["e"].weight);
+                }
+            }
+        }
+        thread_local! { static CHARGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+        q.limit = None;
+        exec.work_check = Some(|n| {
+            CHARGES.with(|c| {
+                c.set(c.get() + n);
+                if c.get() > 8 + 8 + 18 + 17 {
+                    return Err(ExecutionError::new("final work charge"));
+                }
+                Ok(())
+            })
+        });
+        let error = exec.exec_graph_on(&exec.graph, &q).unwrap_err();
+        assert!(error.to_string().contains("final work charge"));
+    }
 
     // The checked path must retain all work charges, so it is also a reference
     // for ordering, multiplicity and values under post-expansion filtering.

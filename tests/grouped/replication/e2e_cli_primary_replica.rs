@@ -527,7 +527,6 @@ fn two_replicas_at_one_frontier_recover_a_single_counter() {
     }
 }
 
-#[cfg(feature = "grpc")]
 #[test]
 fn cli_replication_snapshots_preserve_independent_native_generations() {
     use reddb::grpc::proto::red_db_client::RedDbClient;
@@ -626,7 +625,6 @@ fn cli_replication_snapshots_preserve_independent_native_generations() {
     }
 }
 
-#[cfg(feature = "grpc")]
 #[test]
 fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_primary() {
     use reddb_client::{QueryOptions, Reddb, ValueOut};
@@ -887,37 +885,14 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         "before={before:?}"
     );
     assert!(contains_text(&after, "after-promotion"), "after={after:?}");
-    let rebootstrap_deadline = Instant::now() + REPLICATION_TIMEOUT;
-    loop {
-        let (status, row) = http_request(
-            follower_http,
-            "POST",
-            "/query",
-            Some(r#"{"query":"SELECT name FROM failover_probe WHERE id = 2"}"#),
-        );
-        let (_, replication) = http_request(follower_http, "GET", "/replication/status", None);
-        if replication.contains(r#""state":"rebootstrap_ready""#) {
-            break;
-        }
-        assert!(
-            !(status == 200 && row.contains("after-promotion")),
-            "fixture must exercise the bounded basebackup recovery path: {replication}"
-        );
-        assert!(
-            Instant::now() < rebootstrap_deadline,
-            "lagging replica did not stage recovery: row={row}; replication={replication}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // The replica fetches a new copy and switches to it without a restart.
+    wait_for_follower_row(follower_http, 1, "before-promotion");
+    wait_for_follower_row(follower_http, 2, "after-promotion");
     let rebootstrap_marker = reddb_file::layout::rebootstrap_ready_marker_path(&follower_path);
     let rebootstrap_pending = reddb_file::layout::rebootstrap_pending_path(&follower_path);
     assert!(
-        rebootstrap_marker.exists(),
-        "ready state must follow durable marker publication"
-    );
-    assert!(
-        rebootstrap_pending.exists(),
-        "ready state must retain the complete pending database"
+        !rebootstrap_marker.exists() && !rebootstrap_pending.exists(),
+        "the switch must use up the new copy and its marker"
     );
     let _ = follower.stop_and_read_output();
     follower = spawn_replica_with_failover(
@@ -930,15 +905,7 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
     wait_for_liveness(
         &mut follower,
         follower_http,
-        "replica after one explicit rebootstrap reopen",
-    );
-    assert!(
-        !rebootstrap_marker.exists(),
-        "reopen must consume the ready marker"
-    );
-    assert!(
-        !rebootstrap_pending.exists(),
-        "reopen must promote the pending database"
+        "replica after a restart on its new copy",
     );
     wait_for_follower_row(follower_http, 1, "before-promotion");
     wait_for_follower_row(follower_http, 2, "after-promotion");

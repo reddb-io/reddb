@@ -13,6 +13,10 @@ pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
         return Some(Value::Null);
     }
     match (name, args) {
+        (reddb_rql::ast::MASKED_EXPR, [value, Value::Text(mask)]) => {
+            let mask = reddb_types::catalog::ColumnMaskingFunction::from_spec(mask).ok()?;
+            Some(mask.mask_value(value))
+        }
         ("__SQL_JSON_GET" | "__SQL_JSON_GET_TEXT", [input, key]) => {
             get_json(&value_to_json(input)?, key, name == "__SQL_JSON_GET_TEXT")
         }

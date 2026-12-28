@@ -31,11 +31,29 @@ impl RedDB {
         if self.options.read_only {
             return Err("physical metadata operations are not allowed in read-only mode".into());
         }
-        let value = crate::serde_json::Value::String(metadata.to_document_json(false)?);
-        crate::storage::UnifiedStore::outside_deferred_capture(|| {
-            self.store
-                .try_set_storage_metadata(PHYSICAL_METADATA_KEY, &value)
-        })?;
+        self.store_catalog(metadata, |value| {
+            crate::storage::UnifiedStore::outside_deferred_capture(|| {
+                self.store
+                    .try_set_storage_metadata(PHYSICAL_METADATA_KEY, value)
+            })
+            .map(drop)
+        })
+    }
+
+    fn store_catalog(
+        &self,
+        metadata: &PhysicalMetadataFile,
+        store: impl FnOnce(
+            &crate::serde_json::Value,
+        ) -> Result<(), crate::storage::unified::store::StoreError>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut encoded = self.catalog_copy.encode(metadata)?;
+        let value = crate::serde_json::Value::String(std::mem::take(&mut encoded.text));
+        store(&value)?;
+        if let crate::serde_json::Value::String(text) = value {
+            encoded.text = text;
+            self.catalog_copy.written(metadata, encoded);
+        }
         Ok(())
     }
 
@@ -44,17 +62,17 @@ impl RedDB {
         metadata: &PhysicalMetadataFile,
         rows: crate::storage::unified::store::RowPublication,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let value = crate::serde_json::Value::String(metadata.to_document_json(false)?);
-        self.store
-            .publish_storage_metadata_and_rows(PHYSICAL_METADATA_KEY, &value, rows)?;
-        Ok(())
+        self.store_catalog(metadata, |value| {
+            self.store
+                .publish_storage_metadata_and_rows(PHYSICAL_METADATA_KEY, value, rows)
+        })
     }
 
     fn load_internal_physical_metadata(
         &self,
     ) -> Result<Option<PhysicalMetadataFile>, Box<dyn std::error::Error>> {
         self.internal_metadata_document()?
-            .map(|document| Self::parse_internal_metadata(&document))
+            .map(|document| self.parse_internal_metadata(&document))
             .transpose()
     }
 
@@ -73,12 +91,12 @@ impl RedDB {
     }
 
     pub(super) fn parse_internal_metadata(
+        &self,
         document: &str,
     ) -> Result<PhysicalMetadataFile, Box<dyn std::error::Error>> {
-        Ok(PhysicalMetadataFile::from_document_json(
-            document,
-            "invalid internal physical metadata record",
-        )?)
+        Ok(self
+            .catalog_copy
+            .decode(document, "invalid internal physical metadata record")?)
     }
 
     pub(super) fn native_header_is_ahead(
@@ -675,7 +693,8 @@ impl RedDB {
         }
         #[cfg(test)]
         if FAIL_HEADER_AT_START.take() {
-            crate::storage::engine::pager::test_fail_next_pager_write(None, 0);
+            let pager = self.store.pager().expect("pager");
+            pager.faults.fail_next_write(None, 0);
         }
         if let Err(error) = self.persist_native_physical_header(metadata) {
             let writes_refused = self.store.ensure_pager_writeback_available().is_err();

@@ -1,5 +1,7 @@
 #[cfg(not(target_family = "wasm"))]
 use super::impl_primary_replica_file::NewCopyError;
+#[cfg(not(target_family = "wasm"))]
+use super::replica_saves::{waves, SavesOfReplica};
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::replication::logical::{ApplyMode, LogicalChangeApplier, ReplicaProgressPublisher};
@@ -855,6 +857,16 @@ enum StageApplyMsg {
     Shutdown,
 }
 
+/// Adds the end of each of `records`, which follow each other in the stage file.
+#[cfg(not(target_family = "wasm"))]
+fn stage_ends(start: u64, records: &[(u64, Vec<u8>)], ends: &mut Vec<u64>) {
+    let mut end = start;
+    ends.extend(records.iter().map(|(_, record)| {
+        end += super::impl_primary_replica_file::staged_len(record);
+        end
+    }));
+}
+
 #[cfg(not(target_family = "wasm"))]
 struct PipelinedReplicaApplier {
     tx: std::sync::mpsc::SyncSender<StageApplyMsg>,
@@ -871,6 +883,7 @@ impl PipelinedReplicaApplier {
         replica_id: String,
         applier: Arc<parking_lot::Mutex<LogicalChangeApplier>>,
         replayed_wal: Arc<parking_lot::Mutex<Option<ReplicaReplayWatermark>>>,
+        saves: Arc<SavesOfReplica>,
         initial_applied_lsn: u64,
     ) -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<StageApplyMsg>(512);
@@ -1048,6 +1061,9 @@ impl PipelinedReplicaApplier {
                                     Vec::new()
                                 }
                             };
+                            // Where each record ends in the stage file.
+                            let mut ends = Vec::with_capacity(raw_records.len());
+                            stage_ends(stage_start_offset, &raw_records, &mut ends);
                             let mut pending_drain = None;
                             let mut saw_shutdown = false;
                             let coalesce_deadline =
@@ -1077,6 +1093,7 @@ impl PipelinedReplicaApplier {
                                         }
                                         match decode_batch(more_decoded, &more_raw) {
                                             Ok(more_changes) => {
+                                                stage_ends(more_start, &more_raw, &mut ends);
                                                 changes.extend(more_changes);
                                                 stage_end_offset = more_end;
                                                 primary_lsn = primary_lsn.max(more_primary);
@@ -1142,6 +1159,9 @@ impl PipelinedReplicaApplier {
                                                 }
                                                 match decode_batch(more_decoded, &more_raw) {
                                                     Ok(more_changes) => {
+                                                        stage_ends(
+                                                            more_start, &more_raw, &mut ends,
+                                                        );
                                                         changes.extend(more_changes);
                                                         stage_end_offset = more_end;
                                                         primary_lsn = primary_lsn.max(more_primary);
@@ -1172,11 +1192,17 @@ impl PipelinedReplicaApplier {
                                     Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                                 }
                             }
-                            if !failed {
+                            let mut wave_start_offset = stage_start_offset;
+                            for wave in waves(&changes) {
+                                if failed {
+                                    break;
+                                }
+                                let wave_end_offset = ends[wave.end - 1];
+                                saves.before_changes(&runtime);
                                 if let Err(err) = apply_wave(
-                                    &changes,
-                                    stage_start_offset,
-                                    stage_end_offset,
+                                    &changes[wave],
+                                    wave_start_offset,
+                                    wave_end_offset,
                                     primary_lsn,
                                     oldest_available_lsn,
                                     bidi_ack_tx.as_ref(),
@@ -1187,6 +1213,7 @@ impl PipelinedReplicaApplier {
                                     failed = true;
                                     *worker_error.lock() = Some(err);
                                 }
+                                wave_start_offset = wave_end_offset;
                             }
                             if let Some(reply) = pending_drain {
                                 if has_buffered_relay && !failed {
@@ -1406,6 +1433,49 @@ fn merge_wal_chunk_into(
         *target_endpoints = extra_endpoints;
     }
     None
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+struct HeldReplica {
+    endpoint: String,
+    reached: Arc<tokio::sync::Semaphore>,
+    go_on: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+static HELD_REPLICA: parking_lot::Mutex<Option<HeldReplica>> = parking_lot::Mutex::new(None);
+
+/// Stop the replica of `endpoint` once, after it received its next chunk and
+/// before it joins the ones that wait behind it.
+#[cfg(all(test, not(target_family = "wasm")))]
+fn hold_before_joining(
+    endpoint: &str,
+) -> (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
+    let reached = Arc::new(tokio::sync::Semaphore::new(0));
+    let go_on = Arc::new(tokio::sync::Semaphore::new(0));
+    *HELD_REPLICA.lock() = Some(HeldReplica {
+        endpoint: endpoint.to_string(),
+        reached: Arc::clone(&reached),
+        go_on: Arc::clone(&go_on),
+    });
+    (reached, go_on)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+async fn wait_if_held(endpoint: &str) {
+    let held = HELD_REPLICA
+        .lock()
+        .take_if(|held| held.endpoint == endpoint);
+    if let Some(held) = held {
+        held.reached.add_permits(1);
+        // Not for ever: the end of a test waits for this thread.
+        let go_on = held.go_on.acquire();
+        if let Ok(Ok(permit)) =
+            tokio::time::timeout(std::time::Duration::from_secs(90), go_on).await
+        {
+            permit.forget();
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1791,6 +1861,109 @@ mod tests {
             assert_eq!(primary.primary_replica_snapshots()[0].last_acked_lsn, valid);
             assert_eq!(metrics.gap_total.load(AtomicOrdering::Relaxed), 0);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chunks_that_wait_in_the_stream_are_all_applied() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::ReplicationConfig;
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let endpoint = format!("http://{address}");
+        let mut config = ReplicationConfig::replica(endpoint.clone());
+        config.poll_interval_ms = 20;
+        config.max_batch_size = 4;
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::temporary()
+                .with_replication(config)
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+        let log = primary.primary_replication().expect("primary replication");
+        // The primary has already sent the rules of its vault.
+        let first = log.register_replica(replica.resolve_replica_id()) + 1;
+
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            server.serve_on(listener).await.expect("gRPC server");
+        });
+        let gaps = &replica.inner.replica_apply_metrics.gap_total;
+        let applied = || replica.config_u64("replication.last_applied_lsn", 0);
+        let sent = || {
+            log.replica_snapshots()
+                .iter()
+                .map(|replica| replica.last_sent_lsn)
+                .max()
+                .unwrap_or(0)
+        };
+        let append = |from: u64, count: u64| {
+            let mut records: Vec<_> = (from..from + count)
+                .map(|lsn| {
+                    let record = ChangeRecord::for_refresh(lsn, lsn, "items", vec![]);
+                    (lsn, record.encode())
+                })
+                .collect();
+            log.try_append_logical_records(&mut records)
+                .expect("append");
+        };
+        replica.start_replica_loop(endpoint.clone());
+        // Each round holds the replica after a chunk of one record while two chunks
+        // of up to four arrive. The primary counts four records at a time, so that a
+        // round of nine shifts its chunks by one: in one of four rounds the waiting
+        // chunk is full and doesn't fit beside the one that the replica holds.
+        let mut last = first;
+        let rounds = async {
+            // The first question of a replica doesn't wait for more records, so its
+            // stream ends. Only the next one stays open.
+            append(first, 1);
+            while applied() < first {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for _ in 0..4 {
+                let (reached, go_on) = hold_before_joining(&endpoint);
+                append(last + 1, 1);
+                reached.acquire().await.expect("held").forget();
+                for from in [last + 2, last + 6] {
+                    append(from, 4);
+                    while sent() < from + 3 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                // The primary has handed them over. Let them reach the replica.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                go_on.add_permits(1);
+                last += 9;
+                while applied() < last && gaps.load(AtomicOrdering::Relaxed) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if gaps.load(AtomicOrdering::Relaxed) != 0 {
+                    break;
+                }
+            }
+        };
+        let finished = tokio::time::timeout(Duration::from_secs(60), rounds).await;
+        replica.stop_replica_loop();
+        task.abort();
+        assert_eq!(gaps.load(AtomicOrdering::Relaxed), 0, "a chunk was lost");
+        assert!(finished.is_ok(), "stopped at {} after {last}", applied());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4016,6 +4189,7 @@ impl RedDBRuntime {
                 ),
             ));
             let health_writer = ReplicaHealthWriter::start(self.clone());
+            let saves = Arc::new(SavesOfReplica::default());
             let stage_wal = if std::env::var(REPLICA_LOOP_CRASH_ENV).is_err() {
                 self.replica_stage_wal_path(&replica_id)
                     .and_then(|path| {
@@ -4032,6 +4206,7 @@ impl RedDBRuntime {
                     replica_id.clone(),
                     Arc::clone(&shared_applier),
                     Arc::clone(&shared_replayed_wal),
+                    Arc::clone(&saves),
                     since_lsn,
                 )
             });
@@ -4100,6 +4275,29 @@ impl RedDBRuntime {
             'replay: loop {
                 if stopped.load(AtomicOrdering::Acquire) {
                     break 'replay;
+                }
+                if self.lacks_room_for_copy() {
+                    let runtime = self.clone();
+                    let room = tokio::task::spawn_blocking(move || runtime.check_room_for_copy());
+                    if !matches!(room.await, Ok(Ok(()))) {
+                        // Without the numbers, so it is written once.
+                        persist_health(
+                            "disk_full",
+                            "the disk is almost full; this replica goes on by itself when there is room",
+                            None,
+                            None,
+                        );
+                        if !cancellable_sleep(
+                            std::time::Duration::from_millis(poll_ms.max(250)),
+                            &stopped,
+                            &shutdown_notify,
+                        )
+                        .await
+                        {
+                            break 'replay;
+                        }
+                        continue 'replay;
+                    }
                 }
                 if needs_reconnect {
                     active_stream = None;
@@ -4225,6 +4423,8 @@ impl RedDBRuntime {
                     Ok((mut chunk, mut endpoints)) => {
                         await_data = true;
                         if !chunk.needs_rebootstrap && !chunk.records.is_empty() {
+                            #[cfg(test)]
+                            wait_if_held(&endpoint).await;
                             coalesce_buffered_stream_chunks(
                                 &mut chunk,
                                 &mut endpoints,
@@ -4251,6 +4451,7 @@ impl RedDBRuntime {
                                 }),
                             ) {
                                 active_stream = None;
+                                prefetched = None;
                                 persist_health(
                                     "cursor_error",
                                     &format!(
@@ -4390,6 +4591,7 @@ impl RedDBRuntime {
                                                 replica_id.clone(),
                                                 Arc::clone(&shared_applier),
                                                 Arc::clone(&shared_replayed_wal),
+                                                Arc::clone(&saves),
                                                 since_lsn,
                                             );
                                             stage_wal_worker =
@@ -4501,6 +4703,7 @@ impl RedDBRuntime {
                                 has_pipelined_inflight = false;
                             }
                             active_stream = None;
+                            prefetched = None;
                             self.inner.db.begin_rebootstrap();
                             let staged_lsn = if self.config_string("replication.state", "")
                                 == "rebootstrap_ready"
@@ -4601,6 +4804,7 @@ impl RedDBRuntime {
                                                 replica_id.clone(),
                                                 Arc::clone(&shared_applier),
                                                 Arc::clone(&shared_replayed_wal),
+                                                Arc::clone(&saves),
                                                 since_lsn,
                                             );
                                             stage_wal_worker =
@@ -4999,6 +5203,11 @@ impl RedDBRuntime {
                             if let Some(result) = relay_files.join_next().await {
                                 result.expect("invariant: replica relay worker must complete");
                             }
+                            let (runtime, saves) = (self.clone(), Arc::clone(&saves));
+                            let _ = tokio::task::spawn_blocking(move || {
+                                saves.before_changes(&runtime);
+                            })
+                            .await;
                         }
                         {
                             let mut replayed_wal = *shared_replayed_wal.lock();
@@ -5418,7 +5627,13 @@ impl RedDBRuntime {
                                             .and_then(|s| s.bidi_ack_tx.clone())
                                     }).flatten();
                                     let mut receive_client = client.clone();
+                                    let buffered = prefetched.take();
                                     let receive = async {
+                                        // The stream is already past a chunk that didn't fit into
+                                        // this batch, so that chunk comes next.
+                                        if let Some(next) = buffered {
+                                            return Ok(next);
+                                        }
                                         // Hand a pull error back to the outer loop after publishing
                                         // the ACK of the previous, durable batch.
                                         Ok(pull_wal_chunk(

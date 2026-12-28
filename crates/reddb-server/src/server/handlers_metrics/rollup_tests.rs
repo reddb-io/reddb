@@ -233,6 +233,43 @@ fn a_legacy_sum_with_no_remaining_points_stays_final() {
 }
 
 #[test]
+fn receipt_replay_preserves_a_legacy_sum_after_a_late_raw_write() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = open(&dir);
+    let start = hour(6);
+    create(&rt, "sum");
+    write(&rt, "a", &[(start, 3.0)]);
+    let mut late = rows(&rt, "sre").pop().expect("original sample");
+    rt.db().store().delete("sre", late.id).expect("old sweep");
+    late.id = EntityId::new(0);
+    let EntityData::TimeSeries(point) = &mut late.data else {
+        panic!("expected a sample")
+    };
+    point.timestamp_ns += 1_000_000;
+    point.value = 8.0;
+    rt.insert_metrics_samples("sre", vec![late.clone()])
+        .expect("insert before rollup refresh");
+    rt.checkpoint().expect("save before refresh");
+    drop(rt);
+
+    let rt = open(&dir);
+    let contract = rt.db().collection_contract("sre").expect("contract");
+    let expected = [(start, "a".into(), 3.0)];
+    assert_eq!(values(&rt, "sre"), [(start + 1, "a".into(), 8.0)]);
+    assert_eq!(values(&rt, SUMS), expected);
+    for _ in 0..2 {
+        let tiers = rt
+            .changed_metrics(&contract, std::slice::from_ref(&late), true)
+            .expect("retry");
+        rt.refresh_metrics("sre", tiers, 0).expect("refresh");
+        assert_eq!(values(&rt, SUMS), expected);
+    }
+    rt.apply_retention_policy().expect("expire late point");
+    assert!(values(&rt, "sre").is_empty());
+    assert_eq!(values(&rt, SUMS), expected);
+}
+
+#[test]
 fn new_writes_and_receipt_replay_do_not_double_count() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
     create(&rt, "sum");

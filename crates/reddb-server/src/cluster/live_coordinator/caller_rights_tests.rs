@@ -322,7 +322,6 @@ impl Nodes {
                 "people".into(),
                 vec!["n".into(), column.into()],
                 rows,
-                false,
                 None,
                 0,
             )
@@ -707,7 +706,6 @@ fn an_insert_must_name_the_column_that_places_its_rows() {
                     table.into(),
                     columns,
                     rows,
-                    false,
                     None,
                     0,
                 ));

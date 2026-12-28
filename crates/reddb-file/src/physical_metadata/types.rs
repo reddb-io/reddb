@@ -210,7 +210,7 @@ pub enum SealedValueTypes {
     Mixed,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PhysicalMetadataDocumentEnvelope {
     pub protocol_version: String,
     pub generated_at_unix_ms: u128,

@@ -349,6 +349,49 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_snapshots_never_certify_a_resident_scan() {
+        let manager = SegmentManager::new("readings");
+        let row = |id| UnifiedEntity::table_row(EntityId::new(id), "readings", id, vec![]);
+        manager.insert(row(1)).unwrap();
+        let mut seen = Vec::new();
+        assert!(manager
+            .scan_resident_if_all_visible(None, |entity| {
+                seen.push(entity.id.raw());
+                true
+            })
+            .is_some());
+        assert_eq!(seen, [1]);
+        assert!(manager
+            .scan_resident_if_all_visible(None, |_| false)
+            .is_none());
+        let mut future = row(2);
+        future.set_xmin(11);
+        manager.insert(future).unwrap();
+        let mut snapshot = SnapshotContext {
+            branch: None,
+            snapshot: Snapshot {
+                xid: 10,
+                in_progress: HashSet::new(),
+            },
+            manager: Arc::new(SnapshotManager::new()),
+            own_xids: HashSet::new(),
+            requires_index_fallback: false,
+            hidden_writers_only: false,
+            serializable_reader: None,
+        };
+        assert!(manager
+            .scan_resident_if_all_visible(Some(&snapshot), |entity| {
+                assert_ne!(entity.id.raw(), 2);
+                true
+            })
+            .is_none());
+        snapshot.snapshot.xid = 12;
+        assert!(manager
+            .scan_resident_if_all_visible(Some(&snapshot), |_| true)
+            .is_some());
+    }
+
+    #[test]
     fn explicit_snapshot_scan_ignores_ambient_thread_local() {
         let manager = Arc::new(SegmentManager::new("accounts"));
         // (xmin, xmax) — mix of committed, in-progress and future writers.

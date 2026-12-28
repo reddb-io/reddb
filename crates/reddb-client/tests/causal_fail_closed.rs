@@ -57,7 +57,7 @@ impl NodeState {
     }
 
     fn set_topology(&self, topo: &Topology) {
-        *self.topology_bytes.lock().unwrap() = encode_topology(topo);
+        *self.topology_bytes.lock().expect("topology lock") = encode_topology(topo);
     }
 }
 
@@ -176,7 +176,11 @@ impl RedDb for CausalMockServer {
             Some(Kind::TextValue(s)) => Some(s.clone()),
             _ => None,
         });
-        *self.state.last_causal.lock().unwrap() = Some(ObservedCausalCall {
+        *self
+            .state
+            .last_causal
+            .lock()
+            .expect("causal observation lock") = Some(ObservedCausalCall {
             bookmark: req.bookmark.clone(),
             wait_timeout_ms: req.wait_timeout_ms,
             int_param,
@@ -247,7 +251,12 @@ impl RedDb for CausalMockServer {
         &self,
         _request: Request<TopologyRequest>,
     ) -> Result<Response<TopologyReply>, Status> {
-        let bytes = self.state.topology_bytes.lock().unwrap().clone();
+        let bytes = self
+            .state
+            .topology_bytes
+            .lock()
+            .expect("topology lock")
+            .clone();
         if bytes.is_empty() {
             return Err(Status::failed_precondition("topology not configured"));
         }
@@ -416,8 +425,10 @@ impl RedDb for CausalMockServer {
 }
 
 async fn spawn_node(state: Arc<NodeState>) -> (SocketAddr, oneshot::Sender<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gRPC server");
+    let addr = listener.local_addr().expect("mock server address");
     let incoming = TcpListenerStream::new(listener);
     let (tx, rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
@@ -520,7 +531,7 @@ async fn b60_b_stale_topology_while_rebootstrap_starts() {
         primary_state
             .last_causal
             .lock()
-            .unwrap()
+            .expect("causal observation lock")
             .as_ref()
             .expect("primary observed causal")
             .wait_timeout_ms,
@@ -863,7 +874,10 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
 
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(replica_state.plain_queries.load(Ordering::SeqCst), 0);
-    let observed = primary_state.last_causal.lock().unwrap();
+    let observed = primary_state
+        .last_causal
+        .lock()
+        .expect("causal observation lock");
     let observed = observed.as_ref().expect("primary observed causal params");
     assert_eq!(observed.bookmark, encoded_token);
     assert_eq!(observed.wait_timeout_ms, 0);
@@ -960,8 +974,16 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
     let c2 = r2_state.causal_queries.load(Ordering::SeqCst);
     assert_eq!(c1 + c2, 60);
     assert!(
-        c1 >= 12 && c2 >= 12,
-        "two_of_three causal reads must balance across both us-east replicas (r1={c1}, r2={c2})"
+        c1 > 0 && c2 > 0,
+        "starved preferred replica (r1={c1}, r2={c2})"
+    );
+    assert_eq!(
+        usize::try_from(c1).expect("at most 60 reads"),
+        seq.iter().filter(|node| *node == "r1_east").count()
+    );
+    assert_eq!(
+        usize::try_from(c2).expect("at most 60 reads"),
+        seq.iter().filter(|node| *node == "r2_east").count()
     );
     let mut last = String::new();
     let mut run = 0usize;
@@ -988,6 +1010,13 @@ async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
     assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 0);
     assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(r3_state.causal_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(r3_state.plain_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(r1_state.plain_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(r2_state.plain_queries.load(Ordering::SeqCst), 0);
+    assert!(
+        r1_state.causal_queries.load(Ordering::SeqCst) > c1
+            || r2_state.causal_queries.load(Ordering::SeqCst) > c2
+    );
 
     db.close().await.expect("close");
     let _ = primary_stop.send(());

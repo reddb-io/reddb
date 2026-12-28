@@ -233,6 +233,13 @@ impl PublicationFence {
         });
     }
 
+    pub(super) fn wait_for_exclusive_writer(&self) {
+        if !self.is_owned_by_current_thread() {
+            let slot = THREAD_BARRIER_SLOT.with(|&slot| slot);
+            drop(self.barrier_slots[slot].0.read());
+        }
+    }
+
     /// Acquire the global exclusive publication barrier (reentrant for the
     /// current thread).
     ///

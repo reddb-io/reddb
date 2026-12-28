@@ -151,6 +151,7 @@ pub(super) fn execute_lateral_join(
     }
     let mut left_rows =
         super::execute_runtime_canonical_expr_node(runtime, left_plan, &query.left)?;
+    crate::runtime::virtual_columns::add_to_join_side(runtime, &query.left, &mut left_rows)?;
     crate::runtime::join_own_columns::fill_declared(&query.left, &mut left_rows);
     let mut output = Vec::new();
     for row in &left_rows {

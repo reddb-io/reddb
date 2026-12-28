@@ -1055,7 +1055,7 @@ fn read_entity_from_reader_inner(
             EntityData::Edge(Box::new(edge))
         }
         3 => {
-            let mut vector = VectorData::new(read_vector(reader)?);
+            let mut vector = VectorData::new(reader.f32_vector()?);
             if format_version >= STORE_VERSION_V6 && reader.byte()? != 0 {
                 vector.content = Some(reader.string()?);
             }
@@ -1161,7 +1161,7 @@ fn read_entity_from_reader_inner(
     let mut embeddings = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.string()?;
-        let vector = read_vector(reader)?;
+        let vector = reader.f32_vector()?;
         let model = reader.string()?;
         embeddings.push(EmbeddingSlot::new(name, vector, model));
     }
@@ -1277,16 +1277,6 @@ fn read_interned_properties(
         properties.insert(key, value);
     }
     Ok(properties)
-}
-
-fn read_vector(reader: &mut NativeReader<'_, '_>) -> RdbFileResult<Vec<f32>> {
-    let count = reader.count(4)?;
-    reader.reserve_elements::<f32>(count)?;
-    let mut vector = Vec::with_capacity(count);
-    for _ in 0..count {
-        vector.push(f32::from_le_bytes(reader.fixed()?));
-    }
-    Ok(vector)
 }
 
 fn invalid(error: impl std::fmt::Display) -> RdbFileError {
@@ -2074,6 +2064,43 @@ pub(super) fn project_document_row_borrowed<'a>(
             body,
         },
     ))
+}
+
+#[cfg(test)]
+mod vector_decode_tests {
+    use super::*;
+    use reddb_file::native_value::DecodeBudget;
+
+    #[test]
+    fn entity_vectors_and_embeddings_preserve_bits_and_charge_each_lane() {
+        let words = [0_u32, 0x8000_0000, 1, 0x7f80_0000, 0x7fc1_2345];
+        let mut costs = Vec::new();
+        for bits in [&words[..0], words.as_slice()] {
+            let vector: Vec<_> = bits.iter().copied().map(f32::from_bits).collect();
+            let mut entity = UnifiedEntity::vector(EntityId::new(1), "items", vector.clone());
+            entity.add_embedding(EmbeddingSlot::new("slot", vector, "model"));
+            let mut bytes = Vec::new();
+            write_entity_binary(&mut bytes, &entity, STORE_VERSION_CURRENT);
+            let mut pos = 0;
+            let mut budget = DecodeBudget::new(usize::MAX);
+            let decoded = read_entity_binary_with_budget(
+                &bytes,
+                &mut pos,
+                STORE_VERSION_CURRENT,
+                &mut budget,
+            )
+            .unwrap();
+            assert_eq!(pos, bytes.len());
+            let dense = &decoded.data.as_vector().unwrap().dense;
+            let slot = decoded.get_embedding("slot").unwrap();
+            assert_eq!(slot.model, "model");
+            for values in [dense, &slot.vector] {
+                assert!(values.iter().map(|v| v.to_bits()).eq(bits.iter().copied()));
+            }
+            costs.push(budget.used_bytes);
+        }
+        assert_eq!(costs[1] - costs[0], 2 * std::mem::size_of_val(&words));
+    }
 }
 
 #[cfg(all(test, feature = "full"))]
