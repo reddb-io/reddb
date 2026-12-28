@@ -437,7 +437,7 @@ pub(super) fn execute_aggregate_query(
             }
             if let Some(indexed) = indexed_aggregate_rows(db, query, index_store)? {
                 let groups_rows = indexed.groups_rows;
-                if let Some(result) = aggregate_rows(db, query, Some(indexed), exists)?
+                if let Some(result) = aggregate_rows(db, query, Some(indexed), exists, None)?
                     .filter(|result| groups_rows.is_none_or(|rows| rows == result.records.len()))
                 {
                     #[cfg(test)]
@@ -447,7 +447,16 @@ pub(super) fn execute_aggregate_query(
             }
         }
     }
-    aggregate_rows(db, query, None, exists)?.ok_or_else(|| {
+    aggregate_collection(db, query, exists, None)
+}
+
+pub(super) fn aggregate_collection(
+    db: &RedDB,
+    query: &TableQuery,
+    exists: Option<&ExistsEvaluator<'_>>,
+    group_limit: Option<(&'static str, usize)>,
+) -> RedDBResult<UnifiedResult> {
+    aggregate_rows(db, query, None, exists, group_limit)?.ok_or_else(|| {
         RedDBError::Internal("an aggregate over the collection has no result".to_string())
     })
 }
@@ -588,6 +597,7 @@ fn aggregate_rows(
     query: &TableQuery,
     indexed: Option<IndexedAggregateRows<'_>>,
     exists: Option<&ExistsEvaluator<'_>>,
+    group_limit: Option<(&'static str, usize)>,
 ) -> RedDBResult<Option<UnifiedResult>> {
     validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
     let mut sensitivity_source = UnifiedRecord::new();
@@ -695,7 +705,8 @@ fn aggregate_rows(
     // radix partitioning for high-cardinality groupings. Runs before the
     // single-threaded pushdown planner so eligible unfiltered GROUP BY queries
     // take full advantage of multi-core radix partitioning.
-    if declared_schema
+    if group_limit.is_none()
+        && declared_schema
         && !sensitive_query
         && !table_masked
         && indexed.is_none()
@@ -718,7 +729,8 @@ fn aggregate_rows(
     // Unsupported shapes return None and fall through to the legacy
     // path below — this is a strict subset, so behaviour is identical
     // for queries it accepts.
-    if declared_schema
+    if group_limit.is_none()
+        && declared_schema
         && !sensitive_query
         && !table_masked
         && indexed.is_none()
@@ -1046,7 +1058,8 @@ fn aggregate_rows(
     const WORK_MEM_BYTES: usize = 64 * 1024 * 1024;
     // Approximate per-entry cost: 128 B for AggState + 64 B for group key + overhead
     const ESTIMATED_ENTRY_BYTES: usize = 256;
-    let max_groups = WORK_MEM_BYTES / ESTIMATED_ENTRY_BYTES;
+    let max_groups = (WORK_MEM_BYTES / ESTIMATED_ENTRY_BYTES)
+        .min(group_limit.map_or(usize::MAX, |(_, limit)| limit));
 
     // Hot accumulator: in-memory HashMap for per-row mutation.
     // Flushed to `spill_agg` when it exceeds max_groups.
@@ -1367,6 +1380,13 @@ fn aggregate_rows(
             Entry::Occupied(occ) => occ.into_mut(),
             Entry::Vacant(vac) => {
                 if need_spill_check {
+                    if let Some((executor, _)) = group_limit {
+                        return Err(RedDBError::MaterializationLimitExceeded {
+                            executor,
+                            limit: max_groups,
+                            current: max_groups + 1,
+                        });
+                    }
                     if sensitive_query {
                         spill_err =
                             Some("secret aggregation exceeded its in-memory group limit".into());
