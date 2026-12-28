@@ -25,14 +25,18 @@ fn open(directory: &Path) -> RedDBRuntime {
     rt
 }
 
-/// Runs a command. The answer has the delivery ids, if there are any.
 fn run(rt: &RedDBRuntime, connection: u64, sql: &str) -> Answer {
     set_current_connection_id(connection);
     let result = rt.execute_query(sql);
     clear_current_connection_id();
     let result = result.map_err(|error| error.to_string())?;
+    let column = if result.statement == "queue_pop" {
+        "message_id"
+    } else {
+        "delivery_id"
+    };
     let ids = result.result.records.iter().filter_map(|record| {
-        let Some(Value::Text(id)) = record.get("delivery_id") else {
+        let Some(Value::Text(id)) = record.get(column) else {
             return None;
         };
         Some(id.to_string())
@@ -158,6 +162,37 @@ fn an_answer_about_a_removed_message_waits_for_the_removal() {
     }
     let second = second.recv_timeout(LONG).expect("answer");
     assert!(second.is_err(), "{second:?}");
+}
+
+#[test]
+fn an_empty_pop_waits_for_a_removal_not_yet_in_the_log() {
+    use crate::storage::unified::store::RowPublication;
+
+    let directory = tempfile::tempdir().expect("directory");
+    let rt = open(directory.path());
+    run(&rt, 1, "CREATE QUEUE q").expect("queue");
+    run(&rt, 1, "QUEUE POP q").expect("seed queue indexes");
+    run(&rt, 1, "QUEUE PUSH q 'a'").expect("push");
+    let store = rt.db().store();
+    let queue = store.get_collection("q").expect("queue");
+    let id = queue.scan(None, |_| true)[0].id;
+    let removal = RowPublication {
+        deletes: vec![("q".to_owned(), id)],
+        ..Default::default()
+    };
+    let mut pending = None;
+    store
+        .publish_rows_with_outbox(removal, |actions| {
+            assert_eq!(queue.count(), 0);
+            rt.queue_hot_index().record_popped("q", &[id.raw()]);
+            let pop = ask(&rt, 2, "QUEUE POP q");
+            silent(&pop);
+            pending = Some(pop);
+            store.append_deferred_store_wal_actions(actions)
+        })
+        .expect("removal");
+    let pop = pending.expect("pop").recv_timeout(LONG).expect("answer");
+    assert!(pop.expect("empty").is_empty());
 }
 
 /// "The queue is empty" and "this group exists already" as well.

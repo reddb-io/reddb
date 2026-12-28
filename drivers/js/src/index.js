@@ -24,6 +24,7 @@ import { CacheClient } from './cache.js'
 import { KvClient } from './kv.js'
 import { QueueClient } from './queue.js'
 import { DocumentClient } from './documents.js'
+import { TimeSeriesClient } from './timeseries.js'
 import { ConfigClient } from './config.js'
 import { VaultClient } from './vault.js'
 import { TypedQueryBuilder, collectionExists, listCollections } from './db-helpers.js'
@@ -33,6 +34,7 @@ export { CacheClient, ScopedCacheClient } from './cache.js'
 export { KvClient } from './kv.js'
 export { QueueClient, ScopedQueueClient, QueueConsumer } from './queue.js'
 export { DocumentClient } from './documents.js'
+export { TimeSeriesClient } from './timeseries.js'
 export { ConfigClient } from './config.js'
 export { VaultClient } from './vault.js'
 export { TypedQueryBuilder } from './db-helpers.js'
@@ -481,6 +483,7 @@ export class RedDB {
     // as a back-compat alias to the same handle.
     this.queues = this.queue
     this.documents = new DocumentClient(this)
+    this.timeseries = new TimeSeriesClient(this)
     const defaultKv = new KvClient(client)
     this.kv = Object.assign((collection) => {
       if (typeof collection !== 'string' || collection.length === 0) {

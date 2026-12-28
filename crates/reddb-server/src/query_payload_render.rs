@@ -536,6 +536,49 @@ fn write_exact_u64<W: std::fmt::Write + ?Sized>(out: &mut W, value: u64) -> std:
     }
 }
 
+pub(crate) struct RecordLayout {
+    metadata: Vec<usize>,
+    values: Vec<usize>,
+}
+
+impl RecordLayout {
+    pub(crate) fn new(schema: &[std::sync::Arc<str>], sorted_columns: &[&str]) -> Self {
+        let mut metadata = Vec::new();
+        let mut values = Vec::new();
+        for (slot, key) in schema.iter().enumerate().rev() {
+            let name = key.as_ref();
+            let projected = sorted_columns.binary_search(&name).is_ok();
+            if !projected && is_record_metadata_key(name) {
+                metadata.push(slot);
+            }
+            if sorted_columns.is_empty() || projected {
+                values.push(slot);
+            }
+        }
+        for slots in [&mut metadata, &mut values] {
+            slots.sort_by_key(|&slot| &schema[slot]);
+            slots.dedup_by_key(|slot| &schema[*slot]);
+        }
+        Self { metadata, values }
+    }
+}
+
+fn write_slots<W: std::fmt::Write + ?Sized>(
+    out: &mut W,
+    record: &UnifiedRecord,
+    slots: &[usize],
+) -> std::fmt::Result {
+    for (idx, &slot) in slots.iter().enumerate() {
+        if idx > 0 {
+            out.write_str(",")?;
+        }
+        reddb_types::serde_json::write_quoted_string(out, &record.columns()[slot])?;
+        out.write_str(":")?;
+        write_storage_value_json(out, &record.schema_values()[slot])?;
+    }
+    Ok(())
+}
+
 /// Write a [`UnifiedRecord`] directly as canonical compact JSON matching
 /// [`unified_record_json`] byte-for-byte, using pre-sorted column names to
 /// avoid building a `BTreeMap` per row.
@@ -544,6 +587,7 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
     record: &UnifiedRecord,
     columns: &[String],
     sorted_columns: &[&str],
+    layout: Option<&RecordLayout>,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::write_quoted_string;
 
@@ -565,10 +609,18 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
 
     // Optional `meta` (only non-column metadata fields, sorted alphabetically)
     let mut meta_fields: Vec<(&str, &Value)> = Vec::new();
-    for (key, value) in record.iter_fields() {
-        let k = key.as_ref();
-        if is_record_metadata_key(k) && !columns.iter().any(|c| c == k) {
-            meta_fields.push((k, value));
+    if let Some(layout) = layout {
+        if !layout.metadata.is_empty() {
+            out.write_str(",\"meta\":{")?;
+            write_slots(out, record, &layout.metadata)?;
+            out.write_str("}")?;
+        }
+    } else {
+        for (key, value) in record.iter_fields() {
+            let k = key.as_ref();
+            if is_record_metadata_key(k) && !columns.iter().any(|c| c == k) {
+                meta_fields.push((k, value));
+            }
         }
     }
     if !meta_fields.is_empty() {
@@ -618,7 +670,9 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
         }
     }
     out.write_str("],\"values\":{")?;
-    if columns.is_empty() {
+    if let Some(layout) = layout {
+        write_slots(out, record, &layout.values)?;
+    } else if columns.is_empty() {
         let mut fields: Vec<(&str, &Value)> =
             record.iter_fields().map(|(k, v)| (k.as_ref(), v)).collect();
         fields.sort_by(|a, b| a.0.cmp(b.0));

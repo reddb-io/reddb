@@ -62,6 +62,11 @@ pub struct ResourceLimits {
     /// Maximum rows per bulk insert / update / delete. Caps the
     /// memory the server allocates for any one batch.
     pub max_batch_size: Option<u64>,
+
+    /// Free disk space that statements leave alone, so that a save can end
+    /// (`RED_DISK_RESERVE_BYTES`). `None`: 64 MB, but at most a tenth of the
+    /// disk. `0`: no check.
+    pub disk_reserve_bytes: Option<u64>,
 }
 
 impl ResourceLimits {
@@ -87,6 +92,7 @@ impl ResourceLimits {
             max_concurrent_queries: Self::read_u64("MAX_CONCURRENT_QUERIES"),
             max_result_bytes: Self::read_u64("MAX_RESULT_BYTES"),
             max_batch_size: Self::read_u64("MAX_BATCH_SIZE"),
+            disk_reserve_bytes: Self::read_u64("DISK_RESERVE_BYTES"),
         };
 
         // PLAN.md Phase 4.2 — auto-detect container memory cap when

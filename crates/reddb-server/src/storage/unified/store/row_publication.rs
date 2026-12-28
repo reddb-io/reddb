@@ -508,8 +508,8 @@ impl UnifiedStore {
     /// An answer that rests on a stored row but writes nothing has no flush of
     /// its own. If the row is of a queue command that still waits, a crash can
     /// take it back: "this message is stored already" would lose the message.
-    /// Costs nothing when the log is on disk.
     pub(crate) fn wait_for_queued_log(&self) -> Result<(), StoreError> {
+        self.vault_publication_lock.wait_for_exclusive_writer();
         match &self.commit {
             Some(commit) if self.can_wait_without_lock() => {
                 commit.sync_pending().map_err(StoreError::Io)

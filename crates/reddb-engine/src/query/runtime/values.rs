@@ -58,12 +58,27 @@ pub fn literal_beside_number(literal: &Expr, value: Value, other: (&Expr, &Value
     read.unwrap_or(value)
 }
 
+pub fn decode_json_array(bytes: &[u8]) -> Option<Value> {
+    let json @ reddb_types::json::Value::Array(_) = reddb_types::json::from_slice(bytes).ok()?
+    else {
+        return None;
+    };
+    super::field_resolution::runtime_json_value_to_runtime_value(&json)
+}
+
 /// Evaluate SQL equality against a one-dimensional array, including NULL elements.
-pub(crate) fn equal_any<E>(
+pub fn equal_any<E>(
     left: &Value,
     array: &Value,
     mut equal: impl FnMut(&Value, &Value) -> Result<bool, E>,
 ) -> Result<Option<bool>, E> {
+    let decoded;
+    let array = if let Value::Json(bytes) = array {
+        decoded = decode_json_array(bytes).unwrap_or(Value::Null);
+        &decoded
+    } else {
+        array
+    };
     let Value::Array(elements) = array else {
         return Ok(None);
     };

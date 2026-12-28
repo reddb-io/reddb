@@ -709,7 +709,12 @@ fn contains_keyword_ci(haystack: &[u8], keyword_upper: &[u8]) -> bool {
         return false;
     }
     let klen = keyword_upper.len();
-    for i in 0..=haystack.len() - klen {
+    let first = keyword_upper[0];
+    for i in memchr::memchr2_iter(
+        first,
+        first.to_ascii_lowercase(),
+        &haystack[..=haystack.len() - klen],
+    ) {
         if i > 0 && is_sql_ident_byte(haystack[i - 1]) {
             continue;
         }
@@ -732,7 +737,12 @@ fn contains_fn_call_ci(haystack: &[u8], fn_name_upper: &[u8]) -> bool {
         return false;
     }
     let flen = fn_name_upper.len();
-    for i in 0..haystack.len() - flen {
+    let first = fn_name_upper[0];
+    for i in memchr::memchr2_iter(
+        first,
+        first.to_ascii_lowercase(),
+        &haystack[..haystack.len() - flen],
+    ) {
         if i > 0 && is_sql_ident_byte(haystack[i - 1]) {
             continue;
         }
@@ -5715,6 +5725,39 @@ mod tests {
             can_run_redwire_inline_for_runtime(&replica),
             "read-replica runtime should stay on the fast inline RedWire path"
         );
+    }
+
+    #[test]
+    fn admission_keywords_and_calls_match_only_at_identifier_boundaries() {
+        for padding in [0, 1, 15, 16, 31, 32, 63, 64, 255, 511] {
+            let pad = " ".repeat(padding);
+            for (suffix, matches) in [
+                ("frOm", true),
+                ("FROM_", false),
+                ("1from", false),
+                ("_from FROM", true),
+                ("from2", false),
+                ("fro", false),
+            ] {
+                assert_eq!(
+                    contains_keyword_ci(format!("{pad}{suffix}").as_bytes(), b"FROM"),
+                    matches
+                );
+            }
+            for (suffix, matches) in [
+                ("cOunT(", true),
+                ("COUNT \t(", true),
+                ("my_count(", false),
+                ("c_count( Count(", true),
+                ("count", false),
+                ("count2(", false),
+            ] {
+                assert_eq!(
+                    contains_fn_call_ci(format!("{pad}{suffix}").as_bytes(), b"COUNT"),
+                    matches
+                );
+            }
+        }
     }
 
     #[test]

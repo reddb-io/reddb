@@ -226,6 +226,140 @@ impl Ord for StreamingTopKEntry {
     }
 }
 
+fn matches_tag_series(
+    entity: &UnifiedEntity,
+    candidates: Option<&std::collections::HashSet<u64>>,
+) -> bool {
+    let Some(ids) = candidates else {
+        return true;
+    };
+    let EntityData::TimeSeries(point) = &entity.data else {
+        return false;
+    };
+    if !point.series_id.is_some_and(|id| ids.contains(&id)) {
+        return false;
+    }
+    crate::runtime::observe_timeseries_tag_index_point();
+    true
+}
+
+fn latest_tagged_series(
+    query: &TableQuery,
+    projections: &[Projection],
+    candidates: Option<&std::collections::HashSet<u64>>,
+) -> Option<u64> {
+    let candidates = candidates?;
+    let [order] = query.order_by.as_slice() else {
+        return None;
+    };
+    if candidates.len() != 1
+        || query.as_of.is_some()
+        || query.limit != Some(1)
+        || query.offset.unwrap_or_default() != 0
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || query.sessionize.is_some()
+        || order.ascending
+        || order.expr.is_some()
+        || !matches!(&order.field, FieldRef::TableColumn { table, column }
+            if column == "timestamp" && table.is_empty())
+        || projections.iter().any(|projection| {
+            matches!(projection, Projection::Alias(_, alias) | Projection::Field(_, Some(alias))
+                if alias.eq_ignore_ascii_case("timestamp"))
+        })
+        || std::env::var_os("REDDB_DISABLE_TOPK").is_some()
+    {
+        return None;
+    }
+    candidates.iter().next().copied()
+}
+
+fn resident_series_maximum(
+    manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
+    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+    series: u64,
+) -> RedDBResult<Option<(UnifiedEntity, SegmentScanStats)>> {
+    use crate::storage::{EntityId, SegmentManager};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Weak};
+
+    struct Maxima {
+        owner: Weak<SegmentManager>,
+        revisions: Vec<(u64, u64)>,
+        points: HashMap<u64, (u64, Option<EntityId>)>,
+    }
+    static CACHE: parking_lot::Mutex<Option<Maxima>> = parking_lot::Mutex::new(None);
+    const SERIES_LIMIT: usize = 4096;
+    let revisions = manager.checkpoint_revisions();
+    if revisions.len() > 1024 || manager.has_backing() {
+        return Ok(None);
+    }
+    let cached = CACHE
+        .lock()
+        .as_ref()
+        .filter(|index| {
+            index.owner.as_ptr() == Arc::as_ptr(manager) && index.revisions == revisions
+        })
+        .map(|index| index.points.get(&series).copied());
+    let mut stats = SegmentScanStats::default();
+    let maximum = if let Some(point) = cached {
+        point
+    } else {
+        let mut points = HashMap::new();
+        let Some(scanned) = crate::runtime::function_budget::scan(
+            |visit| manager.scan_resident_if_all_visible(snapshot, visit),
+            |entity| {
+                let EntityData::TimeSeries(point) = &entity.data else {
+                    return true;
+                };
+                let Some(id) = point.series_id else {
+                    return true;
+                };
+                if let Some((time, winner)) = points.get_mut(&id) {
+                    if point.timestamp_ns > *time {
+                        *time = point.timestamp_ns;
+                        *winner = Some(entity.id);
+                    } else if point.timestamp_ns == *time {
+                        *winner = None;
+                    }
+                } else if points.len() < SERIES_LIMIT {
+                    points.insert(id, (point.timestamp_ns, Some(entity.id)));
+                }
+                true
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        stats = scanned;
+        if manager.has_backing() || revisions != manager.checkpoint_revisions() {
+            return Ok(None);
+        }
+        let point = points.get(&series).copied();
+        *CACHE.lock() = Some(Maxima {
+            owner: Arc::downgrade(manager),
+            revisions: revisions.clone(),
+            points,
+        });
+        point
+    };
+    let Some((timestamp, Some(id))) = maximum else {
+        return Ok(None);
+    };
+    let Some(entity) = manager.get(id) else {
+        return Ok(None);
+    };
+    if !matches!(&entity.data, EntityData::TimeSeries(point)
+        if point.series_id == Some(series) && point.timestamp_ns == timestamp)
+        || entity.id != id
+        || manager.has_backing()
+        || revisions != manager.checkpoint_revisions()
+    {
+        return Ok(None);
+    }
+    Ok(Some((entity, stats)))
+}
+
 /// Lazy 256-row physical-block Top-K acceleration for filtered `ORDER BY <time_column> DESC LIMIT K`
 /// queries on backed Hypertables (`B-79b`).
 ///
@@ -252,7 +386,7 @@ fn try_scan_hypertable_filtered_top_k_records(
     explicit_limit: Option<u64>,
     scatter_scoped: bool,
     filter_touches_masked: bool,
-    has_tag_series_candidates: bool,
+    tag_series_candidates: Option<&std::collections::HashSet<u64>>,
     entity_count: usize,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
     use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
@@ -265,7 +399,6 @@ fn try_scan_hypertable_filtered_top_k_records(
         || query.sessionize.is_some()
         || scatter_scoped
         || filter_touches_masked
-        || has_tag_series_candidates
         || crate::runtime::function_budget::stored_function_active()
         || crate::runtime::masking::active_table_has_masking(table_name)
         || std::env::var_os("REDDB_DISABLE_TOPK").is_some()
@@ -323,8 +456,7 @@ fn try_scan_hypertable_filtered_top_k_records(
         .and_then(|f| ht_cache::necessary_i64_time_window(f, &spec.time_column, table_alias));
     let stored = StoredRows::of(db, table_name);
 
-    let materialize = |entity: &crate::storage::UnifiedEntity| -> Option<UnifiedRecord> {
-        let hydrated = stored.read(entity);
+    let materialize = |hydrated: std::borrow::Cow<'_, UnifiedEntity>| -> Option<UnifiedRecord> {
         if !select_cols.is_empty() {
             if let Some(idx_map) = schema_col_indices {
                 super::super::record_search::runtime_table_record_with_col_indices(
@@ -339,10 +471,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     )
                 })
                 .or_else(|| {
-                    runtime_table_record_from_entity_projected(
-                        hydrated.as_ref().clone(),
-                        select_cols,
-                    )
+                    runtime_table_record_from_entity_projected(hydrated.into_owned(), select_cols)
                 })
             } else {
                 super::super::record_search::runtime_table_record_from_entity_ref_projected(
@@ -350,26 +479,27 @@ fn try_scan_hypertable_filtered_top_k_records(
                     select_cols,
                 )
                 .or_else(|| {
-                    runtime_table_record_from_entity_projected(
-                        hydrated.as_ref().clone(),
-                        select_cols,
-                    )
+                    runtime_table_record_from_entity_projected(hydrated.into_owned(), select_cols)
                 })
             }
         } else if lean_select_star {
             super::super::record_search::runtime_table_record_lean_in_collection(
-                hydrated.as_ref().clone(),
+                hydrated.into_owned(),
                 &query.table,
             )
         } else {
-            runtime_table_record_from_entity(hydrated.as_ref().clone())
+            runtime_table_record_from_entity(hydrated.into_owned())
         }
     };
 
     let mut cb_err: Option<RedDBError> = None;
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
     let outcome = manager.try_with_pinned_backing(|view| {
         let Some(fence) =
-            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view)?
+            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view, || {
+                cb_err = cancel.check().err();
+                cb_err.is_some()
+            })?
         else {
             return Ok(None);
         };
@@ -413,7 +543,6 @@ fn try_scan_hypertable_filtered_top_k_records(
             }
         }
 
-        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
         let mut seen = 0u32;
 
         // 1. Always inspect dirty resident overlay rows FIRST so uncheckpointed writes
@@ -441,6 +570,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                 }
                 if !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
                     || !db.entity_visible_at_read(&query.table, entity)
+                    || !matches_tag_series(entity, tag_series_candidates)
                 {
                     return true;
                 }
@@ -469,7 +599,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     resident_ok = false;
                     return false;
                 };
-                if let Some(rec) = materialize(entity) {
+                if let Some(rec) = materialize(hydrated) {
                     push_match(&mut top_ts, &mut candidates, top_k, ts, entity.id, rec);
                 }
                 true
@@ -507,13 +637,39 @@ fn try_scan_hypertable_filtered_top_k_records(
                         }
                     }
                 }
-                let Some(mut cursor) = view.source().cursor_from_id(block.first_id.raw()) else {
+                let span = if fence.total_rows == view.total_entities() {
+                    fence.recent_span(block, window_opt.flatten(), tag_series_candidates, top_k)
+                } else {
+                    None
+                };
+                let (first, last) =
+                    span.map_or((block.first_id, block.last_id), |(lo, hi, _)| (lo, hi));
+                let Some(mut cursor) = view.source().cursor_from_id(first.raw()) else {
                     return Ok(None);
                 };
-                while let Some(id) = cursor.peek_id()? {
-                    if id > block.last_id {
+                let mut prefix = false;
+                loop {
+                    let Some(id) =
+                        cursor
+                            .peek_id()?
+                            .filter(|id| if prefix { *id < first } else { *id <= last })
+                    else {
+                        if !prefix
+                            && first > block.first_id
+                            && span.is_some_and(|(_, _, cutoff)| {
+                                top_ts.len() < top_k || top_ts.peek().is_none_or(|v| v.0 < cutoff)
+                            })
+                        {
+                            let Some(older) = view.source().cursor_from_id(block.first_id.raw())
+                            else {
+                                return Ok(None);
+                            };
+                            cursor = older;
+                            prefix = true;
+                            continue;
+                        }
                         break;
-                    }
+                    };
                     if view.is_removed(id) || resident_set.contains(&id) {
                         cursor.skip_record()?;
                         continue;
@@ -536,6 +692,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     if !crate::storage::unified::SegmentManager::scan_entity_visible(
                         snapshot, &entity,
                     ) || !db.entity_visible_at_read(&query.table, &entity)
+                        || !matches_tag_series(&entity, tag_series_candidates)
                     {
                         continue;
                     }
@@ -570,7 +727,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     if !matched {
                         continue;
                     }
-                    if let Some(rec) = materialize(&entity) {
+                    if let Some(rec) = materialize(hydrated) {
                         push_match(&mut top_ts, &mut candidates, top_k, ts, entity.id, rec);
                     }
                 }
@@ -580,7 +737,7 @@ fn try_scan_hypertable_filtered_top_k_records(
             }
         }
 
-        if top_ts.len() == top_k {
+        if tag_series_candidates.is_none() && top_ts.len() == top_k {
             fence.record_top_k_selectivity(blocks_skipped);
         }
         ht_cache::note_topk_run(total_blocks, blocks_skipped, early_stopped);
@@ -1253,7 +1410,7 @@ pub(crate) struct RuntimeTableExecutionContext<'a> {
     pub(crate) candidate_ids: Option<&'a [EntityId]>,
 }
 
-fn resolve_order_by_projection_aliases<'a>(
+pub(super) fn resolve_order_by_projection_aliases<'a>(
     order_by: &'a [OrderByClause],
     projections: &[Projection],
     table_name: &str,
@@ -1348,6 +1505,78 @@ fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
     cols.len() > original_len
 }
 
+fn filtered_source_columns(
+    db: &RedDB,
+    query: &TableQuery,
+    projections: &[Projection],
+    filter: &Filter,
+) -> Vec<String> {
+    let table = query.table.as_str();
+    let alias = query.alias.as_deref().unwrap_or(table);
+    if query.sessionize.is_some()
+        || query.expand.is_some()
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || !effective_table_group_by_exprs(query).is_empty()
+        || effective_table_having_filter(query).is_some()
+        || projections.iter().any(|p| match p {
+            Projection::Column(name) | Projection::Alias(name, _) => name.contains('.'),
+            Projection::Field(
+                FieldRef::TableColumn {
+                    table: owner,
+                    column,
+                },
+                _,
+            ) => column.contains('.') || !(owner.is_empty() || owner == table || owner == alias),
+            _ => true,
+        })
+        || query.order_by.iter().any(|clause| {
+            clause.expr.is_some()
+                || !matches!(&clause.field, FieldRef::TableColumn { table: owner, column }
+                if (owner.is_empty() || owner == table || owner == alias) && !column.contains('.'))
+        })
+    {
+        return Vec::new();
+    }
+    let Some(contract) = db.collection_contract_arc(table) else {
+        return Vec::new();
+    };
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        || super::helpers::filters_metadata(filter, table)
+        || contract.declared_columns.iter().any(|column| {
+            column.name == "*"
+                || column.name.contains('.')
+                || reddb_engine::query::runtime::field_resolution::legacy_runtime_system_alias(
+                    &column.name,
+                )
+                .is_some()
+        })
+    {
+        return Vec::new();
+    }
+    let mut columns = extract_select_column_names(projections);
+    if columns.is_empty() {
+        return columns;
+    }
+    append_order_by_columns(&mut columns, query);
+    let mut fields = std::collections::BTreeSet::from_iter(columns);
+    crate::runtime::authz::policy_columns::collect_filter_columns(
+        filter,
+        table,
+        Some(alias),
+        &mut fields,
+    );
+    if fields.iter().any(|name| {
+        !contract
+            .declared_columns
+            .iter()
+            .any(|column| column.name == *name)
+    }) {
+        return Vec::new();
+    }
+    fields.into_iter().collect()
+}
+
 fn project_added_order_by_columns(
     db: &RedDB,
     records: Vec<UnifiedRecord>,
@@ -1428,19 +1657,42 @@ fn finish_ordered_index_records(
     )
 }
 
+fn projection_requires_runtime_projection(projection: &Projection) -> bool {
+    matches!(
+        projection,
+        Projection::Function(_, _) | Projection::Expression(_, _) | Projection::Window { .. }
+    ) || matches!(
+        projection,
+        Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:")
+    ) || matches!(
+        // Names no column of the row, and no column would mean all of them.
+        projection,
+        Projection::Field(field, _) if !matches!(field, FieldRef::TableColumn { .. })
+    )
+}
+
 fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
-    projections.iter().any(|projection| {
-        matches!(
-            projection,
-            Projection::Function(_, _) | Projection::Expression(_, _) | Projection::Window { .. }
-        ) || matches!(
-            projection,
-            Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:")
-        ) || matches!(
-            // Names no column of the row, and no column would mean all of them.
-            projection,
-            Projection::Field(field, _) if !matches!(field, FieldRef::TableColumn { .. })
-        )
+    projections
+        .iter()
+        .any(projection_requires_runtime_projection)
+}
+
+fn can_project_filtered_documents(projections: &[Projection], order_by: &[OrderByClause]) -> bool {
+    if order_by.iter().any(|order| order.expr.is_some()) {
+        return false;
+    }
+    projections.iter().all(|projection| match projection {
+        Projection::Function(name, args) => {
+            let (function, alias) = name.split_once(':').unwrap_or((name, name));
+            matches!(function, "JSON_EXTRACT" | "JSON_EXTRACT_TEXT")
+                && !order_by.iter().any(|order| matches!(&order.field,
+                    FieldRef::TableColumn { table, column }
+                    if table.is_empty() && column.eq_ignore_ascii_case(alias)))
+                && matches!(args.as_slice(),
+                    [Projection::Field(FieldRef::TableColumn { table, column }, _), Projection::Column(path)]
+                    if table.is_empty() && column == "body" && path.starts_with("LIT:"))
+        }
+        _ => !projection_requires_runtime_projection(projection),
     })
 }
 
@@ -3480,13 +3732,17 @@ fn execute_runtime_canonical_table_query_inner(
         && effective_having.is_none()
         && query.expand.is_none()
         && query.sessionize.is_none()
-        && !requires_runtime_projection
         && !scatter_scoped
         && !is_universal_query_source(&query.table)
         && (uses_document_projection
-            || effective_filter
-                .as_ref()
-                .is_some_and(|filter| runtime_filter_uses_document_path(filter, query)))
+            || effective_filter.as_ref().is_some_and(|filter| {
+                requires_runtime_projection
+                    || runtime_filter_uses_document_path(filter, query)
+                    || runtime_filter_contains_compare_expr(filter)
+            }))
+        && (!requires_runtime_projection
+            || (effective_filter.is_some()
+                && can_project_filtered_documents(&effective_projections, &query.order_by)))
     {
         if let Some(records) = super::document_scan::try_execute_paged_document_path_select(
             db,
@@ -3731,7 +3987,7 @@ fn execute_runtime_canonical_table_query_inner(
                 explicit_limit,
                 scatter_scoped,
                 filter_touches_masked,
-                tag_series_candidates.is_some(),
+                tag_series_candidates.as_ref(),
                 entity_count,
             )? {
                 records = topk_records;
@@ -3756,14 +4012,8 @@ fn execute_runtime_canonical_table_query_inner(
                     {
                         cancel.check()?;
                     }
-                    if let Some(candidates) = tag_series_candidates.as_ref() {
-                        let EntityData::TimeSeries(point) = &entity.data else {
-                            return Ok(None);
-                        };
-                        if !point.series_id.is_some_and(|id| candidates.contains(&id)) {
-                            return Ok(None);
-                        }
-                        crate::runtime::observe_timeseries_tag_index_point();
+                    if !matches_tag_series(entity, tag_series_candidates.as_ref()) {
+                        return Ok(None);
                     }
                     if !db.entity_visible_at_read(&query.table, entity) {
                         return Ok(None);
@@ -3952,8 +4202,47 @@ fn execute_runtime_canonical_table_query_inner(
                 }
             }
             if !bitmap_handled && !borrowed_doc_handled {
+                let mut rejected = 0;
+                let maximum = if residual_filter.is_none()
+                    && !db.collection_has_timed_visibility(table_name)
+                    && !scatter_scoped
+                    && !lean_select_star
+                    && !manager.has_backing()
+                    && !crate::runtime::function_budget::stored_function_active()
+                    && !crate::runtime::masking::any_active_masking()
+                    && !snapshot.as_ref().is_some_and(|ctx| {
+                        ctx.branch.is_some()
+                            || ctx.serializable_reader.is_some()
+                            || !ctx.own_xids.is_empty()
+                            || ctx.index_is_behind(table_name)
+                    }) {
+                    match latest_tagged_series(
+                        query,
+                        &effective_projections,
+                        tag_series_candidates.as_ref(),
+                    ) {
+                        Some(id) => resident_series_maximum(&manager, snapshot.as_ref(), id)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let scan_stats = crate::runtime::function_budget::try_scan_result(
                     |visit| {
+                        if let Some((entity, stats)) = &maximum {
+                            if crate::storage::SegmentManager::scan_entity_visible(
+                                snapshot.as_ref(),
+                                entity,
+                            ) && db
+                                .store()
+                                .get_collection(table_name)
+                                .is_some_and(|current| std::sync::Arc::ptr_eq(&manager, &current))
+                                && db.entity_visible_at_read(table_name, entity)
+                            {
+                                visit(entity);
+                                return Ok(*stats);
+                            }
+                        }
                         manager.try_scan_for_each_zoned_with_stats(
                             snapshot.as_ref(),
                             &zone_preds,
@@ -3969,14 +4258,8 @@ fn execute_runtime_canonical_table_query_inner(
                         if !db.entity_visible_at_read(&query.table, entity) {
                             return Ok(true);
                         }
-                        if let Some(candidates) = tag_series_candidates.as_ref() {
-                            let EntityData::TimeSeries(point) = &entity.data else {
-                                return Ok(true);
-                            };
-                            if !point.series_id.is_some_and(|id| candidates.contains(&id)) {
-                                return Ok(true);
-                            }
-                            crate::runtime::observe_timeseries_tag_index_point();
+                        if !matches_tag_series(entity, tag_series_candidates.as_ref()) {
+                            return Ok(true);
                         }
                         let hydrated = stored.read(entity);
                         if !cluster_scatter_read_accepts(
@@ -4035,10 +4318,18 @@ fn execute_runtime_canonical_table_query_inner(
                             if let Some(record) = record {
                                 records.push(record);
                             }
+                        } else {
+                            rejected += 1;
                         }
                         Ok(true) // continue
                     },
                 )?;
+                super::super::record_search::record_document_scan(
+                    db,
+                    table_name,
+                    records.len(),
+                    rejected,
+                );
                 record_segment_scan_stats(scan_stats);
             }
         }
@@ -4668,8 +4959,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
                     .unwrap_or(usize::MAX);
 
-                // The canonical parent still evaluates WHERE, ORDER BY and window
-                // functions before applying aliases. Keep its source fields available.
                 let select_cols = if !context.query.order_by.is_empty()
                     || effective_projections.iter().any(|p| {
                         matches!(
@@ -4680,7 +4969,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         )
                     })
                 {
-                    Vec::new()
+                    filtered_source_columns(db, context.query, &effective_projections, filter)
                 } else {
                     extract_select_column_names(&effective_projections)
                 };
@@ -4718,6 +5007,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
 
                 let mut records: Vec<UnifiedRecord> = Vec::new();
                 let stored = StoredRows::of(db, table_name);
+                let mut rejected = 0;
                 let snapshot = crate::runtime::impl_core::capture_current_snapshot();
                 let hypertable = manager.has_backing()
                     .then(|| db.hypertables().get(table_name))
@@ -4820,9 +5110,17 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         if let Some(record) = record {
                             records.push(record);
                         }
+                    } else {
+                        rejected += 1;
                     }
                     Ok(true)
                 })?;
+                super::super::record_search::record_document_scan(
+                    db,
+                    table_name,
+                    records.len(),
+                    rejected,
+                );
                 cluster_scatter_read_mark_enforced(table_name);
                 return Ok(records);
             }
@@ -5746,6 +6044,39 @@ mod tests {
     }
 
     #[test]
+    fn filtered_aliases_keep_implicit_and_quoted_predicate_inputs() {
+        let runtime = rt();
+        for sql in [
+            r#"CREATE TABLE evolving (seq INTEGER, "kind" TEXT)"#,
+            "INSERT INTO evolving (seq, kind) VALUES (1, 'zeta'), (2, 'alpha')",
+            "ALTER TABLE evolving ADD COLUMN red_kind TEXT",
+            r#"CREATE TABLE named_star (id INTEGER, "*" INTEGER)"#,
+            r#"INSERT INTO named_star (id, "*") VALUES (1, 7), (2, 8)"#,
+            r#"CREATE TABLE typed_items (id INTEGER, "metadata" TEXT, red_entity_type TEXT)"#,
+            "INSERT INTO typed_items (id, metadata, red_entity_type) VALUES (1, NULL, 'vector'), (2, NULL, 'table')",
+            "CREATE TABLE invoices (seq INTEGER, score INTEGER, segment INTEGER, note TEXT)",
+            "INSERT INTO invoices (seq, score, segment, note) VALUES (1, 9, 2, 'A'), (2, 6, 1, 'B'), (3, 5, 2, 'C'), (4, 8, 2, 'D')",
+        ] {
+            exec(&runtime, sql);
+        }
+        for (sql, expected) in [
+            ("SELECT seq AS n FROM evolving WHERE seq > 0 ORDER BY red_kind LIMIT 1", 2),
+            (r#"SELECT id AS n FROM named_star WHERE "*" = 7"#, 1),
+            ("SELECT id AS n FROM typed_items WHERE metadata IS NULL ORDER BY id", 2),
+            ("SELECT seq AS n FROM invoices WHERE segment = 2 ORDER BY score DESC LIMIT 1 OFFSET 1", 4),
+            ("SELECT seq AS n FROM invoices WHERE segment = 2 ORDER BY n DESC LIMIT 1", 4),
+        ] {
+            let result = runtime.execute_query(sql).expect(sql);
+            assert_eq!(result.result.records.len(), 1, "{sql}");
+            let row = &result.result.records[0];
+            assert_eq!(row.get("n"), Some(&Value::Integer(expected)), "{sql}");
+            for hidden in ["*", "score", "segment", "note", "metadata", "red_entity_type"] {
+                assert!(row.get(hidden).is_none(), "{sql}: {hidden}");
+            }
+        }
+    }
+
+    #[test]
     fn projected_filtered_scans_do_not_clone_unreturned_payloads() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
         use crate::storage::unified::entity::RowData;
@@ -5818,6 +6149,16 @@ mod tests {
                 ordered.result.records[1].get("id"),
                 Some(&Value::Integer(4094))
             );
+            let aliased = "SELECT cohort AS bucket FROM projected_scan WHERE id > 5 ORDER BY id DESC LIMIT 2 OFFSET 1";
+            runtime.execute_query(aliased).expect("warm alias");
+            runtime.invalidate_result_cache();
+            let (answer, alias_cost) = measure_allocations(|| runtime.execute_query(aliased));
+            let rows = answer.expect("aliased projection").result.records;
+            assert_eq!(rows.len(), 2);
+            for row in &rows {
+                assert_eq!(row.get("bucket"), Some(&Value::Integer(0)));
+                assert!(row.get("id").is_none() && row.get("payload").is_none());
+            }
             let selected = runtime
                 .execute_query("SELECT payload FROM projected_scan WHERE id = 4096")
                 .expect("selected payload");
@@ -5826,11 +6167,13 @@ mod tests {
                 selected.result.records[0].get("payload"),
                 Some(&Value::Blob(vec![7; payload_bytes]))
             );
-            allocations
+            (allocations, alias_cost)
         };
         for columnar in [false, true] {
-            let baseline = observe(0, columnar);
-            let measured = observe(8192, columnar);
+            let (baseline, alias_baseline) = observe(0, columnar);
+            let (measured, alias_measured) = observe(8192, columnar);
+            assert!(alias_measured.allocated_bytes <= alias_baseline.allocated_bytes + 1024 * 1024,
+                "alias with hidden order key copied the payload: {alias_baseline:?} -> {alias_measured:?}");
             eprintln!(
                 "projected scan allocation bytes (columnar={columnar}): {} -> {}",
                 baseline.allocated_bytes, measured.allocated_bytes

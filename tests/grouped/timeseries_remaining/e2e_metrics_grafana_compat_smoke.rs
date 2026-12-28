@@ -109,6 +109,104 @@ fn first_value(response: &JsonValue) -> &str {
 }
 
 #[test]
+fn grafana_discovers_scoped_label_names_and_values() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    exec(&rt, "CREATE METRICS sre RETENTION 30 d");
+    for (tenant, namespace, metric, service, time) in [
+        ("a", "prod", "cpu", "worker", 1_704_067_200_000),
+        ("a", "prod", "memory", "api", 1_704_067_210_000),
+        ("a", "prod", "cpu", "worker", 1_704_067_220_000),
+        ("a", "dev", "other_env", "hidden", 1_704_067_200_000),
+        ("b", "prod", "other_org", "hidden", 1_704_067_200_000),
+    ] {
+        let request = WriteRequest {
+            timeseries: vec![gauge_series(metric, service, &[(1.0, time)])],
+        };
+        let (code, body) = post_remote_write_with_headers(
+            rt.clone(),
+            "sre",
+            &request,
+            &[("X-RedDB-Tenant", tenant), ("X-RedDB-Namespace", namespace)],
+        );
+        assert_eq!(code, 204, "{body}");
+    }
+    let query = |path: &str, expected| {
+        let (code, body) = get_with_headers(
+            rt.clone(),
+            path,
+            &[("X-RedDB-Tenant", "a"), ("X-RedDB-Namespace", "prod")],
+        );
+        assert_eq!(code, expected, "{path}: {body}");
+        let response: JsonValue = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(
+            response["status"],
+            if code == 200 { "success" } else { "error" }
+        );
+        response["data"].clone()
+    };
+    assert_eq!(
+        query("/api/v1/labels", 200),
+        serde_json::json!(["__name__", "instance", "job", "service"])
+    );
+    assert_eq!(
+        query("/prometheus/api/v1/label/__name__/values", 200),
+        serde_json::json!(["cpu", "memory"])
+    );
+    assert_eq!(
+        query(
+            "/api/v1/label/service/values?match%5B%5D=memory&match%5B%5D=cpu",
+            200
+        ),
+        serde_json::json!(["api", "worker"])
+    );
+    assert_eq!(
+        query(
+            "/api/v1/label/service/values?match%5B%5D=cpu&end=1704067200",
+            200
+        ),
+        serde_json::json!(["worker"])
+    );
+    assert_eq!(
+        query(
+            "/api/v1/label/service/values?start=2024-01-01T00%3A00%3A10Z&end=1704067210",
+            200
+        ),
+        serde_json::json!(["api"])
+    );
+    assert_eq!(
+        query(
+            "/api/v1/label/__name__/values?match%5B%5D=%7Bservice%3D%22api%22%7D",
+            200
+        ),
+        serde_json::json!(["memory"])
+    );
+    assert_eq!(
+        query("/api/v1/label/service/values?limit=1", 200),
+        serde_json::json!(["api"])
+    );
+    assert_eq!(
+        query("/api/v1/label/__tenant_id/values", 200),
+        serde_json::json!([])
+    );
+    assert_eq!(
+        query(
+            "/api/v1/label/__name__/values?match%5B%5D=%7Bmissing%21%3D%22%22%7D",
+            200
+        ),
+        serde_json::json!([])
+    );
+    assert_eq!(
+        query(
+            "/api/v1/label/__name__/values?match%5B%5D=cpu%7Bmissing%3D%22%22%7D",
+            200
+        ),
+        serde_json::json!(["cpu"])
+    );
+    query("/api/v1/labels?start=2&end=1", 400);
+    query("/api/v1/labels?match%5B%5D=cpu%7B", 400);
+}
+
+#[test]
 fn grafana_prometheus_datasource_panels_render_representative_metrics() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
     exec(
