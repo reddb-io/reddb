@@ -2,6 +2,8 @@
 
 Part of the [glossary map](../CONTEXT-MAP.md). Multi-writer clusters where data members own some shard/ranges and replicate others. The shared storage engine lives in [Persistence](persistence.md).
 
+For proposed regional, global and offline behavior, see [ADR 0088](../adr/0088-regional-global-and-edge-replication.md) and its [qualification plan](../adr/0088/qualification.md).
+
 > The **Shared replication mechanics** section below is intentionally duplicated in [Primary-replica](primary-replica.md). Keep both copies in sync.
 
 ## Cluster shape & membership
