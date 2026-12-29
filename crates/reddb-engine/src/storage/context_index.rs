@@ -71,7 +71,6 @@ impl ContextIndex {
         }
         self.has_enabled.store(!set.is_empty(), Ordering::Release);
     }
-
     #[inline]
     pub fn is_collection_enabled(&self, collection: &str) -> bool {
         if !self.has_enabled.load(Ordering::Acquire) {
@@ -516,7 +515,6 @@ pub fn entity_tokens_for_search(entity: &UnifiedEntity) -> Vec<String> {
 fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<(String, String)> {
     let mut token_fields: Vec<(String, String)> = Vec::new();
     let mut tokens = BTreeSet::new();
-
     let mut id_tokens = BTreeSet::new();
     push_text_tokens(&mut id_tokens, &entity.id.raw().to_string(), false);
     push_text_tokens(&mut id_tokens, &entity.id.to_string(), false);
@@ -526,7 +524,6 @@ fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<(String, String)> {
         token_fields.push((t.clone(), "_id".to_string()));
     }
     tokens.extend(id_tokens);
-
     match &entity.kind {
         EntityKind::TableRow { row_id, .. } => {
             let mut kind_tokens = BTreeSet::new();
@@ -570,7 +567,6 @@ fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<(String, String)> {
         }
         EntityKind::TimeSeriesPoint(_) | EntityKind::QueueMessage { .. } => {}
     }
-
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {
@@ -641,7 +637,6 @@ fn extract_entity_tokens(entity: &UnifiedEntity) -> Vec<(String, String)> {
         }
         EntityData::TimeSeries(_) | EntityData::QueueMessage(_) => {}
     }
-
     for xref in entity.cross_refs() {
         let mut xref_tokens = BTreeSet::new();
         push_text_tokens(&mut xref_tokens, &xref.target.raw().to_string(), false);
@@ -683,7 +678,6 @@ fn extract_field_lookup_pairs(entity: &UnifiedEntity) -> Vec<(String, String)> {
             }
         }
     }
-
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {

@@ -60,7 +60,6 @@ fn sigkill_mid_batched_migration_resumes_without_double_apply() {
 
     let mut child = spawn_server(port, &data_path);
     wait_until_ready(port).expect("server ready");
-
     let endpoint = format!("127.0.0.1:{port}");
     let tokio_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -89,7 +88,6 @@ fn sigkill_mid_batched_migration_resumes_without_double_apply() {
         .await
         .expect("create migration");
     });
-
     let endpoint_kill = endpoint.clone();
     let _apply_handle = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -101,17 +99,14 @@ fn sigkill_mid_batched_migration_resumes_without_double_apply() {
             c.query("APPLY MIGRATION mark_done").await
         });
     });
-
     std::thread::sleep(Duration::from_millis(80));
     child.kill().expect("kill child");
     let _ = child.wait();
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path))
         .expect("reopen persistent");
 
     rt.execute_query("APPLY MIGRATION mark_done")
         .expect("re-apply");
-
     let done = rt
         .execute_query("SELECT * FROM work_items WHERE status = 'done'")
         .expect("select done");

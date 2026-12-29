@@ -359,7 +359,6 @@ impl CostEstimator {
         let cardinality = self.estimate_table_cardinality(query);
 
         let cpu = cardinality.rows * self.row_scan_cost;
-
         let io = self.estimate_table_io(query, cardinality.rows);
 
         let memory = cardinality.rows * 100.0;
@@ -369,12 +368,10 @@ impl CostEstimator {
 
     fn estimate_table_io(&self, query: &TableQuery, result_rows: f64) -> f64 {
         const ROWS_PER_PAGE: f64 = 100.0;
-
         let table_stats = self.stats.table_stats(&query.table);
         let heap_pages = table_stats
             .map(|s| s.page_count as f64)
             .unwrap_or_else(|| (result_rows / ROWS_PER_PAGE).max(1.0));
-
         if let Some(filter) = reddb_rql::sql_lowering::effective_table_filter(query) {
             if let Some(col) = first_filter_column(&filter, &query.table) {
                 if let Some(idx) = self.stats.index_stats(&query.table, col) {
@@ -382,7 +379,6 @@ impl CostEstimator {
                 }
             }
         }
-
         (result_rows / ROWS_PER_PAGE).ceil()
     }
 
@@ -394,12 +390,10 @@ impl CostEstimator {
             .unwrap_or(self.default_row_count);
 
         let mut estimate = CardinalityEstimate::full_scan(base_rows);
-
         if let Some(filter) = reddb_rql::sql_lowering::effective_table_filter(query) {
             let selectivity = self.filter_selectivity(&filter, &query.table);
             estimate = estimate.with_filter(selectivity);
         }
-
         if let Some(limit) = query.limit {
             estimate.rows = estimate.rows.min(limit as f64);
         }
@@ -481,7 +475,6 @@ impl CostEstimator {
 
     fn estimate_graph(&self, query: &GraphQuery) -> PlanCost {
         let cardinality = self.estimate_graph_cardinality(query);
-
         let nodes = query.pattern.nodes.len() as f64;
         let edges = query.pattern.edges.len() as f64;
 
@@ -495,13 +488,11 @@ impl CostEstimator {
     fn estimate_graph_cardinality(&self, query: &GraphQuery) -> CardinalityEstimate {
         let nodes = query.pattern.nodes.len() as f64;
         let edges = query.pattern.edges.len() as f64;
-
         let base_rows = self.default_row_count;
         let edge_factor = 0.1_f64.powf(edges);
 
         let mut estimate = CardinalityEstimate::new(base_rows * nodes * edge_factor, edge_factor);
         estimate.confidence = 0.5;
-
         if let Some(ref filter) = query.filter {
             let selectivity = Self::estimate_filter_selectivity(filter);
             estimate = estimate.with_filter(selectivity);
@@ -516,14 +507,11 @@ impl CostEstimator {
 
         let left_card = self.estimate_cardinality(&query.left);
         let right_card = self.estimate_cardinality(&query.right);
-
         let build_cpu = left_card.rows * self.hash_probe_cost;
         let probe_cpu = right_card.rows * self.hash_probe_cost;
         let join_memory = left_card.rows * 100.0;
-
         let build_op = PlanCost::with_startup(build_cpu, 0.0, join_memory, build_cpu);
         let probe_op = PlanCost::new(probe_cpu, 0.0, 0.0);
-
         let after_build = left_cost.combine_blocking(&build_op);
         after_build
             .combine_pipelined(&right_cost)
@@ -533,7 +521,6 @@ impl CostEstimator {
     fn estimate_join_cardinality(&self, query: &JoinQuery) -> CardinalityEstimate {
         let left = self.estimate_cardinality(&query.left);
         let right = self.estimate_cardinality(&query.right);
-
         let selectivity = match query.join_type {
             JoinType::Inner => 0.1,
             JoinType::LeftOuter => 1.0,
@@ -567,9 +554,7 @@ impl CostEstimator {
 
     fn estimate_vector(&self, query: &VectorQuery) -> PlanCost {
         let k = query.k as f64;
-
         let hnsw_cost = 100.0 * (1.0 + k.ln());
-
         let filter_cost = if reddb_rql::sql_lowering::effective_vector_filter(query).is_some() {
             50.0
         } else {
@@ -579,7 +564,6 @@ impl CostEstimator {
         let cpu = hnsw_cost + filter_cost;
         let io = 20.0;
         let memory = k * 32.0 + 1000.0;
-
         PlanCost::with_startup(cpu, io, memory, hnsw_cost * 0.5)
     }
 
@@ -591,7 +575,6 @@ impl CostEstimator {
     fn estimate_hybrid(&self, query: &HybridQuery) -> PlanCost {
         let structured_cost = self.estimate(&query.structured);
         let vector_cost = self.estimate_vector(&query.vector);
-
         let fusion_overhead = match &query.fusion {
             reddb_rql::ast::FusionStrategy::Rerank { .. } => 50.0,
             reddb_rql::ast::FusionStrategy::FilterThenSearch => 10.0,
@@ -611,7 +594,6 @@ impl CostEstimator {
     fn estimate_hybrid_cardinality(&self, query: &HybridQuery) -> CardinalityEstimate {
         let structured_card = self.estimate_cardinality(&query.structured);
         let vector_card = self.estimate_vector_cardinality(&query.vector);
-
         let rows = match &query.fusion {
             reddb_rql::ast::FusionStrategy::Intersection => {
                 structured_card.rows.min(vector_card.rows)
@@ -1165,7 +1147,6 @@ mod tests {
         assert_eq!(c.startup_cost, 0.0);
         assert_eq!(c.total, 0.0);
     }
-
     use super::super::histogram::{ColumnValue, Histogram, MostCommonValues};
 
     fn provider_with_skew() -> Arc<StaticProvider> {

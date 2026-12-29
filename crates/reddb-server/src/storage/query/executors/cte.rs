@@ -77,13 +77,11 @@ where
     pub fn execute(&self, query: &QueryWithCte) -> Result<UnifiedResult, ExecutionError> {
         let start = std::time::Instant::now();
         let mut ctx = CteContext::new();
-
         if let Some(ref with_clause) = query.with_clause {
             for cte in &with_clause.ctes {
                 self.materialize_cte(cte, &mut ctx)?;
             }
         }
-
         let result = (self.execute_fn)(&query.query, &ctx)?;
 
         ctx.stats.exec_time_us = start.elapsed().as_micros() as u64;
@@ -101,7 +99,6 @@ where
                 cte.name
             )));
         }
-
         if ctx.get(&cte.name).is_some() {
             return Ok(());
         }
@@ -132,7 +129,6 @@ where
         let mut working_table = UnifiedResult::with_columns(cte.columns.clone());
         let mut seen_rows: HashSet<u64> = HashSet::new();
         let mut iteration = 0;
-
         let initial = (self.execute_fn)(&cte.query, ctx)?;
         let initial = self.project_columns(&initial, &cte.columns);
 
@@ -143,9 +139,7 @@ where
                 all_results.push(record.clone());
             }
         }
-
         ctx.store(cte.name.clone(), working_table.clone());
-
         while !working_table.is_empty() && iteration < MAX_RECURSION_DEPTH {
             iteration += 1;
             ctx.stats.recursive_iterations += 1;
@@ -156,10 +150,8 @@ where
                     cte.name, MAX_RECURSIVE_ROWS
                 )));
             }
-
             let new_results = (self.execute_fn)(&cte.query, ctx)?;
             let new_results = self.project_columns(&new_results, &cte.columns);
-
             let mut new_working_table = UnifiedResult::with_columns(cte.columns.clone());
             for record in &new_results.records {
                 let hash = self.hash_record(record);
@@ -170,7 +162,6 @@ where
             }
 
             working_table = new_working_table;
-
             ctx.store(cte.name.clone(), all_results.clone());
         }
 
@@ -193,7 +184,6 @@ where
 
         for record in &result.records {
             let mut new_record = UnifiedRecord::new();
-
             for (i, col) in columns.iter().enumerate() {
                 let value = result
                     .columns
@@ -217,7 +207,6 @@ where
         use std::hash::{Hash, Hasher};
 
         let mut hasher = DefaultHasher::new();
-
         let mut keys = record.column_names();
         keys.sort();
 
@@ -877,14 +866,11 @@ mod tests {
     #[test]
     fn test_cte_context() {
         let mut ctx = CteContext::new();
-
         assert!(ctx.get("test").is_none());
         assert!(!ctx.is_evaluating("test"));
-
         let result = UnifiedResult::with_columns(vec!["col1".to_string()]);
         ctx.store("test".to_string(), result);
         assert!(ctx.get("test").is_some());
-
         ctx.start_evaluating("other");
         assert!(ctx.is_evaluating("other"));
         ctx.done_evaluating("other");
@@ -900,7 +886,6 @@ mod tests {
             result.push(record);
             Ok(result)
         });
-
         let cte = CteDefinition {
             name: "test_cte".to_string(),
             columns: vec!["id".to_string()],
@@ -948,7 +933,6 @@ mod tests {
     fn test_circular_reference_detection() {
         let mut ctx = CteContext::new();
         ctx.start_evaluating("cte_a");
-
         assert!(ctx.is_evaluating("cte_a"));
     }
 
@@ -977,12 +961,10 @@ mod tests {
         let mut record3 = UnifiedRecord::new();
         record3.set("id", Value::Integer(2));
         record3.set("name", Value::text("test".to_string()));
-
         assert_eq!(
             executor.hash_record(&record1),
             executor.hash_record(&record2)
         );
-
         assert_ne!(
             executor.hash_record(&record1),
             executor.hash_record(&record3)
@@ -992,7 +974,6 @@ mod tests {
     #[test]
     fn test_hash_various_value_types() {
         let executor = CteExecutor::new(mock_execute);
-
         let mut record = UnifiedRecord::new();
         record.set("null_val", Value::Null);
         record.set("bool_val", Value::Boolean(true));
@@ -1002,7 +983,6 @@ mod tests {
         record.set("blob_val", Value::Blob(vec![1, 2, 3]));
         record.set("timestamp_val", Value::Timestamp(1234567890));
         record.set("duration_val", Value::Duration(5000));
-
         let hash = executor.hash_record(&record);
         assert!(hash > 0);
     }
@@ -1019,7 +999,6 @@ mod tests {
         record.set("b", Value::Integer(2));
         record.set("c", Value::Integer(3));
         original.push(record);
-
         let projected = executor.project_columns(&original, &["x".to_string(), "y".to_string()]);
 
         assert_eq!(projected.columns, vec!["x", "y"]);
@@ -1031,7 +1010,6 @@ mod tests {
         let executor = CteExecutor::new(mock_execute);
 
         let original = UnifiedResult::with_columns(vec!["a".to_string()]);
-
         let projected = executor.project_columns(&original, &[]);
         assert_eq!(projected.columns, original.columns);
     }

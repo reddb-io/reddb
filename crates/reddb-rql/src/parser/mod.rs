@@ -414,7 +414,6 @@ impl<'a> Parser<'a> {
             Token::By => "BY".to_string(),
             other => other.to_string(),
         };
-
         match &self.current.token {
             Token::Ident(_) | Token::QuotedIdent(_) => {
                 self.advance()?;
@@ -486,7 +485,6 @@ impl<'a> Parser<'a> {
 
     pub fn parse(&mut self) -> Result<QueryExpr, ParseError> {
         let query = self.parse_frontend_statement()?.into_query_expr();
-
         if !self.check(&Token::Eof) {
             return Err(ParseError::new(
                 format!(

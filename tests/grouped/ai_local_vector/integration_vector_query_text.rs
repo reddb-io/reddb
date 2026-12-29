@@ -173,7 +173,6 @@ fn vector_search_excludes_pending_until_cdc_enrichment_attaches() {
          )",
     );
     exec(&rt, "INSERT INTO notes (id, body) VALUES (1, 'alpha')");
-
     let pending = rt
         .execute(ExecuteQueryInput {
             query: "VECTOR SEARCH notes SIMILAR TO [1.0, 0.0] LIMIT 5".to_string(),

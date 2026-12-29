@@ -84,7 +84,6 @@ impl FreeList {
             self.dirty = true;
             return Some(page_id);
         }
-
         None
     }
 
@@ -143,7 +142,6 @@ impl FreeList {
         }
 
         let data = trunk.as_bytes();
-
         let next_trunk = u32::from_le_bytes([
             data[NEXT_TRUNK_OFFSET],
             data[NEXT_TRUNK_OFFSET + 1],
@@ -153,7 +151,6 @@ impl FreeList {
         if next_trunk == trunk.page_id() {
             return Err(FreeListError::Corrupted("trunk points to itself".into()));
         }
-
         let count = u32::from_le_bytes([
             data[COUNT_OFFSET],
             data[COUNT_OFFSET + 1],
@@ -169,7 +166,6 @@ impl FreeList {
         }
 
         self.free_pages.push(trunk.page_id());
-
         for i in 0..count {
             let offset = PAGE_IDS_OFFSET + i * 4;
             let page_id = u32::from_le_bytes([
@@ -185,7 +181,6 @@ impl FreeList {
             .saturating_add(1)
             .max(self.free_pages.len() as u32);
         self.dirty = true;
-
         self.trunk_head = next_trunk;
 
         Ok(if next_trunk != 0 {
@@ -198,13 +193,9 @@ impl FreeList {
     pub fn create_trunk(&mut self, trunk_page_id: u32, next_trunk: u32) -> Page {
         let mut trunk = Page::new(PageType::FreelistTrunk, trunk_page_id);
         let data = trunk.as_bytes_mut();
-
         data[NEXT_TRUNK_OFFSET..NEXT_TRUNK_OFFSET + 4].copy_from_slice(&next_trunk.to_le_bytes());
-
         let count = self.free_pages.len().min(FREE_IDS_PER_TRUNK);
-
         data[COUNT_OFFSET..COUNT_OFFSET + 4].copy_from_slice(&(count as u32).to_le_bytes());
-
         for i in 0..count {
             let page_id = self.free_pages.pop().unwrap();
             let offset = PAGE_IDS_OFFSET + i * 4;
@@ -259,7 +250,6 @@ impl FreeList {
             } else {
                 allocate_page()
             };
-
             let trunk = self.create_trunk(trunk_page_id, self.trunk_head);
             self.trunk_head = trunk_page_id;
 
@@ -342,14 +332,12 @@ mod tests {
 
         assert!(fl.is_empty());
         assert_eq!(fl.total_free(), 0);
-
         fl.free(10);
         fl.free(20);
         fl.free(30);
 
         assert!(!fl.is_empty());
         assert_eq!(fl.total_free(), 3);
-
         assert_eq!(fl.allocate(), Some(30));
         assert_eq!(fl.allocate(), Some(20));
         assert_eq!(fl.allocate(), Some(10));
@@ -404,32 +392,25 @@ mod tests {
     #[test]
     fn test_trunk_page_creation() {
         let mut fl = FreeList::new();
-
         for i in 0..100 {
             fl.free(i);
         }
-
         let trunk = fl.create_trunk(999, 0);
 
         assert_eq!(trunk.page_type().unwrap(), PageType::FreelistTrunk);
         assert_eq!(trunk.page_id(), 999);
-
         assert!(fl.in_memory_count() < 100);
     }
 
     #[test]
     fn test_trunk_page_load() {
         let mut fl = FreeList::new();
-
         for i in 0..50 {
             fl.free(i);
         }
-
         let trunk = fl.create_trunk(999, 0);
         let pages_in_trunk = 50 - fl.in_memory_count();
-
         fl.free_pages.clear();
-
         fl.load_from_trunk(&trunk).unwrap();
 
         assert_eq!(fl.in_memory_count(), pages_in_trunk + 1);
@@ -459,11 +440,9 @@ mod tests {
     #[test]
     fn test_trunk_chain() {
         let mut fl = FreeList::new();
-
         for i in 0..2000 {
             fl.free(i);
         }
-
         let mut next_trunk_id = 10000u32;
         let trunks = fl.flush_to_trunks(100, || {
             let id = next_trunk_id;

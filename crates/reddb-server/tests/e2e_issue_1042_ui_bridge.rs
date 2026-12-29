@@ -120,7 +120,6 @@ async fn bridge_runs_query_over_embedded_engine() {
     let bridge = spawn_ui_bridge(server, UiBridgeConfig::default())
         .await
         .expect("bridge starts");
-
     let origin = format!("http://127.0.0.1:{}", bridge.local_addr().port());
     let (mut ws, _resp) = connect_async(ws_request(&bridge.ws_url(), &origin))
         .await
@@ -128,7 +127,6 @@ async fn bridge_runs_query_over_embedded_engine() {
     let mut buf = Vec::new();
 
     anonymous_handshake(&mut ws, &mut buf).await;
-
     send_frame(
         &mut ws,
         &build_query_frame(10, "CREATE TABLE widgets (id INTEGER, name TEXT)")
@@ -142,7 +140,6 @@ async fn bridge_runs_query_over_embedded_engine() {
         "create failed: {}",
         String::from_utf8_lossy(&created.payload)
     );
-
     send_frame(
         &mut ws,
         &build_query_frame(11, "INSERT INTO widgets (id, name) VALUES (1, 'alpha')")
@@ -160,7 +157,6 @@ async fn bridge_runs_query_over_embedded_engine() {
         insert_body.contains("\"affected\":1"),
         "insert must report one affected row, got: {insert_body}"
     );
-
     send_frame(
         &mut ws,
         &build_query_frame(12, "SELECT id, name FROM widgets WHERE id = 1").expect("query frame"),
@@ -206,19 +202,16 @@ async fn bridge_rejects_cross_site_origin() {
     let bridge = spawn_ui_bridge(server, UiBridgeConfig::default())
         .await
         .expect("bridge starts");
-
     let result = connect_async(ws_request(&bridge.ws_url(), "http://evil.example.com")).await;
     assert!(
         result.is_err(),
         "a cross-site origin must not open a redwire session"
     );
-
     let wrong_port = connect_async(ws_request(&bridge.ws_url(), "http://127.0.0.1:1")).await;
     assert!(
         wrong_port.is_err(),
         "an off-by-port origin must be rejected (exact match)"
     );
-
     let origin = format!("http://127.0.0.1:{}", bridge.local_addr().port());
     let allowed = connect_async(ws_request(&bridge.ws_url(), &origin)).await;
     assert!(

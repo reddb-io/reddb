@@ -7,7 +7,6 @@ impl GrpcRuntime {
 
     pub(crate) fn resolve_auth_with_identity(&self, metadata: &MetadataMap) -> ResolvedGrpcAuth {
         let token = grpc_token(metadata);
-
         if let Some(token_str) = token {
             let log_prefix = bearer_token_fingerprint_prefix(token_str);
             if is_jwt_shape(token_str) {
@@ -56,7 +55,6 @@ impl GrpcRuntime {
                 }
             }
         }
-
         if self.auth_store.is_enabled() {
             if let Some(token) = token {
                 if let Some((id, role)) = self.auth_store.validate_token_full(token) {
@@ -87,7 +85,6 @@ impl GrpcRuntime {
                 identity: None,
             };
         }
-
         ResolvedGrpcAuth {
             result: AuthResult::Anonymous,
             identity: None,

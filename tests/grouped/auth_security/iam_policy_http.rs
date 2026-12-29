@@ -105,7 +105,6 @@ fn lint_policy_returns_diagnostics() {
     assert_eq!(status, 200, "body={body}");
     assert!(body.contains("\"count\":0"), "body={body}");
     assert!(body.contains("\"diagnostics\":[]"), "body={body}");
-
     let dirty = r#"{"id":"p2","version":1,"statements":[
         {"effect":"allow","actions":["definitely-not-an-action","vault:unseal_history"],"resources":["*","table:foo"]},
         {"effect":"allow","actions":["select"],"resources":["table:bar"]},
@@ -153,21 +152,16 @@ fn list_policy_actions_rejects_non_get() {
 fn put_get_delete_policy_roundtrip() {
     let (_dir, addr) = spawn_server();
     let body = r#"{"id":"p1","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.orders"]}]}"#;
-
     let (status, _) = http_request(&addr, "PUT", "/admin/policies/p1", Some(body));
     assert_eq!(status, 200);
-
     let (status, body_text) = http_request(&addr, "GET", "/admin/policies/p1", None);
     assert_eq!(status, 200);
     assert!(body_text.contains("\"id\":\"p1\""), "body={body_text}");
-
     let (status, list_text) = http_request(&addr, "GET", "/admin/policies", None);
     assert_eq!(status, 200);
     assert!(list_text.contains("\"id\":\"p1\""), "list={list_text}");
-
     let (status, _) = http_request(&addr, "DELETE", "/admin/policies/p1", None);
     assert_eq!(status, 204);
-
     let (status, _) = http_request(&addr, "GET", "/admin/policies/p1", None);
     assert_eq!(status, 404);
 }

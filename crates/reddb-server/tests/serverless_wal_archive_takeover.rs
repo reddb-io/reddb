@@ -119,10 +119,8 @@ fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
     }
     wait_archived(&a, &remote_key);
     assert_archived_without_marks(&root.path().join("a"), &remote_key);
-
     let (b, plan_b) = boot(&root.path().join("b"), &remote_key);
     assert_eq!(rows(&b), 5);
-
     for id in 6..=10 {
         a.execute_query(&format!("INSERT INTO takeover_rows (id) VALUES ({id})"))
             .expect("insert");

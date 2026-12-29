@@ -643,7 +643,6 @@ mod tests {
         assert!(vocabulary.lookup("contact").is_empty());
         assert!(!vocabulary.lookup("current").is_empty());
     }
-
     use proptest::prelude::*;
 
     fn ascii_ident() -> impl Strategy<Value = String> {

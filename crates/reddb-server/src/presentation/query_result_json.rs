@@ -157,7 +157,6 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
         entity_types,
         capabilities,
     );
-
     out.write_str("{")?;
     let mut need_comma = false;
     let write_comma = |out: &mut W, need: &mut bool| -> std::fmt::Result {
@@ -195,7 +194,6 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
         out.write_str(",\"notice\":")?;
         write_quoted_string(out, notice)?;
     }
-
     out.write_str(",\"ok\":true,\"query\":")?;
     write_quoted_string(out, &result.query)?;
 
@@ -208,7 +206,6 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
             .write_compact_to(out)?,
         None => write_unified_result_json(&result.result, &records, schema, out)?,
     }
-
     out.write_str(",\"selection\":")?;
     write_search_selection_json(entity_types, capabilities, out)?;
 
@@ -258,7 +255,6 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
         (false, false, true) => "vector",
         _ => "mixed",
     };
-
     out.write_str("{\"columns\":[")?;
     for (idx, name) in result.columns.iter().enumerate() {
         if idx > 0 {
@@ -312,7 +308,6 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
             out.write_str(label)?;
         }
     }
-
     out.write_str("],\"renderer_hints\":[")?;
     match result_kind {
         "empty" => out.write_str("\"empty\"")?,
@@ -348,7 +343,6 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
     out: &mut W,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::write_quoted_string;
-
     out.write_str("{\"columns\":[")?;
     for (idx, col) in result.columns.iter().enumerate() {
         if idx > 0 {
@@ -356,7 +350,6 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
         }
         write_quoted_string(out, col)?;
     }
-
     let mut sorted_columns: Vec<&str> = result.columns.iter().map(String::as_str).collect();
     sorted_columns.sort_unstable();
     sorted_columns.dedup();
@@ -376,7 +369,6 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
             layout.as_ref(),
         )?;
     }
-
     out.write_str("],\"stats\":")?;
     write_query_stats_json(&result.stats, out)?;
     out.write_str("}")
@@ -391,7 +383,6 @@ fn write_query_stats_json<W: std::fmt::Write + ?Sized>(
     if stats.vector.is_some() {
         return query_stats_json(stats).write_compact_to(out);
     }
-
     out.write_str("{\"edges_scanned\":")?;
     write_u64(out, stats.edges_scanned)?;
     out.write_str(",\"exec_time_us\":")?;
@@ -419,7 +410,6 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
     let entity_types = entity_types.as_ref().filter(|value| !value.is_empty());
     let capabilities = capabilities.as_ref().filter(|value| !value.is_empty());
     let has_filter = entity_types.is_some() || capabilities.is_some();
-
     out.write_str("{")?;
     let mut need_comma = false;
     if let Some(caps) = capabilities {
@@ -501,7 +491,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
         (false, false, true) => "vector",
         _ => "mixed",
     };
-
     let renderer_hints: Vec<&'static str> = match result_kind {
         "empty" => vec!["empty"],
         "table" => vec!["table"],
@@ -1415,7 +1404,6 @@ mod descriptor_tests {
     fn streaming_runtime_query_json_matches_dom_encoder_byte_for_byte() {
         use crate::runtime::RuntimeQueryResult;
         use reddb_rql::modes::QueryMode;
-
         let schema = arc_schema(&["z_text", "a_num", "m_float", "b_null", "rid"]);
         let mut rec1 = UnifiedRecord::with_schema(
             Arc::clone(&schema),
@@ -1482,7 +1470,6 @@ mod descriptor_tests {
         write_runtime_query_json(&runtime_result, &entity_types, &capabilities, &mut streamed)
             .expect("streamed JSON writes cleanly");
         assert_eq!(streamed, expected);
-
         let mut empty_any = runtime_result;
         empty_any.query = "SELECT * FROM any LIMIT 5".to_string();
         empty_any.affected_rows = 0;

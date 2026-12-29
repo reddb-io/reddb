@@ -58,7 +58,6 @@ fn performance_tier_creates_slow_log_file_under_support_dir() {
         .file_path()
         .expect("Performance slow -> File(_)")
         .to_path_buf();
-
     assert!(
         slow_path.exists(),
         "slow log file missing at {}",
@@ -81,7 +80,6 @@ fn performance_tier_creates_slow_log_file_under_support_dir() {
         "audit log not under logs/: {}",
         audit_path.display()
     );
-
     assert_eq!(audit_path.parent(), slow_path.parent());
 }
 

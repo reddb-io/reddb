@@ -92,7 +92,6 @@ fn branches_and_checkout() {
 
     let c2 = vcs(&rt).commit(commit_input(1, "on-feature")).unwrap();
     assert_eq!(c2.parents, vec![c1.hash.clone()]);
-
     let refs = vcs(&rt).branch_list().unwrap();
     let feature_target = refs
         .iter()
@@ -132,7 +131,6 @@ fn tags_pin_commits() {
 fn resolve_commitish_multiple_forms() {
     let rt = rt();
     let c1 = vcs(&rt).commit(commit_input(1, "only")).unwrap();
-
     assert_eq!(vcs(&rt).resolve_commitish(&c1.hash).unwrap(), c1.hash);
     let prefix = &c1.hash[..10];
     assert_eq!(vcs(&rt).resolve_commitish(prefix).unwrap(), c1.hash);
@@ -225,7 +223,6 @@ fn fast_forward_merge_advances_branch() {
         .unwrap();
     let c2 = vcs(&rt).commit(commit_input(1, "feat-1")).unwrap();
     let c3 = vcs(&rt).commit(commit_input(1, "feat-2")).unwrap();
-
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -270,7 +267,6 @@ fn non_fast_forward_merge_creates_commit_without_pending_state() {
             connection_id: 1,
         })
         .unwrap();
-
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,

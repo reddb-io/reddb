@@ -96,7 +96,6 @@ impl ForeignDataWrapper for CsvForeignWrapper {
     ) -> Result<Vec<UnifiedRecord>, FdwError> {
         let (base, path) = table_location(server_state, table_options)?;
         let file = resolve_table_file(base, path)?;
-
         let delimiter = table_options
             .get("delimiter")
             .and_then(|s| s.as_bytes().first().copied())
@@ -301,7 +300,6 @@ mod tests {
         assert!(wrapper
             .scan(state.as_ref(), &options("inside.csv"))
             .is_err());
-
         std::fs::write(base.join("real.csv"), "note\nINSIDE\n").expect("csv");
         symlink("real.csv", base.join("alias.csv")).expect("link");
         symlink(&base, root.path().join("linked")).expect("link");

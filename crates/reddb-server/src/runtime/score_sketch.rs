@@ -216,13 +216,11 @@ mod tests {
         let n = 1000u64;
         let scores: Vec<f64> = (1..=n).map(|v| v as f64).collect();
         let sketch = ScoreSketch::from_scores(&scores);
-
         let band = sketch.max_bucket_count();
         assert!(
             band <= (n / DEFAULT_BUCKETS as u64) + 2,
             "spread distribution should keep the largest bucket near total/B; got {band}"
         );
-
         for v in 1..=n {
             let exact = n - v + 1;
             let approx = sketch.approx_rank(v as f64, true).expect("rank").rank;

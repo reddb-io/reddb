@@ -69,7 +69,6 @@ impl RedDBClient {
         let addr = inner.addr.clone();
         Ok(Self { inner, addr })
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::set_token — this crate is removed at the next major"
@@ -77,7 +76,6 @@ impl RedDBClient {
     pub fn set_token(&mut self, token: String) {
         self.inner.set_token(token);
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::health_status — this crate is removed at the next major"
@@ -85,7 +83,6 @@ impl RedDBClient {
     pub async fn health_status(&mut self) -> Result<HealthStatus, Box<dyn Error>> {
         self.inner.health_status().await
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::health_status and format the reply — this crate is removed at the next major"
@@ -97,7 +94,6 @@ impl RedDBClient {
             reply.state, reply.healthy
         ))
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::query_reply — this crate is removed at the next major"
@@ -105,7 +101,6 @@ impl RedDBClient {
     pub async fn query_reply(&mut self, sql: &str) -> Result<QueryResponse, Box<dyn Error>> {
         self.inner.query_reply(sql).await
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::query_reply_with_params — this crate is removed at the next major"
@@ -117,7 +112,6 @@ impl RedDBClient {
     ) -> Result<QueryResponse, Box<dyn Error>> {
         self.inner.query_reply_with_params(sql, params).await
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::query — this crate is removed at the next major"
@@ -125,7 +119,6 @@ impl RedDBClient {
     pub async fn query(&mut self, sql: &str) -> Result<String, Box<dyn Error>> {
         self.inner.query(sql).await
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::collections — this crate is removed at the next major"
@@ -133,7 +126,6 @@ impl RedDBClient {
     pub async fn collections(&mut self) -> Result<Vec<String>, Box<dyn Error>> {
         self.inner.collections().await
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::scan and format the reply — this crate is removed at the next major"
@@ -147,7 +139,6 @@ impl RedDBClient {
             items.join(", ")
         ))
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::stats and format the reply — this crate is removed at the next major"
@@ -162,7 +153,6 @@ impl RedDBClient {
             reply.started_at_unix_ms
         ))
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::create_row_entity and format the reply — this crate is removed at the next major"
@@ -175,7 +165,6 @@ impl RedDBClient {
         let reply = self.inner.create_row_entity(collection, json).await?;
         Ok(format!("id: {}, entity: {}", reply.id, reply.entity_json))
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::create_row_entity — this crate is removed at the next major"
@@ -187,7 +176,6 @@ impl RedDBClient {
     ) -> Result<CreatedEntity, Box<dyn Error>> {
         self.inner.create_row_entity(collection, json).await
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::bulk_create_rows — this crate is removed at the next major"
@@ -203,7 +191,6 @@ impl RedDBClient {
             .await?;
         Ok(BulkCreateStatus::from(reply))
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::explain — this crate is removed at the next major"
@@ -211,7 +198,6 @@ impl RedDBClient {
     pub async fn explain(&mut self, sql: &str) -> Result<String, Box<dyn Error>> {
         self.inner.explain(sql).await
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::login — this crate is removed at the next major"
@@ -223,7 +209,6 @@ impl RedDBClient {
     ) -> Result<String, Box<dyn Error>> {
         self.inner.login(username, password).await
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::replication_status — this crate is removed at the next major"
@@ -231,7 +216,6 @@ impl RedDBClient {
     pub async fn replication_status(&mut self) -> Result<String, Box<dyn Error>> {
         self.inner.replication_status().await
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::topology — this crate is removed at the next major"
@@ -239,7 +223,6 @@ impl RedDBClient {
     pub async fn topology(&mut self) -> Result<Vec<u8>, Box<dyn Error>> {
         self.inner.topology().await
     }
-
     #[deprecated(
         since = "1.23.2",
         note = "use reddb_grpc_proto::RedDBClient::delete_entity — this crate is removed at the next major"

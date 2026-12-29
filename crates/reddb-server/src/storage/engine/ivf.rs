@@ -101,11 +101,8 @@ impl IvfIndex {
         }
 
         let n_lists = self.config.n_lists.min(vectors.len());
-
         let centroids = self.kmeans_plusplus_init(vectors, n_lists);
-
         let final_centroids = self.kmeans(vectors, centroids);
-
         self.lists = final_centroids.into_iter().map(IvfList::new).collect();
 
         self.trained = true;
@@ -117,9 +114,7 @@ impl IvfIndex {
         if vectors.is_empty() || k == 0 {
             return centroids;
         }
-
         centroids.push(vectors[vectors.len() / 2].clone());
-
         for _ in 1..k {
             let mut distances: Vec<f32> = vectors
                 .iter()
@@ -130,14 +125,12 @@ impl IvfIndex {
                         .fold(f32::MAX, f32::min)
                 })
                 .collect();
-
             let total: f32 = distances.iter().sum();
             if total > 0.0 {
                 for d in &mut distances {
                     *d /= total;
                 }
             }
-
             let max_idx = distances
                 .iter()
                 .enumerate()
@@ -161,7 +154,6 @@ impl IvfIndex {
                 let nearest = self.find_nearest_centroid(vector, &centroids);
                 assignments[nearest].push(i);
             }
-
             let mut new_centroids = Vec::with_capacity(k);
             let mut max_shift: f32 = 0.0;
 
@@ -170,7 +162,6 @@ impl IvfIndex {
                     new_centroids.push(centroids[cluster_idx].clone());
                     continue;
                 }
-
                 let mut new_centroid = vec![0.0f32; dim];
                 for &idx in indices {
                     for (j, val) in vectors[idx].iter().enumerate() {
@@ -182,7 +173,6 @@ impl IvfIndex {
                 for val in &mut new_centroid {
                     *val /= indices.len() as f32;
                 }
-
                 let shift = l2_squared_simd(&new_centroid, &centroids[cluster_idx]).sqrt();
                 max_shift = max_shift.max(shift);
 
@@ -190,7 +180,6 @@ impl IvfIndex {
             }
 
             centroids = new_centroids;
-
             if max_shift < self.config.convergence_threshold {
                 break;
             }
@@ -288,7 +277,6 @@ impl IvfIndex {
         }
 
         let probes = self.find_nearest_centroids(query, n_probes);
-
         let mut candidates: Vec<DistanceResult> = Vec::new();
         for list_idx in probes {
             let list = &self.lists[list_idx];
@@ -297,7 +285,6 @@ impl IvfIndex {
                 candidates.push(DistanceResult::new(list.ids[i], distance));
             }
         }
-
         candidates.sort_by(|a, b| cmp_f32(a.distance, b.distance).then_with(|| a.id.cmp(&b.id)));
         candidates.truncate(k);
         candidates
@@ -438,13 +425,11 @@ mod tests {
     #[test]
     fn test_ivf_basic() {
         let mut ivf = IvfIndex::new(IvfConfig::new(8, 4));
-
         let training: Vec<Vec<f32>> = (0..100).map(|i| random_vector(8, i)).collect();
 
         ivf.train(&training);
         assert!(ivf.trained);
         assert_eq!(ivf.n_lists(), 4);
-
         for (i, v) in training.iter().enumerate() {
             ivf.add_with_id(i as u64, v.clone());
         }
@@ -461,7 +446,6 @@ mod tests {
             dimension: dim,
             ..Default::default()
         });
-
         let mut vectors = Vec::new();
         for cluster in 0..4 {
             let base = cluster as f32 * 10.0;
@@ -477,7 +461,6 @@ mod tests {
         for (i, v) in vectors.iter().enumerate() {
             ivf.add_with_id(i as u64, v.clone());
         }
-
         let query = vec![0.05; dim];
         let results = ivf.search(&query, 5);
 

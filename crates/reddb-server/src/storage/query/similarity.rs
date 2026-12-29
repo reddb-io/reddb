@@ -231,7 +231,6 @@ pub fn execute_similarity_search(
     query: &SimilarityQuery,
 ) -> SimilarityResultSet {
     let start = std::time::Instant::now();
-
     let results = if let Some(threshold) = query.distance_threshold {
         let candidates = index.search_with_params(&query.vector, query.k * 10, query.n_probes);
         candidates
@@ -263,10 +262,8 @@ where
     F: Fn(VectorId) -> Option<HashMap<String, Value>>,
 {
     let start = std::time::Instant::now();
-
     let over_fetch = if query.filter.is_some() { 10 } else { 1 };
     let candidates = index.search_with_params(&query.vector, query.k * over_fetch, query.n_probes);
-
     let results: Vec<SimilarityResult> = candidates
         .into_iter()
         .filter(|r| {
@@ -304,7 +301,6 @@ mod tests {
 
     fn create_test_index() -> VectorCollection {
         let mut collection = VectorCollection::new("test", 3).with_metric(DistanceMetric::Cosine);
-
         let _ = collection.insert(vec![1.0, 0.0, 0.0], None);
         let _ = collection.insert(vec![0.0, 1.0, 0.0], None);
         let _ = collection.insert(vec![0.0, 0.0, 1.0], None);
@@ -330,7 +326,6 @@ mod tests {
     fn test_similarity_result_score() {
         let result = SimilarityResult::with_metric(1, 0.0, DistanceMetric::Cosine);
         assert!((result.score - 1.0).abs() < 0.01);
-
         let result = SimilarityResult::with_metric(1, 1.0, DistanceMetric::Cosine);
         assert!(result.score < 0.01);
     }
@@ -350,12 +345,10 @@ mod tests {
     #[test]
     fn test_similarity_threshold() {
         let index = create_test_index();
-
         let query =
             SimilarityQuery::new(DenseVector::new(vec![1.0, 0.0, 0.0]), 10).with_threshold(0.5);
 
         let results = execute_similarity_search(&index, &query);
-
         for result in &results.results {
             assert!(result.distance <= 0.5);
         }
@@ -409,7 +402,6 @@ mod tests {
     #[test]
     fn test_hybrid_search_with_filter() {
         let index = create_test_index();
-
         let metadata: HashMap<VectorId, HashMap<String, Value>> = [
             (
                 1,
@@ -461,7 +453,6 @@ mod tests {
                 }
             },
         );
-
         assert!(results.len() <= 3);
         for result in &results.results {
             if let Some(meta) = &result.metadata {

@@ -289,7 +289,6 @@ impl RedDB {
         let Some(_) = self.path() else {
             return Err("database path is not available".into());
         };
-
         let _publication = self.store.vault_publication_lock.lock();
         let mut metadata = self.load_or_bootstrap_physical_metadata(false)?;
         let result = mutator(&mut metadata);
@@ -438,7 +437,6 @@ impl RedDB {
                 manager.set_column_schema_if_empty(columns);
             }
         }
-
         if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
             && self.options.storage_profile.packaging
                 == crate::storage::StoragePackaging::SingleFile
@@ -636,7 +634,6 @@ impl RedDB {
                 .collect();
             manager.set_column_schema_if_empty(columns);
         }
-
         if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
             && self.options.storage_profile.packaging
                 == crate::storage::StoragePackaging::SingleFile

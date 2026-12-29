@@ -133,7 +133,6 @@ async fn the_log_gets_shorter_while_a_replica_follows() {
         }
         wait_for("the replica follows", has_all);
         assert_kept(&primary, away_since, primary.primary_logical_head_lsn());
-
         let head = primary.primary_logical_head_lsn();
         log.ack_replica_lsn("away", head, head);
         let mut id = 5_000;
@@ -253,7 +252,6 @@ fn a_kill_during_the_cleanup_keeps_what_a_replica_needs() {
         };
         assert_eq!(resumes(), None, "{point}");
         assert_kept(&primary, needed, head);
-
         insert_thousand(&primary, 20_000);
         replication.ack_replica_lsn("late", needed + 500, needed + 500);
         let head = primary.primary_logical_head_lsn();
@@ -315,7 +313,6 @@ fn a_replica_gets_every_confirmed_row_after_a_kill_during_the_cleanup() {
             rows_below(&replica, confirmed) == confirmed
         });
         assert_eq!(primary.replication_full_resync_count(), 0, "{point}");
-
         insert_thousand(&primary, 20_000);
         let all = rows_below(&primary, u64::from(u32::MAX));
         wait_for("the replica has the new rows", || {

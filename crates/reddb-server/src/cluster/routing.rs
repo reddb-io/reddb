@@ -592,7 +592,6 @@ impl ShardOwnershipCatalog {
         }
 
         let hint = RoutingHint::from_range(request.collection(), range);
-
         if !policy.forwarding_enabled() {
             return RouteDecision::Redirect {
                 hint,
@@ -652,7 +651,6 @@ mod tests {
         let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
         let decision =
             catalog.plan_route(&ident("CN=node-a"), &request, &RoutingPolicy::forwarding());
         assert_eq!(
@@ -672,7 +670,6 @@ mod tests {
         let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
         let decision =
             catalog.plan_route(&ident("CN=node-c"), &request, &RoutingPolicy::forwarding());
         let hint = decision.hint().expect("non-owner carries a hint");
@@ -687,7 +684,6 @@ mod tests {
         let catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
         let decision =
             catalog.plan_route(&ident("CN=node-b"), &request, &RoutingPolicy::forwarding());
         match decision {
@@ -817,7 +813,6 @@ mod tests {
         let orders = collection("orders");
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::SafePointOp);
-
         let decision =
             catalog.plan_route(&ident("CN=node-a"), &request, &RoutingPolicy::forwarding());
         assert_eq!(decision, RouteDecision::Unroutable { collection: orders });
@@ -827,13 +822,10 @@ mod tests {
     #[test]
     fn stale_ownership_redirects_then_retry_succeeds() {
         let orders = collection("orders");
-
         let mut catalog = catalog_with(range_with(&orders, 1, "CN=node-a", &["CN=node-b"]));
-
         let v1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
         let v2 = v1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]);
         catalog.apply_update(v2).unwrap();
-
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
         let redirect =
@@ -848,7 +840,6 @@ mod tests {
         assert_eq!(hint.owner(), &ident("CN=node-b"));
         assert_eq!(hint.epoch().value(), 2);
         assert!(hint.epoch() > OwnershipEpoch::initial());
-
         let retry = catalog.plan_route(hint.owner(), &request, &RoutingPolicy::forwarding());
         assert_eq!(
             retry,

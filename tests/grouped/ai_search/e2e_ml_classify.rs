@@ -19,7 +19,6 @@ fn train_and_register(rt: &RedDBRuntime, model_name: &str) {
         epochs: 50,
         shuffle_seed: 42,
     });
-
     let mut examples = Vec::new();
     for i in 0..40 {
         let a = (i as f32) * 0.1;
@@ -60,7 +59,6 @@ fn ml_classify_returns_predicted_class_from_sql() {
     let rt = rt();
     train_and_register(&rt, "xor_toy");
     let q = rt.runtime();
-
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT ML_CLASSIFY('xor_toy', [3.0, 0.1]) AS cls".into(),
@@ -71,7 +69,6 @@ fn ml_classify_returns_predicted_class_from_sql() {
         matches!(cls, Value::Integer(0)),
         "expected class 0, got {cls:?}"
     );
-
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT ML_CLASSIFY('xor_toy', [0.1, 3.0]) AS cls".into(),
@@ -89,7 +86,6 @@ fn ml_predict_proba_returns_normalised_probabilities() {
     let rt = rt();
     train_and_register(&rt, "xor_toy2");
     let q = rt.runtime();
-
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT ML_PREDICT_PROBA('xor_toy2', [3.0, 0.1]) AS probs".into(),
@@ -133,7 +129,6 @@ fn ml_classify_unknown_model_returns_null() {
 fn semantic_cache_roundtrip_via_sql() {
     let rt = rt();
     let q = rt.runtime();
-
     q.execute(ExecuteQueryInput {
         query: "SELECT SEMANTIC_CACHE_PUT('qa', 'what is redb?', \
                 'AI-first multi-model db', \
@@ -141,7 +136,6 @@ fn semantic_cache_roundtrip_via_sql() {
             .into(),
     })
     .expect("cache put ok");
-
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT SEMANTIC_CACHE_GET('qa', [0.1, 0.2, 0.3, 0.4]) AS cached".into(),
@@ -208,7 +202,6 @@ fn model_register_then_classify_roundtrip() {
         matches!(v, Value::Integer(n) if *n >= 1),
         "expected version id >= 1, got {v:?}"
     );
-
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT ML_CLASSIFY('sql_reg_model', [0.1, 3.0]) AS cls".into(),
@@ -230,7 +223,6 @@ fn model_drop_archives_versions() {
         query: "SELECT MODEL_DROP('drop_me') AS ok".into(),
     })
     .expect("drop ok");
-
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT ML_CLASSIFY('drop_me', [1.0, 2.0]) AS cls".into(),

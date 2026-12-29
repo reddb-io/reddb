@@ -86,7 +86,6 @@ fn fold_dwb_on_keeps_fresh_store_sidecar_free() {
         !dwb_path(path).exists(),
         "-dwb sidecar must be removed when fold-DWB-into-WAL is ON",
     );
-
     {
         let rt = open_persistent(path);
         let _ = rt

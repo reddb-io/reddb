@@ -177,7 +177,6 @@ impl OrderBy {
         let prefix_slice = &self.keys[..prefix_keys];
         let mut out: Vec<R> = Vec::with_capacity(k);
         let mut group: Vec<R> = Vec::new();
-
         let flush =
             |group: &mut Vec<R>, out: &mut Vec<R>, get_value: &dyn Fn(&R, &str) -> Value| -> bool {
                 if group.is_empty() {
@@ -202,7 +201,6 @@ impl OrderBy {
                 }
                 out.len() >= k
             };
-
         let prefix_eq = |a: &R, b: &R| -> bool {
             for key in prefix_slice {
                 if key.compare(&get_value(a, &key.column), &get_value(b, &key.column))
@@ -213,7 +211,6 @@ impl OrderBy {
             }
             true
         };
-
         let get_value_dyn: &dyn Fn(&R, &str) -> Value = &get_value;
 
         for row in rows {
@@ -360,7 +357,6 @@ mod tests {
     #[test]
     fn test_sort_key_desc() {
         let key = SortKey::desc("age");
-
         assert_eq!(
             key.compare(&Value::Integer(25), &Value::Integer(30)),
             Ordering::Greater
@@ -402,7 +398,6 @@ mod tests {
     #[test]
     fn test_order_by_single() {
         let order = OrderBy::new().asc("age");
-
         type Row = (String, i64);
         let get_value = |row: &Row, col: &str| -> Value {
             match col {
@@ -419,7 +414,6 @@ mod tests {
         ];
 
         order.sort_rows(&mut rows, get_value);
-
         assert_eq!(rows[0].0, "Alice");
         assert_eq!(rows[1].0, "Charlie");
         assert_eq!(rows[2].0, "Bob");
@@ -447,7 +441,6 @@ mod tests {
         ];
 
         order.sort_rows(&mut rows, get_value);
-
         assert_eq!(rows[0].0, "Bob");
         assert_eq!(rows[1].0, "Diana");
         assert_eq!(rows[2].0, "Alice");
@@ -457,16 +450,12 @@ mod tests {
     #[test]
     fn test_query_limits_apply() {
         let items: Vec<i32> = (0..10).collect();
-
         let limited = QueryLimits::none().limit(3).apply(items.clone());
         assert_eq!(limited, vec![0, 1, 2]);
-
         let offset = QueryLimits::none().offset(3).apply(items.clone());
         assert_eq!(offset, vec![3, 4, 5, 6, 7, 8, 9]);
-
         let both = QueryLimits::none().offset(2).limit(3).apply(items.clone());
         assert_eq!(both, vec![2, 3, 4]);
-
         let empty = QueryLimits::none().offset(20).apply(items.clone());
         assert!(empty.is_empty());
     }
@@ -546,7 +535,6 @@ mod tests {
     #[test]
     fn test_sort_key_timestamp() {
         let key = SortKey::desc("created_at");
-
         assert_eq!(
             key.compare(&Value::Timestamp(1000), &Value::Timestamp(500)),
             Ordering::Less

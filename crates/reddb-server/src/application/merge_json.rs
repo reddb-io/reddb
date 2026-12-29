@@ -109,7 +109,6 @@ fn merge_objects(
         } else {
             format!("{path}.{k}")
         };
-
         let ours_deleted = !ours.contains_key(k) && base.contains_key(k);
         let theirs_deleted = !theirs.contains_key(k) && base.contains_key(k);
 
@@ -175,7 +174,6 @@ fn merge_arrays(
     if ours_same_len && !theirs_same_len {
         return Value::Array(theirs.to_vec());
     }
-
     conflicts.push(MergeConflict {
         path: path.to_string(),
         base: Value::Array(base.to_vec()),

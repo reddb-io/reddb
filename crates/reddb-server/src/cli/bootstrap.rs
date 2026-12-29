@@ -42,7 +42,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
     if password.is_empty() {
         return Err("password is required (use --password-stdin or REDDB_PASSWORD_FILE)".into());
     }
-
     let opts = RedDBOptions::persistent(&args.path)
         .with_storage_profile(crate::storage::StorageProfileSelection {
             deploy_profile: crate::storage::DeployProfile::Embedded,
@@ -60,7 +59,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
         .pager()
         .cloned()
         .ok_or_else(|| "vault requires a paged database (persistent mode)".to_string())?;
-
     let config = AuthConfig {
         vault_enabled: true,
         ..AuthConfig::default()
@@ -76,7 +74,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
     let result = store
         .bootstrap(&args.username, &password)
         .map_err(|err| format!("bootstrap: {err}"))?;
-
     crate::service_cli::install_allow_all_policy(&store)?;
     store
         .attach_policy(
@@ -92,7 +89,6 @@ pub fn run(args: BootstrapArgs) -> Result<BootstrapOutcome, String> {
 
     let certificate = result.certificate.clone().unwrap_or_default();
     let api_key = result.api_key.key.clone();
-
     drop(store);
     drop(runtime);
 

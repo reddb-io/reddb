@@ -124,7 +124,6 @@ impl RedDBRuntime {
             let collection = unique_collection_name(&spec.base_collection, &mut used_collections);
             let alias = positional_alias(index, specs.len());
             let rows_imported = self.import_data_file(paths[index], &collection, spec)?;
-
             if alias != collection {
                 self.import_data_file(paths[index], &alias, spec)?;
             }
@@ -180,7 +179,6 @@ impl RedDBRuntime {
                     path: display.to_string(),
                     source: e.to_string(),
                 })?;
-
         self.note_table_write(collection);
 
         Ok(stats.records_imported)

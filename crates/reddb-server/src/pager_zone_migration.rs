@@ -116,7 +116,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
                 .ok_or_else(|| ZoneMigrationError::HeaderUnrecoverable(data_path.to_path_buf()))?;
             (shadow, true)
         };
-
     let header = reddb_file::decode_database_header(&header_image)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     if header.version < reddb_file::PAGE_DWB_ZONE_FILE_VERSION {
@@ -132,7 +131,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     create_rollback_copy(data_path, &backup_path)?;
 
     let manifest_recovered_from_shadow = restore_manifest_page_if_torn(data_path)?;
-
     let mut slot = [0u8; SLOT_SIZE];
     slot.copy_from_slice(&header_image[..SLOT_SIZE]);
     let mut file = OpenOptions::new().read(true).write(true).open(data_path)?;
@@ -143,7 +141,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     }
     file.sync_all()?;
     drop(file);
-
     for sidecar in &sidecars {
         fs::remove_file(sidecar)?;
     }
@@ -187,10 +184,8 @@ pub fn revert_to_sidecars(data_path: &Path) -> Result<ZoneMigrationReport> {
 
     let image = newest_superblock_image(data_path)?
         .ok_or_else(|| ZoneMigrationError::HeaderUnrecoverable(data_path.to_path_buf()))?;
-
     reddb_file::decode_database_header(&image)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-
     let mut header_page = [0u8; PAGE_SIZE];
     header_page[..SLOT_SIZE].copy_from_slice(&image);
     header_page[SUPERBLOCK_TRAILER_OFFSET..SLOT_SIZE].fill(0);

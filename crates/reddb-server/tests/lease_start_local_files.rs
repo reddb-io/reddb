@@ -598,7 +598,6 @@ fn a_kill_during_the_upload_leaves_the_former_generation_valid() {
     assert_eq!(back.rows, [ROWS_OF_A], "{}", back.log);
     assert!(store.set_aside("a").is_empty(), "{}", back.log);
     assert_eq!(store.run("b", &["rows"]).ok().rows, [ROWS_OF_A]);
-
     let store = Store::new(Kind::Archive);
     store.killed_with_unpublished_rows();
     for _ in 0..3 {
@@ -839,7 +838,6 @@ fn a_kill_during_a_claim_is_not_a_takeover(kind: Kind, point: &str) {
     let back = store.run("a", &["rows"]).ok();
     assert_eq!(back.rows, [ROWS_OF_A], "{case}: {}", back.log);
     assert!(store.set_aside("a").is_empty(), "{case}");
-
     let killed = store.run_with("b", &["rows"], &[(CRASH, point)]);
     assert_eq!(killed.code, Some(CRASHED), "{case}: {}", killed.log);
     let new = store.run("b", &["rows"]).ok();

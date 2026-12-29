@@ -143,7 +143,6 @@ fn red_config_keys_matching(rt: &RedDBRuntime, predicate: impl Fn(&str) -> bool)
 #[test]
 fn layer1_all_eight_core_models_profiles_and_red_collections_metadata() {
     let (_dir, rt) = rt_with_vault();
-
     exec(
         &rt,
         "CREATE TABLE orders (id INT, total DOUBLE) WITH TTL 60s",
@@ -218,7 +217,6 @@ fn layer1_all_eight_core_models_profiles_and_red_collections_metadata() {
             );
         }
     }
-
     let distinct_models: BTreeSet<&str> = by_name.values().map(|(m, _, _)| m.as_str()).collect();
     assert_eq!(
         distinct_models,
@@ -298,7 +296,6 @@ fn layer1_legacy_decode_compat_and_mixed_fail_closed_rejection() {
         collection_model_from_str("time_series").expect("legacy time_series"),
         CollectionModel::TimeSeries(TimeSeriesProfile::Standard)
     );
-
     let canonical_models = [
         CollectionModel::Table(TableProfile::Standard),
         CollectionModel::Table(TableProfile::Ledger),
@@ -320,7 +317,6 @@ fn layer1_legacy_decode_compat_and_mixed_fail_closed_rejection() {
             .unwrap_or_else(|e| panic!("round-trip failed for {model:?}: {e}"));
         assert_eq!(decoded, model);
     }
-
     for (model, bad_profile) in [
         ("table", "vault"),
         ("kv", "ledger"),
@@ -334,7 +330,6 @@ fn layer1_legacy_decode_compat_and_mixed_fail_closed_rejection() {
             "expected mismatched ({model}, {bad_profile}) to fail closed"
         );
     }
-
     let mixed_err = collection_model_from_str("mixed").expect_err("mixed must fail closed");
     assert!(
         mixed_err.to_string().contains("retired") && mixed_err.to_string().contains("0087"),
@@ -355,7 +350,6 @@ fn layer1_legacy_decode_compat_and_mixed_fail_closed_rejection() {
         json_err.to_string().contains("mixed"),
         "unexpected contract JSON mixed error: {json_err}"
     );
-
     for retired in ["hll", "sketch", "filter"] {
         let err = collection_model_from_str(retired)
             .expect_err("retired probabilistic model must fail closed");
@@ -387,7 +381,6 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
             &rt,
             "INSERT INTO turbo_persist VECTOR (dense, content) VALUES ([1.0, 0.0, 0.0, 0.0], 'doc-a')",
         );
-
         let kind_markers = red_config_keys_matching(&rt, |k| {
             k.starts_with("collection.") && k.ends_with(".kind")
         });
@@ -416,7 +409,6 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
 
         rt.checkpoint().expect("checkpoint persistent db");
     }
-
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
         .expect("reopen persistent runtime");
 
@@ -465,7 +457,6 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
     let (tm, tp, tt) = found.get("turbo_persist").expect("turbo in catalog");
     assert_eq!((tm.as_str(), tp.as_str()), ("vector", "standard"));
     assert!(tt.contains(&"turbo".to_string()), "{tt:?}");
-
     let rows = exec(&reopened, "SELECT * FROM ledger_persist");
     assert_eq!(rows.result.records.len(), 2);
     let update_err = reopened
@@ -475,7 +466,6 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
         matches!(update_err, RedDBError::InvalidOperation(_)),
         "unexpected update error: {update_err:?}"
     );
-
     let vec_rows = exec(&reopened, "SELECT * FROM turbo_persist");
     assert_eq!(vec_rows.result.records.len(), 1);
 }
@@ -486,7 +476,6 @@ fn layer2_universal_ttl_expiration_across_table_document_kv_vector_and_queue() {
     let now = now_unix_ms();
     let past = now.saturating_sub(30_000);
     let future = now.saturating_add(3_600_000);
-
     exec(&rt, "CREATE TABLE ttl_tbl (id INT, label TEXT)");
     exec(
         &rt,
@@ -496,7 +485,6 @@ fn layer2_universal_ttl_expiration_across_table_document_kv_vector_and_queue() {
         &rt,
         &format!("INSERT INTO ttl_tbl (id, label) VALUES (2, 'live') WITH EXPIRES AT {future}"),
     );
-
     exec(&rt, "CREATE DOCUMENT ttl_docs");
     exec(
         &rt,
@@ -510,7 +498,6 @@ fn layer2_universal_ttl_expiration_across_table_document_kv_vector_and_queue() {
             r#"INSERT INTO ttl_docs DOCUMENT VALUES ({{"tag":"live"}}) WITH EXPIRES AT {future}"#
         ),
     );
-
     exec(&rt, "CREATE KV ttl_kv");
     exec(
         &rt,
@@ -524,7 +511,6 @@ fn layer2_universal_ttl_expiration_across_table_document_kv_vector_and_queue() {
             "INSERT INTO ttl_kv KV (key, value) VALUES ('k_live', 'stay') WITH EXPIRES AT {future}"
         ),
     );
-
     exec(&rt, "CREATE VECTOR ttl_vecs DIM 3 METRIC cosine");
     exec(
         &rt,
@@ -538,13 +524,11 @@ fn layer2_universal_ttl_expiration_across_table_document_kv_vector_and_queue() {
             "INSERT INTO ttl_vecs VECTOR (dense, content) VALUES ([0.0, 1.0, 0.0], 'live') WITH EXPIRES AT {future}"
         ),
     );
-
     exec(&rt, "CREATE QUEUE ttl_q_exp WITH TTL 1ms");
     exec(&rt, "QUEUE PUSH ttl_q_exp 'short-lived'");
     exec(&rt, "CREATE QUEUE ttl_q_keep");
     exec(&rt, "QUEUE PUSH ttl_q_keep 'persistent-job'");
     std::thread::sleep(Duration::from_millis(25));
-
     let _ = rt.sweep_individual_ttl_tick(128);
     let _ = rt.sweep_individual_ttl_tick(128);
 
@@ -604,7 +588,6 @@ fn layer2_universal_ttl_expiration_across_table_document_kv_vector_and_queue() {
 fn layer2_timeseries_hypertable_o1_chunk_drop_and_stream_ordered_retention_sweep() {
     let rt = rt();
     let now = now_unix_ms();
-
     exec(
         &rt,
         "CREATE HYPERTABLE ts_o1 TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'",
@@ -620,7 +603,6 @@ fn layer2_timeseries_hypertable_o1_chunk_drop_and_stream_ordered_retention_sweep
         .route("ts_o1", fresh_chunk_ns)
         .expect("fresh chunk");
     assert_eq!(rt.db().hypertables().show_chunks("ts_o1").len(), 2);
-
     exec(&rt, "CREATE COLLECTION audit_stream KIND stream");
     let old_1 = now.saturating_sub(60_000);
     let old_2 = now.saturating_sub(30_000);
@@ -638,15 +620,12 @@ fn layer2_timeseries_hypertable_o1_chunk_drop_and_stream_ordered_retention_sweep
         );
     }
     exec(&rt, "ALTER COLLECTION audit_stream SET RETENTION 5 s");
-
     rt.sweep_retention_tick(64);
-
     assert_eq!(
         rt.db().hypertables().show_chunks("ts_o1").len(),
         1,
         "expected expired hypertable chunk to drop in O(1)"
     );
-
     let stream_rows = exec(
         &rt,
         "SELECT payload FROM audit_stream ORDER BY created_at ASC",
@@ -690,7 +669,6 @@ fn layer2_ledger_immutability_guard_rejects_ttl_and_retention() {
         matches!(ret_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")),
         "unexpected SET RETENTION error: {ret_err:?}"
     );
-
     exec(&rt, "INSERT INTO ledger_guard (event) VALUES ('valid')");
     let rows = exec(&rt, "SELECT * FROM ledger_guard");
     assert_eq!(rows.result.records.len(), 2, "genesis + 1 valid block");
@@ -716,7 +694,6 @@ fn layer2_graph_node_ttl_expiry_cascades_both_outgoing_and_incoming_incident_edg
         &rt,
         "INSERT INTO dep_graph NODE (label, node_type) VALUES ('core_b', 'Service')",
     );
-
     exec(
         &rt,
         "INSERT INTO dep_graph EDGE (from, to, label) VALUES ('ephemeral', 'core_a', 'CALLS')",
@@ -866,7 +843,6 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
 
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("open runtime");
     let (supervisor, coordinator) = attach_two_node_coordinator(&rt, tokio_rt.handle().clone());
-
     let cp_log = FileControlPlaneLog::new(&cp_path);
     commit_catalog_events(
         &cp_log,
@@ -895,7 +871,6 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
         ],
     );
     coordinator.sync_from_control_log(&cp_log);
-
     let now = now_unix_ms();
     let past = now.saturating_sub(30_000);
     exec(&rt, "CREATE TABLE ttl_guarded (id INT, note TEXT)");
@@ -905,7 +880,6 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
             "INSERT INTO ttl_guarded (id, note) VALUES (1, 'mirror-row') WITH EXPIRES AT {past}"
         ),
     );
-
     exec(
         &rt,
         "CREATE HYPERTABLE ht_guarded TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'",
@@ -944,7 +918,6 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
         !coordinator.local_node_owns_entity("ttl_guarded", &sample_entity),
         "hot mirror must not claim entity ownership"
     );
-
     let mirror_swept = rt.sweep_individual_ttl_tick(64);
     assert_eq!(
         mirror_swept, 0,
@@ -967,7 +940,6 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
         2,
         "hot mirror must never locally drop expired hypertable chunks"
     );
-
     commit_catalog_events(
         &cp_log,
         2,
@@ -985,7 +957,6 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
     assert!(coordinator.local_node_owns_collection_range("ttl_guarded", None));
     assert!(coordinator.local_node_owns_entity("ttl_guarded", &sample_entity));
     assert!(coordinator.local_node_owns_collection_range("ht_guarded", None));
-
     let _ = rt.sweep_individual_ttl_tick(64);
     assert_eq!(
         visible_entity_count(&rt, "ttl_guarded"),
@@ -1007,14 +978,12 @@ fn layer2_cluster_range_owner_only_sweep_guard_skips_mirrors_and_runs_on_owner()
 fn layer3_approx_count_distinct_empty_nulls_group_by_and_high_cardinality() {
     let rt = rt();
     exec(&rt, "CREATE TABLE visits (region TEXT, user_id TEXT)");
-
     let empty = exec(
         &rt,
         "SELECT APPROX_COUNT_DISTINCT(user_id) AS uv FROM visits",
     );
     assert_eq!(empty.result.records.len(), 1);
     assert_eq!(int_col(&empty.result.records[0], "uv"), 0);
-
     for i in 0..200u64 {
         exec(
             &rt,
@@ -1046,7 +1015,6 @@ fn layer3_approx_count_distinct_empty_nulls_group_by_and_high_cardinality() {
             &format!("INSERT INTO visits (region, user_id) VALUES ('us', 'us-user-{i}')"),
         );
     }
-
     let grouped = exec(
         &rt,
         "SELECT region, APPROX_COUNT_DISTINCT(user_id) AS uv \
@@ -1066,7 +1034,6 @@ fn layer3_approx_count_distinct_empty_nulls_group_by_and_high_cardinality() {
         (1_730..=1_870).contains(&us_uv),
         "expected ~1800 distinct US users within HLL error bounds, got {us_uv}"
     );
-
     let global = exec(
         &rt,
         "SELECT APPROX_COUNT_DISTINCT(user_id) AS total_uv FROM visits",
@@ -1082,19 +1049,16 @@ fn layer3_approx_count_distinct_empty_nulls_group_by_and_high_cardinality() {
 fn layer3_approx_percentile_empty_nulls_group_by_skewed_and_quantile_bounds() {
     let rt = rt();
     exec(&rt, "CREATE TABLE latencies (tier TEXT, ms DOUBLE)");
-
     let empty = exec(
         &rt,
         "SELECT APPROX_PERCENTILE(ms, 0.95) AS p95 FROM latencies",
     );
     assert_eq!(empty.result.records.len(), 1);
     assert_eq!(empty.result.records[0].get("p95"), Some(&Value::Null));
-
     exec(
         &rt,
         "INSERT INTO latencies (tier, ms) VALUES ('null_only', NULL)",
     );
-
     for i in 1..=95u64 {
         exec(
             &rt,
@@ -1111,14 +1075,12 @@ fn layer3_approx_percentile_empty_nulls_group_by_skewed_and_quantile_bounds() {
         &rt,
         "INSERT INTO latencies (tier, ms) VALUES ('fast', NULL)",
     );
-
     for i in 1001..=1200u64 {
         exec(
             &rt,
             &format!("INSERT INTO latencies (tier, ms) VALUES ('slow', {i}.0)"),
         );
     }
-
     let grouped = exec(
         &rt,
         "SELECT tier, \
@@ -1128,7 +1090,6 @@ fn layer3_approx_percentile_empty_nulls_group_by_skewed_and_quantile_bounds() {
          FROM latencies GROUP BY tier ORDER BY tier ASC",
     );
     assert_eq!(grouped.result.records.len(), 3);
-
     let fast = &grouped.result.records[0];
     assert_eq!(text_col(fast, "tier"), "fast");
     let fast_p50 = float_col(fast, "p50");
@@ -1138,20 +1099,17 @@ fn layer3_approx_percentile_empty_nulls_group_by_skewed_and_quantile_bounds() {
         (480.0..=504.0).contains(&fast_p99),
         "fast p99 should reflect heavy tail spike, got {fast_p99}"
     );
-
     let null_only = &grouped.result.records[1];
     assert_eq!(text_col(null_only, "tier"), "null_only");
     assert_eq!(null_only.get("p50"), Some(&Value::Null));
     assert_eq!(null_only.get("p95"), Some(&Value::Null));
     assert_eq!(null_only.get("p99"), Some(&Value::Null));
-
     let slow = &grouped.result.records[2];
     assert_eq!(text_col(slow, "tier"), "slow");
     let slow_p50 = float_col(slow, "p50");
     let slow_p95 = float_col(slow, "p95");
     assert!((1090.0..=1110.0).contains(&slow_p50), "slow p50={slow_p50}");
     assert!((1180.0..=1200.0).contains(&slow_p95), "slow p95={slow_p95}");
-
     let bounds = exec(
         &rt,
         "SELECT APPROX_PERCENTILE(ms, 0.0) AS q0, \
@@ -1171,11 +1129,9 @@ fn layer3_approx_percentile_empty_nulls_group_by_skewed_and_quantile_bounds() {
 fn layer3_approx_top_k_heavy_hitters_ties_group_by_and_nulls() {
     let rt = rt();
     exec(&rt, "CREATE TABLE clicks (region TEXT, page TEXT)");
-
     let empty = exec(&rt, "SELECT APPROX_TOP_K(page, 3) AS top_pages FROM clicks");
     assert_eq!(empty.result.records.len(), 1);
     assert!(string_array_col(&empty.result.records[0], "top_pages").is_empty());
-
     for _ in 0..30 {
         exec(
             &rt,
@@ -1200,7 +1156,6 @@ fn layer3_approx_top_k_heavy_hitters_ties_group_by_and_nulls() {
             "INSERT INTO clicks (region, page) VALUES ('amer', NULL)",
         );
     }
-
     for page in ["/zeta", "/alpha", "/mid"] {
         for _ in 0..10 {
             exec(
@@ -1244,7 +1199,6 @@ fn layer3_composable_multi_tier_hll_and_tdigest_rollups_match_direct_raw_scan() 
         &rt,
         "CREATE TABLE daily_sketches (day TEXT, user_hll BLOB, lat_td BLOB)",
     );
-
     let buckets = [
         ("2026-12-18", 0, 0u64..150, 1u64),
         ("2026-12-18", 1, 75u64..225, 151u64),
@@ -1263,7 +1217,6 @@ fn layer3_composable_multi_tier_hll_and_tdigest_rollups_match_direct_raw_scan() 
             );
         }
     }
-
     let direct = exec(
         &rt,
         "SELECT APPROX_COUNT_DISTINCT(user_id) AS uv, \
@@ -1276,23 +1229,19 @@ fn layer3_composable_multi_tier_hll_and_tdigest_rollups_match_direct_raw_scan() 
     let direct_p50 = float_col(&direct.result.records[0], "p50");
     let direct_p95 = float_col(&direct.result.records[0], "p95");
     let direct_p99 = float_col(&direct.result.records[0], "p99");
-
     exec(
         &rt,
         "INSERT INTO hourly_sketches (day, hour, user_hll, lat_td) \
          SELECT day, hour, HLL_STATE(user_id), TDIGEST_STATE(latency_ms) \
          FROM raw_metrics GROUP BY day, hour",
     );
-
     exec(
         &rt,
         "INSERT INTO daily_sketches (day, user_hll, lat_td) \
          SELECT day, HLL_MERGE(user_hll), TDIGEST_MERGE(lat_td) \
          FROM hourly_sketches GROUP BY day",
     );
-
     exec(&rt, "DROP TABLE raw_metrics");
-
     let rolled = exec(
         &rt,
         "SELECT HLL_COUNT(HLL_MERGE(user_hll)) AS uv, \
@@ -1305,7 +1254,6 @@ fn layer3_composable_multi_tier_hll_and_tdigest_rollups_match_direct_raw_scan() 
     let rolled_p50 = float_col(&rolled.result.records[0], "p50");
     let rolled_p95 = float_col(&rolled.result.records[0], "p95");
     let rolled_p99 = float_col(&rolled.result.records[0], "p99");
-
     assert_eq!(
         rolled_uv, direct_uv,
         "multi-tier HLL rollup must exactly match direct raw HLL scan"
@@ -1335,7 +1283,6 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
     exec(&rt, "CREATE HLL uv_sketch PRECISION 12");
     exec(&rt, "CREATE SKETCH freq_sketch WIDTH 512 DEPTH 4");
     exec(&rt, "CREATE FILTER seen_filter CAPACITY 1024");
-
     exec(&rt, "HLL ADD uv_sketch 'u1' 'u2' 'u3' 'u1'");
     let hll_count = exec(&rt, "HLL COUNT uv_sketch");
     assert_eq!(uint_col(&hll_count.result.records[0], "count"), 3);
@@ -1351,7 +1298,6 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
     assert!(bool_col(&filter_hit.result.records[0], "exists"));
     let filter_miss = exec(&rt, "FILTER CHECK seen_filter 'tok-missing'");
     assert!(!bool_col(&filter_miss.result.records[0], "exists"));
-
     let sketches = exec(
         &rt,
         "SELECT name, kind, estimate, memory_bytes, parameters FROM red.sketches",
@@ -1390,7 +1336,6 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
     assert_eq!(*fe, 2);
     assert!(*fm > 0);
     assert!(fp.contains("capacity="), "unexpected filter params: {fp}");
-
     let sketch_names = ["uv_sketch", "freq_sketch", "seen_filter"];
     let user_colls = exec(
         &rt,
@@ -1411,7 +1356,6 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
             "sketch '{name}' leaked into SHOW COLLECTIONS"
         );
     }
-
     let after_config_keys: BTreeSet<String> = red_config_keys_matching(&rt, |_| true)
         .into_iter()
         .collect();
@@ -1432,7 +1376,6 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
         legacy_state_keys.is_empty(),
         "sketches must not write legacy probabilistic state keys to red.config: {legacy_state_keys:?}"
     );
-
     for sketch_name in sketch_names {
         let ins_err = rt
             .execute_query(&format!("INSERT INTO {sketch_name} (a) VALUES ('x')"))
@@ -1458,7 +1401,6 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
             "unexpected DELETE error for {sketch_name}: {del_err:?}"
         );
     }
-
     exec(&rt, "DROP HLL uv_sketch");
     exec(&rt, "DROP SKETCH freq_sketch");
     exec(&rt, "DROP FILTER seen_filter");
@@ -1481,16 +1423,13 @@ fn layer4_red_sketches_survive_persistent_checkpoint_and_reopen() {
             .expect("open persistent runtime");
         exec(&rt, "CREATE HLL durable_hll PRECISION 14");
         exec(&rt, "HLL ADD durable_hll 'alpha' 'beta' 'gamma' 'delta'");
-
         exec(&rt, "CREATE SKETCH durable_cms WIDTH 256 DEPTH 4");
         exec(&rt, "SKETCH ADD durable_cms 'event:purchase' 11");
-
         exec(&rt, "CREATE FILTER durable_cf CAPACITY 512");
         exec(&rt, "FILTER ADD durable_cf 'key-99'");
 
         rt.checkpoint().expect("checkpoint sketches");
     }
-
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
         .expect("reopen persistent runtime");
 
@@ -1517,7 +1456,6 @@ fn layer4_red_sketches_survive_persistent_checkpoint_and_reopen() {
     assert_eq!(rows.get("durable_hll"), Some(&("hll".to_string(), 4)));
     assert_eq!(rows.get("durable_cms"), Some(&("sketch".to_string(), 11)));
     assert_eq!(rows.get("durable_cf"), Some(&("filter".to_string(), 1)));
-
     let user_colls = exec(
         &reopened,
         "SELECT name FROM red.collections WHERE internal = false",

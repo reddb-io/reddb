@@ -58,7 +58,6 @@ fn within_filters_queue_messages() {
         reddb_types::Value::UnsignedInteger(1),
         "globex should see 1 message"
     );
-
     let unbound = rt.execute_query("QUEUE LEN jobs").unwrap();
     let n = unbound
         .result

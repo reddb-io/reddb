@@ -193,17 +193,14 @@ fn issue_557_retrieval_surfaces_vectors_bucket() {
 fn issue_557_deterministic_count_routes_to_sql_engine() {
     let rt = open_rt();
     seed_multi_model(&rt);
-
     let result = rt
         .execute_query("SELECT COUNT(*) AS count FROM incidents")
         .expect("COUNT(*) must execute on the SQL engine");
-
     assert_eq!(
         result.engine, "runtime-table",
         "deterministic aggregate must land on the runtime-table engine, got {:?}",
         result.engine
     );
-
     let record = result
         .result
         .records
@@ -232,13 +229,11 @@ fn issue_557_deterministic_sum_routes_to_sql_engine() {
     let result = rt
         .execute_query("SELECT SUM(amount) AS total FROM orders")
         .expect("SUM must execute on the SQL engine");
-
     assert_eq!(
         result.engine, "runtime-table",
         "SUM must route to runtime-table, got {:?}",
         result.engine
     );
-
     let record = result
         .result
         .records
@@ -257,7 +252,6 @@ fn issue_557_deterministic_sum_routes_to_sql_engine() {
 fn issue_557_engine_marker_distinguishes_sql_from_ai_paths() {
     let rt = open_rt();
     seed_multi_model(&rt);
-
     let sql_result = rt
         .execute_query("SELECT COUNT(*) AS count FROM incidents")
         .expect("SQL count");

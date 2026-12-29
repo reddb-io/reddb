@@ -558,7 +558,6 @@ mod b164_tests {
         let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
         let login = |name: &str| auth.authenticate(name, "pw").expect("login").token;
         let (root, limited) = (login("root"), login("limited"));
-
         for (method, path) in [
             ("GET", "/collections"),
             ("GET", "/catalog"),
@@ -590,7 +589,6 @@ mod b164_tests {
             assert_eq!(status, 200, "{path}: {body}");
             assert!(!body.contains("b164_hidden"), "{path}: {body}");
         }
-
         for path in [
             "/physical/metadata",
             "/physical/native-state",
@@ -599,7 +597,6 @@ mod b164_tests {
             assert_eq!(call(&server, Some(&limited), "GET", path).0, 403, "{path}");
             assert_ne!(call(&server, Some(&root), "GET", path).0, 403, "{path}");
         }
-
         let (healthy, admin_body) = call(&server, Some(&root), "GET", "/health");
         assert!(admin_body.contains("b164_"), "{admin_body}");
         for path in ["/health", "/ready", "/ready/serverless"] {

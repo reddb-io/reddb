@@ -182,7 +182,6 @@ impl Lock {
             }
             return false;
         }
-
         self.holders.values().all(|m| mode.is_compatible(m))
     }
 
@@ -246,9 +245,7 @@ impl Lock {
 
     fn process_waiters(&mut self) -> Vec<TxnId> {
         let mut granted = Vec::new();
-
         self.waiters.retain(|w| !w.is_timed_out());
-
         let mut i = 0;
         while i < self.waiters.len() {
             if self.is_ready(i, &self.waiters[i]) {
@@ -388,7 +385,6 @@ impl LockManager {
 
     fn acquire_request(&self, resource: &[u8], mut request: LockWaiter) -> LockResult {
         let (txn_id, mode, timeout) = (request.txn_id, request.mode, request.timeout);
-
         let is_non_intent = !is_intent_only_mode(mode);
         let _pending_non_intent = if is_non_intent {
             self.non_intent_pending.fetch_add(1, Ordering::AcqRel);
@@ -404,14 +400,12 @@ impl LockManager {
         } else {
             None
         };
-
         {
             let mut stats = write_unpoisoned(&self.stats);
             stats.requests += 1;
         }
 
         let resource_key = resource.to_vec();
-
         {
             let txn_locks = read_unpoisoned(&self.txn_locks);
             if let Some(locks) = txn_locks.get(&txn_id) {
@@ -420,7 +414,6 @@ impl LockManager {
                 }
             }
         }
-
         {
             let mut locks = write_unpoisoned(&self.locks);
             let lock = locks
@@ -434,7 +427,6 @@ impl LockManager {
                 if is_non_intent && previous_mode.is_none_or(is_intent_only_mode) {
                     self.non_intent_held.fetch_add(1, Ordering::AcqRel);
                 }
-
                 let mut txn_locks = write_unpoisoned(&self.txn_locks);
                 txn_locks.entry(txn_id).or_default().insert(resource_key);
 
@@ -448,7 +440,6 @@ impl LockManager {
                     LockResult::Granted
                 };
             }
-
             let waiting_for = lock.blockers(lock.waiters.len(), &request);
 
             if self.config.deadlock_detection {
@@ -467,7 +458,6 @@ impl LockManager {
 
                 *write_unpoisoned(&self.wait_graph) = wait_graph;
             }
-
             if let Some(lock) = locks.get_mut(&resource_key) {
                 request.start_time = Instant::now();
                 lock.add_waiter(request);
@@ -477,19 +467,16 @@ impl LockManager {
             stats.waited += 1;
             stats.waiting += 1;
         }
-
         let start = Instant::now();
         loop {
             let guard = mutex_unpoisoned(&self.waiter_mutex);
             let (_guard, _wait_result) =
                 wait_timeout_unpoisoned(&self.waiter_cv, guard, Duration::from_millis(10));
-
             if mode == LockMode::IntentShared {
                 if let Some(lock) = write_unpoisoned(&self.locks).get_mut(&resource_key) {
                     self.grant_waiters(lock);
                 }
             }
-
             let holders: Option<HashSet<TxnId>> = {
                 let locks = read_unpoisoned(&self.locks);
                 if let Some(lock) = locks.get(&resource_key) {
@@ -529,10 +516,8 @@ impl LockManager {
 
                 *write_unpoisoned(&self.wait_graph) = wait_graph;
             }
-
             if start.elapsed() > timeout {
                 let granted = self.stop_waiting(txn_id, &resource_key, mode);
-
                 if self.config.deadlock_detection {
                     let mut wait_graph = write_unpoisoned(&self.wait_graph);
                     wait_graph.remove(&txn_id);
@@ -580,7 +565,6 @@ impl LockManager {
         if granted.is_empty() {
             return;
         }
-
         if self.config.deadlock_detection {
             let mut wait_graph = write_unpoisoned(&self.wait_graph);
             for txn in &granted {
@@ -607,7 +591,6 @@ impl LockManager {
                     }
 
                     self.grant_waiters(lock);
-
                     if lock.holders.is_empty() && lock.waiters.is_empty() {
                         locks.remove(&resource_key);
                     }
@@ -636,12 +619,10 @@ impl LockManager {
         for resource in resources {
             self.release(txn_id, &resource);
         }
-
         {
             let mut txn_locks = write_unpoisoned(&self.txn_locks);
             txn_locks.remove(&txn_id);
         }
-
         if self.config.deadlock_detection {
             let mut wait_graph = write_unpoisoned(&self.wait_graph);
             wait_graph.remove(&txn_id);
@@ -768,13 +749,10 @@ mod tests {
     #[test]
     fn test_lock_acquire_release() {
         let lm = LockManager::with_defaults();
-
         let result = lm.acquire(1, b"resource1", LockMode::Shared);
         assert_eq!(result, LockResult::Granted);
-
         let result = lm.acquire(2, b"resource1", LockMode::Shared);
         assert_eq!(result, LockResult::Granted);
-
         assert!(lm.release(1, b"resource1"));
         assert!(lm.release(2, b"resource1"));
     }
@@ -782,12 +760,9 @@ mod tests {
     #[test]
     fn test_exclusive_lock() {
         let lm = LockManager::with_defaults();
-
         let result = lm.acquire(1, b"resource1", LockMode::Exclusive);
         assert_eq!(result, LockResult::Granted);
-
         assert_eq!(lm.holds_lock(1, b"resource1"), Some(LockMode::Exclusive));
-
         lm.release_all(1);
         assert_eq!(lm.holds_lock(1, b"resource1"), None);
     }
@@ -795,11 +770,9 @@ mod tests {
     #[test]
     fn test_release_all() {
         let lm = LockManager::with_defaults();
-
         lm.acquire(1, b"r1", LockMode::Shared);
         lm.acquire(1, b"r2", LockMode::Exclusive);
         lm.acquire(1, b"r3", LockMode::Shared);
-
         let count = lm.release_all(1);
         assert_eq!(count, 3);
     }
@@ -837,7 +810,6 @@ mod tests {
     #[test]
     fn test_get_locks() {
         let lm = LockManager::with_defaults();
-
         lm.acquire(1, b"r1", LockMode::Shared);
         lm.acquire(1, b"r2", LockMode::Exclusive);
 

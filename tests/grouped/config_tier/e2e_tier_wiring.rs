@@ -68,7 +68,6 @@ fn performance_tier_routes_logs_to_file() {
     let slow_path = slow.file_path().expect("performance slow -> file");
     assert!(audit_path.ends_with("logs/audit.log"));
     assert!(slow_path.ends_with("logs/slow.log"));
-
     let logs_dir = audit_path.parent().unwrap();
     assert!(logs_dir.exists(), "logs dir {} created", logs_dir.display());
 }

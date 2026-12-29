@@ -743,12 +743,10 @@ mod tests {
         );
         assert!(plan.evidence.recovery_quorum_satisfied);
         assert_eq!(plan.evidence.highest_discovered_lsn, 42);
-
         let plan_b = plan_manual_strict_recovery(10, 3, &spec, None, Some("b1"), &client)
             .expect("invariant: promoting b1 succeeds");
         assert_eq!(plan_b.tail_copy_needed, None);
         assert_eq!(plan_b.epoch_seal.successor_node_id, "b1");
-
         client.insert_ok(probe(
             "b1",
             "region-b",
@@ -831,7 +829,6 @@ mod tests {
                 }
             );
         }
-
         let mut spec_with_witness = three_region_spec();
         spec_with_witness
             .remote_replicas
@@ -852,7 +849,6 @@ mod tests {
     #[test]
     fn conflicting_tail_hash_gap_and_epoch_mismatch_fail_closed() {
         let spec = three_region_spec();
-
         let mut conflict_client = MockProbeClient::new();
         let mut b_probe = probe(
             "b1",
@@ -887,7 +883,6 @@ mod tests {
                 hash_b: c_probe.tail_hash_blake3,
             })
         );
-
         let mut gap_client = MockProbeClient::new();
         let mut gapped = probe(
             "b1",
@@ -916,7 +911,6 @@ mod tests {
                 durable_lsn: 42,
             })
         );
-
         let mut epoch_client = MockProbeClient::new();
         epoch_client.insert_ok(probe(
             "b1",
@@ -964,7 +958,6 @@ mod tests {
             remote_write_regions_min: 1,
             remote_recovery_quorum_min: 2,
         };
-
         let mut partial = MockProbeClient::new();
         partial.insert_ok(probe(
             "b1",
@@ -993,7 +986,6 @@ mod tests {
                 missing_nodes: vec!["d1".to_owned()],
             })
         );
-
         partial.insert_ok(probe(
             "d1",
             "region-d",
@@ -1246,7 +1238,6 @@ mod tests {
         assert_eq!(spec.validate(), Ok(()));
 
         let mut sim = SimCluster::new_three_region_with_witness();
-
         let d1 = sim.replicate_and_evaluate(
             &spec,
             "op-1",
@@ -1259,7 +1250,6 @@ mod tests {
         for target in ["a1", "a2", "a3", "b1", "c1"] {
             sim.node_mut(target).known_committed_lsn = 1;
         }
-
         let d2 = sim.replicate_and_evaluate(
             &spec,
             "op-2",
@@ -1269,7 +1259,6 @@ mod tests {
             &[],
         );
         assert_eq!(d2, WriteDurabilityDecision::ConfirmedStrict);
-
         let d3 = sim.replicate_and_evaluate(
             &spec,
             "op-3",
@@ -1279,11 +1268,9 @@ mod tests {
             &[("b1", "WAN cut"), ("c1", "WAN cut")],
         );
         assert!(matches!(d3, WriteDurabilityDecision::Impossible { .. }));
-
         for dead in ["a1", "a2", "a3"] {
             sim.node_mut(dead).alive = false;
         }
-
         sim.node_mut("b1").reachable_for_recovery = false;
         assert_eq!(
             plan_manual_strict_recovery(1, 1, &spec, None, Some("c1"), &sim),
@@ -1293,7 +1280,6 @@ mod tests {
                 missing_nodes: vec!["b1".to_owned()],
             })
         );
-
         sim.node_mut("b1").reachable_for_recovery = true;
         let plan = plan_manual_strict_recovery(1, 1, &spec, None, Some("c1"), &sim)
             .expect("invariant: manual recovery succeeds across intersecting quorum");
@@ -1311,14 +1297,12 @@ mod tests {
                 through_lsn: 2,
             })
         );
-
         sim.apply_tail_copy_and_seal(&plan);
         let successor = sim.node("c1");
         assert_eq!(
             successor.tail_hash(),
             plan.epoch_seal.sealed_tail_hash_blake3
         );
-
         let op1_id = OperationId::new("op-1", 10_000).expect("invariant: valid op-1");
         let op1_fp = compute_request_fingerprint("ledger", 1, b"credit:+100");
         assert!(matches!(

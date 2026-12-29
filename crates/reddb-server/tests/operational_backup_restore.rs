@@ -678,7 +678,6 @@ fn an_empty_folder_gets_the_newest_state() {
         assert_eq!(orders("after-second-checkpoint"), Ok(4), "{kind}");
         drop(server);
         let newest_copy = std::fs::read(&last_copy).expect("last copy");
-
         let other = folder("other-remote");
         let options = backup_options(&folder("other"), &other, replication.clone());
         let server = RedDBRuntime::with_options(options).expect("other server");

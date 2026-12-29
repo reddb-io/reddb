@@ -271,7 +271,6 @@ fn set_private(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     static CLAIMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn names(dir: &Path) -> Vec<String> {

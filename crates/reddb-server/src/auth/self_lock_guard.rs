@@ -406,7 +406,6 @@ mod tests {
                 .authenticate_in_tenant(None, PLATFORM_OWNER_USERNAME, "")
                 .expect_err("synthetic principal must not authenticate");
             assert!(matches!(err, AuthError::InvalidCredentials));
-
             store.apply_policy_break_glass(124_000).expect("idempotent");
             assert!(store.get_policy(PLATFORM_OWNER_UNLOCK_POLICY_ID).is_some());
         }
@@ -422,7 +421,6 @@ mod tests {
                     PLATFORM_OWNER_UNLOCK_POLICY_ID,
                 )
                 .expect("detach");
-
             store.apply_policy_break_glass(200).expect("rebind");
             let effective = store.effective_policies(&owner);
             assert!(
@@ -452,7 +450,6 @@ mod tests {
                     "resources": ["*"]
                 }]
             }"#;
-
             let diags = lint(raw);
             let lint_msg = diags
                 .iter()
@@ -460,7 +457,6 @@ mod tests {
                 .expect("linter must flag SelfLockRisk")
                 .message
                 .clone();
-
             let store = fresh_store();
             store.create_user("alice", "p", Role::Admin).unwrap();
             let alice = UserId::platform("alice");
@@ -474,7 +470,6 @@ mod tests {
                 &alice,
             )
             .expect_err("attach must refuse");
-
             let attach_msg = match err {
                 crate::auth::AuthError::Forbidden(s) => s,
                 other => panic!("expected Forbidden, got {other:?}"),

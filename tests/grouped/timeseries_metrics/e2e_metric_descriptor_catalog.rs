@@ -40,7 +40,6 @@ fn create_metric_descriptor_persists_and_reads_from_catalog() {
     assert_eq!(text(row, "path"), "infra.database.cpu.usage");
     assert_eq!(text(row, "kind"), "gauge");
     assert_eq!(text(row, "role"), "operational");
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,
@@ -80,7 +79,6 @@ fn alter_metric_descriptor_updates_role_and_persists() {
     assert_eq!(text(row, "path"), "infra.api.latency");
     assert_eq!(text(row, "kind"), "histogram");
     assert_eq!(text(row, "role"), "sli");
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,
@@ -96,7 +94,6 @@ fn alter_metric_descriptor_rejects_immutable_kind() {
         &rt,
         "CREATE METRIC infra.db.qps TYPE counter ROLE operational",
     );
-
     let err = rt
         .execute_query("ALTER METRIC infra.db.qps SET KIND gauge")
         .expect_err("kind change should fail")
@@ -109,7 +106,6 @@ fn alter_metric_descriptor_rejects_immutable_kind() {
         err.contains("gauge"),
         "expected error to surface the attempted value, got {err}"
     );
-
     let err = rt
         .execute_query("ALTER METRIC infra.db.qps SET TYPE gauge")
         .expect_err("type change should fail")
@@ -118,7 +114,6 @@ fn alter_metric_descriptor_rejects_immutable_kind() {
         err.contains("'kind' cannot be changed"),
         "expected SET TYPE to map onto the kind immutability rule, got {err}"
     );
-
     let row_count = exec(
         &rt,
         "SELECT kind FROM red.analytics.metrics WHERE path = 'infra.db.qps'",
@@ -133,7 +128,6 @@ fn alter_metric_descriptor_rejects_path_rename() {
         &rt,
         "CREATE METRIC infra.cache.hit_rate TYPE ratio ROLE kpi",
     );
-
     let err = rt
         .execute_query("ALTER METRIC infra.cache.hit_rate SET PATH infra.cache.hits")
         .expect_err("path rename should fail")

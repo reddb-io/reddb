@@ -28,9 +28,7 @@ impl SchemaParser {
                 short_map.insert(ch, schema);
             }
         }
-
         let all_longs: Vec<&str> = self.flags.iter().map(|f| f.long.as_str()).collect();
-
         let mut flags: HashMap<String, FlagValue> = HashMap::new();
         for schema in &self.flags {
             if let Some(ref default) = schema.default {
@@ -217,7 +215,6 @@ impl SchemaParser {
                 }
             }
         }
-
         for schema in &self.flags {
             if schema.required && !flags.contains_key(&schema.long) {
                 errors.push(ParseError::MissingRequired {
@@ -225,7 +222,6 @@ impl SchemaParser {
                 });
             }
         }
-
         for schema in &self.flags {
             if let Some(ref choices) = schema.choices {
                 if let Some(val) = flags.get(&schema.long) {

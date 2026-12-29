@@ -694,7 +694,6 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
         .write(true)
         .open(&probe_path)
         .ok()?;
-
     let page = [0xA5u8; 4096];
     for _ in 0..4 {
         file.write_all(&page).ok()?;

@@ -31,7 +31,6 @@ pub(crate) fn grant_to_iam_policy(
             None => format!("function:{name}"),
         },
     };
-
     let action_patterns: Vec<ActionPattern> = if actions.contains(&Action::All) {
         vec![ActionPattern::Wildcard]
     } else {
@@ -44,7 +43,6 @@ pub(crate) fn grant_to_iam_policy(
     if action_patterns.is_empty() {
         return None;
     }
-
     let resource_patterns = if resource_str == "*" {
         vec![ResourcePattern::Wildcard]
     } else if resource_str.contains('*') {

@@ -201,7 +201,6 @@ fn prometheus_remote_write_retries_original_replica_commit() {
             .len(),
         1
     );
-
     let (status, error) = send(&primary, "org_b");
     assert_eq!(status, 504, "{error}");
     assert!(error.contains("commit_uncertain"), "{error}");
@@ -209,7 +208,6 @@ fn prometheus_remote_write_retries_original_replica_commit() {
     assert!(second_lsn > original_lsn);
     primary.checkpoint().expect("checkpoint primary");
     drop(primary);
-
     let primary = open_primary();
     let head = primary.primary_logical_head_lsn();
     let replica_path = support::temp_db_file("metrics-ack-replica");

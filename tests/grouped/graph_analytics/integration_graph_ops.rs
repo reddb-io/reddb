@@ -68,7 +68,6 @@ fn test_graph_neighborhood() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "neighborhood_net";
-
     let center = make_node(&entity, col, "center");
     let mut spokes = Vec::new();
     for i in 0..5 {
@@ -86,7 +85,6 @@ fn test_graph_neighborhood() {
             projection: None,
         })
         .expect("neighborhood should succeed");
-
     let neighbor_count = result
         .nodes
         .iter()
@@ -107,7 +105,6 @@ fn test_graph_traversal_bfs() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "traversal_chain";
-
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -127,13 +124,11 @@ fn test_graph_traversal_bfs() {
             projection: None,
         })
         .expect("BFS traversal should succeed");
-
     let visited_ids: Vec<String> = result.visits.iter().map(|v| v.node.id.clone()).collect();
     assert!(
         visited_ids.len() >= 3,
         "BFS should visit at least B, C, D; got {visited_ids:?}"
     );
-
     let depths: Vec<usize> = result.visits.iter().map(|v| v.depth).collect();
     for window in depths.windows(2) {
         assert!(
@@ -150,7 +145,6 @@ fn test_graph_shortest_path() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "shortest_path_net";
-
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -191,7 +185,6 @@ fn test_graph_shortest_path_astar() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "shortest_path_astar_net";
-
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -229,7 +222,6 @@ fn test_graph_shortest_path_bellman_ford_negative_edges() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "shortest_path_bellman_ford_net";
-
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -272,12 +264,10 @@ fn test_graph_components() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "components_net";
-
     let x1 = make_node(&entity, col, "X1");
     let x2 = make_node(&entity, col, "X2");
     make_edge(&entity, col, "connects_to", &x1, &x2, 1.0);
     make_edge(&entity, col, "connects_to", &x2, &x1, 1.0);
-
     let y1 = make_node(&entity, col, "Y1");
     let y2 = make_node(&entity, col, "Y2");
     let y3 = make_node(&entity, col, "Y3");
@@ -293,7 +283,6 @@ fn test_graph_components() {
             projection: None,
         })
         .expect("components detection should succeed");
-
     assert!(
         result.count >= 2,
         "should detect at least 2 components, got {}",
@@ -308,7 +297,6 @@ fn test_graph_centrality() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "centrality_star";
-
     let hub = make_node(&entity, col, "hub");
     for i in 0..5 {
         let spoke = make_node(&entity, col, &format!("spoke_{i}"));
@@ -326,7 +314,6 @@ fn test_graph_centrality() {
             projection: None,
         })
         .expect("degree centrality should succeed");
-
     if !result.degree_scores.is_empty() {
         let top = &result.degree_scores[0];
         assert_eq!(
@@ -358,7 +345,6 @@ fn test_graph_community() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "community_net";
-
     let a1 = make_node(&entity, col, "a1");
     let a2 = make_node(&entity, col, "a2");
     let a3 = make_node(&entity, col, "a3");
@@ -368,7 +354,6 @@ fn test_graph_community() {
     make_edge(&entity, col, "connects_to", &a3, &a2, 1.0);
     make_edge(&entity, col, "connects_to", &a1, &a3, 1.0);
     make_edge(&entity, col, "connects_to", &a3, &a1, 1.0);
-
     let b1 = make_node(&entity, col, "b1");
     let b2 = make_node(&entity, col, "b2");
     let b3 = make_node(&entity, col, "b3");
@@ -378,7 +363,6 @@ fn test_graph_community() {
     make_edge(&entity, col, "connects_to", &b3, &b2, 1.0);
     make_edge(&entity, col, "connects_to", &b1, &b3, 1.0);
     make_edge(&entity, col, "connects_to", &b3, &b1, 1.0);
-
     make_edge(&entity, col, "connects_to", &a3, &b1, 0.1);
 
     let result = graph
@@ -390,7 +374,6 @@ fn test_graph_community() {
             projection: None,
         })
         .expect("community detection should succeed");
-
     assert!(
         result.count >= 1,
         "should detect at least 1 community, got {}",
@@ -405,7 +388,6 @@ fn test_graph_cycles() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "cycle_net";
-
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -421,7 +403,6 @@ fn test_graph_cycles() {
             projection: None,
         })
         .expect("cycle detection should succeed");
-
     assert!(
         !result.cycles.is_empty(),
         "should detect at least one cycle in A->B->C->A"
@@ -435,7 +416,6 @@ fn test_graph_properties() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "properties_net";
-
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -477,7 +457,6 @@ fn test_graph_clustering_coefficient() {
     let graph = GraphUseCases::new(&rt);
 
     let col = "clustering_net";
-
     let a = make_node(&entity, col, "A");
     let b = make_node(&entity, col, "B");
     let c = make_node(&entity, col, "C");
@@ -496,7 +475,6 @@ fn test_graph_clustering_coefficient() {
             projection: None,
         })
         .expect("clustering coefficient should succeed");
-
     assert!(
         result.global >= 0.0,
         "global clustering coefficient should be non-negative, got {}",
@@ -515,7 +493,6 @@ fn test_catalog_collections() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let catalog = &rt;
-
     for name in &["cat_alpha", "cat_beta", "cat_gamma"] {
         entity
             .create_row(CreateRowInput {
@@ -542,7 +519,6 @@ fn test_catalog_stats() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let catalog = &rt;
-
     for i in 0..5 {
         entity
             .create_row(CreateRowInput {
@@ -572,14 +548,12 @@ fn test_catalog_stats() {
 fn test_health_report() {
     let rt = rt();
     let native = NativeUseCases::new(&rt);
-
     let report = native.health();
     assert!(
         report.is_healthy() || matches!(report.state, HealthState::Degraded),
         "fresh runtime should be healthy or degraded, got {:?}",
         report.state
     );
-
     let entity = EntityUseCases::new(&rt);
     for i in 0..10 {
         entity
@@ -617,11 +591,9 @@ fn test_index_lifecycle() {
     let ready = ArtifactState::Ready;
     assert!(ready.is_queryable(), "Ready should be queryable");
     assert!(!ready.can_rebuild(), "Ready should not need rebuild");
-
     assert_eq!(ArtifactState::Declared.to_string(), "declared");
     assert_eq!(ArtifactState::Building.to_string(), "building");
     assert_eq!(ArtifactState::Ready.to_string(), "ready");
-
     assert_eq!(
         ArtifactState::from_build_state("ready", true),
         ArtifactState::Ready
@@ -638,7 +610,6 @@ fn test_index_lifecycle() {
         ArtifactState::from_build_state("failed", true),
         ArtifactState::Failed
     );
-
     assert!(
         ArtifactState::Failed.can_rebuild(),
         "Failed state should allow rebuild"
@@ -650,7 +621,6 @@ fn test_checkpoint() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let native = NativeUseCases::new(&rt);
-
     for i in 0..10 {
         entity
             .create_row(CreateRowInput {
@@ -662,7 +632,6 @@ fn test_checkpoint() {
             })
             .unwrap();
     }
-
     let result = native.checkpoint();
     assert!(
         result.is_ok(),
@@ -676,7 +645,6 @@ fn test_multiple_collections() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     let collections: Vec<String> = (0..5).map(|i| format!("isolation_col_{i}")).collect();
     for (idx, col) in collections.iter().enumerate() {
         for j in 0..3 {
@@ -694,7 +662,6 @@ fn test_multiple_collections() {
                 .unwrap();
         }
     }
-
     for col in &collections {
         let result = query
             .execute(ExecuteQueryInput {
@@ -738,7 +705,6 @@ fn test_large_batch_insert() {
         "should have at least 500 entities after batch insert, got {}",
         stats.store.total_entities
     );
-
     let query = &rt;
     let result = query
         .execute(ExecuteQueryInput {
@@ -760,7 +726,6 @@ fn test_concurrent_read_after_write() {
     let query = &rt;
 
     let col = "raw_consistency";
-
     for i in 0..20 {
         entity
             .create_row(CreateRowInput {
@@ -771,7 +736,6 @@ fn test_concurrent_read_after_write() {
                 vector_links: vec![],
             })
             .unwrap();
-
         let result = query
             .execute(ExecuteQueryInput {
                 query: format!("SELECT * FROM {col}"),

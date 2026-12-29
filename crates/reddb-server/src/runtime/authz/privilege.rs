@@ -188,7 +188,6 @@ pub(in crate::runtime) fn collect_nested_reads(
             SelectItem::Wildcard => None,
         }
     }
-
     match expr {
         QueryExpr::Table(TableQuery {
             source,
@@ -1800,7 +1799,6 @@ impl RedDBRuntime {
         use reddb_rql::ast::{
             ConfigCommand, KvCommand, ProbabilisticCommand, QueryExpr, TreeCommand,
         };
-
         let auth_store = self.inner.auth_store.read().clone();
         let identity = current_auth_identity();
         let table_refs = super::super::impl_core_result_cache_scopes::collect_table_refs(expr);
@@ -1937,7 +1935,6 @@ impl RedDBRuntime {
             user.username == principal_id.username
                 && user.tenant.as_deref().or(tenant.as_deref()) == principal_id.tenant.as_deref()
         };
-
         let (action, resource) = match expr {
             QueryExpr::Function(command) => {
                 use reddb_rql::stored_function::FunctionCommand;
@@ -3076,7 +3073,6 @@ impl RedDBRuntime {
             | QueryExpr::CopyFrom { .. }
             | QueryExpr::VcsCommand { .. } => return Ok(()),
         };
-
         let mut nested_tables = Vec::new();
         collect_nested_read_tables(expr, &mut nested_tables);
         for table in nested_tables {
@@ -3109,7 +3105,6 @@ impl RedDBRuntime {
                     .map_err(|e| e.to_string())?;
             }
         }
-
         if matches!(expr, QueryExpr::Table(t) if t.table.starts_with("__subq_")) {
             return Ok(());
         }
@@ -3235,7 +3230,6 @@ impl RedDBRuntime {
         if columns.is_empty() {
             return Ok(());
         }
-
         let whole = columns.take("*");
         self.check_denied_columns(&table.table, table.alias.as_deref(), &columns, false, &[])
             .map_err(gate_reason)?;
@@ -3345,7 +3339,6 @@ impl RedDBRuntime {
                 ))
             };
         }
-
         if resource_kind == "policy"
             && matches!(
                 action,
@@ -3889,7 +3882,6 @@ impl RedDBRuntime {
             crate::auth::Role::Write,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_ddl_object_privilege(
         &self,
@@ -4110,7 +4102,6 @@ mod b155_tests {
     use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
 
     const CANARY: &str = "B155_PRIVATE_CANARY";
-
     const VALUE_READS: &[&str] = &[
         "KV GET b155_kv.token",
         "LIST KV b155_kv",
@@ -4123,7 +4114,6 @@ mod b155_tests {
         "SELECT * FROM b155_kv",
         "SELECT * FROM b155_cfg",
     ];
-
     const GATED: &[&str] = &[
         "KV GET b155_kv.token",
         "LIST KV b155_kv",
@@ -4271,7 +4261,6 @@ mod b155_tests {
         assert_refused(&runtime, None, "deny_collection");
         assert_refused(&runtime, None, "no_policy");
         assert_refused(&runtime, Some("acme"), "outsider");
-
         for statement in GATED.iter().filter(|s| !s.starts_with("DROP ")) {
             let seen = run(&runtime, None, "deny_table", statement);
             assert!(seen.is_err(), "deny_table: {statement}: {seen:?}");
@@ -4280,7 +4269,6 @@ mod b155_tests {
             let seen = run(&runtime, None, "deny_table", statement).unwrap_or_default();
             assert!(!seen.contains(CANARY), "deny_table: {statement}: {seen}");
         }
-
         for (user, reads) in [
             ("table_reader", &VALUE_READS[..7]),
             ("collection_reader", &VALUE_READS[..7]),
@@ -4303,7 +4291,6 @@ mod b155_tests {
         }
         let seen = run(&runtime, None, "config_reader", "KV GET b155_kv.token");
         assert!(seen.is_err(), "config_reader: {seen:?}");
-
         for statement in ["HLL COUNT b155_hll", "KV PUT b155_kv.counter = 1"]
             .iter()
             .chain(GATED.iter().filter(|s| !s.starts_with("KV CAS")))
@@ -4556,7 +4543,6 @@ mod b155_tests {
         let stored = |key: &str| {
             run(&runtime, None, "changer", &format!("KV GET b339_kv.{key}")).expect("read")
         };
-
         let refused = calls("adder", "old");
         for result in &refused {
             let error = result.as_ref().expect_err("adder");
@@ -4576,7 +4562,6 @@ mod b155_tests {
             assert!(error.contains("action=`update`"), "{statement}: {error}");
         }
         assert!(stored("hits").contains("700001") && stored("old").contains("first"));
-
         let error = run(
             &runtime,
             None,
@@ -4599,7 +4584,6 @@ mod b155_tests {
         .expect_err("keeper: tags")
         .to_string();
         assert!(error.contains("action=`delete`"), "{error}");
-
         for user in ["reader", "nobody"] {
             let put = |key: &str| {
                 let statement = format!("KV PUT b339_kv.{key} = 'second' IF NOT EXISTS");
@@ -4608,7 +4592,6 @@ mod b155_tests {
             assert!(put("old").contains("action=`insert`"), "{}", put("old"));
             assert_eq!(put("old"), put("new"), "{user}");
         }
-
         for key in ["old", "new"] {
             let statement = format!("KV PUT b339_kv.{key} = 'added' IF NOT EXISTS");
             run(&runtime, None, "adder", &statement).expect(&statement);
@@ -4638,7 +4621,6 @@ mod b155_tests {
             auth.create_user(user, "pw", Role::Write).expect("user");
         }
         runtime.set_auth_store(Arc::clone(&auth));
-
         let seen = run(&runtime, None, "stranger", "KV GET b155_kv.token").expect("role read");
         assert!(seen.contains(CANARY), "{seen}");
 
@@ -4842,13 +4824,11 @@ mod b163_tests {
             assert!(seen.contains(marker), "full: {read}: {seen}");
         }
         assert_eq!(node_count(&runtime, "full"), Ok(3));
-
         let seen = run(None, "graph_only", || {
             runtime.execute_query("MATCH (n) RETURN n")
         })
         .expect("graph privilege");
         assert!(format!("{:?}", seen.result).contains(HIDDEN));
-
         for user in ["deny_collection", "deny_table", "deny_graph"] {
             for (read, seen) in reads(&runtime, None, user, &pair) {
                 let seen = seen.unwrap_or_else(|error| error.replace(HIDDEN, ""));
@@ -4859,7 +4839,6 @@ mod b163_tests {
             assert!(format!("{:?}", seen.result).contains(OPEN), "{user}");
             assert_eq!(node_count(&runtime, user), Ok(1), "{user}");
         }
-
         for (tenant, user) in [
             (None, "deny_verbs"),
             (None, "no_policy"),
@@ -4884,7 +4863,6 @@ mod b186_tests {
     use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
     use crate::runtime::RedDBRuntime;
     use std::sync::Arc;
-
     const COLLECTIONS: [(&str, &str); 8] = [
         ("b186_pii", "MARKSSN"),
         ("b186_plain", "MARKPLAIN"),
@@ -5145,7 +5123,6 @@ mod b186_tests {
         );
         let seen = run(&runtime, None, "full", statement).expect("after the denial");
         assert!(!seen.contains("MARKPLAIN"), "{seen}");
-
         let statement = "SELECT * FROM any WHERE id = 77";
         assert!(!run(&runtime, None, "deny_any_note", statement)
             .expect("before the write")
@@ -5193,7 +5170,6 @@ mod b186_tests {
             "CREATE MATERIALIZED VIEW b186_mv_scalar AS SELECT 1 AS one",
         )
         .expect("a scalar view reads nothing");
-
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         for statement in [
             "CREATE TABLE b186_plain (id INTEGER, note TEXT)",
@@ -5425,7 +5401,6 @@ mod b187_tests {
         assert!(!read("b187_mask").contains("MARKSSN"));
         assert!(!read("b187_expr").contains("MARKKV"));
         assert!(read("b187_live").contains("MARKOPEN"));
-
         run(
             &runtime,
             None,
@@ -5450,7 +5425,6 @@ mod b187_tests {
         let error = scheduled_refresh(&runtime, "b187_over").expect_err("replaced source");
         assert!(error.contains("denied"), "{error}");
         assert!(!read("b187_over").contains("MARKSECRET"));
-
         policy(
             &auth,
             None,
@@ -5467,7 +5441,6 @@ mod b187_tests {
             seen.contains("MARKOPEN") && !seen.contains("MARKLATER"),
             "{seen}"
         );
-
         policy(&auth, None, "writer", ALL);
         scheduled_refresh(&runtime, "b187_live").expect("granted again");
         assert!(read("b187_live").contains("MARKLATER"));
@@ -6463,7 +6436,6 @@ mod b189_tests {
         }
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(auth);
-
         assert!(run(&runtime, "full", "SELECT * FROM b189_cfg")
             .expect("no denial")
             .contains(CANARY));

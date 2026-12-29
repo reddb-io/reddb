@@ -335,7 +335,6 @@ mod tests {
         let payload = b"payload";
         let sig = sk.sign(payload).to_bytes();
         let registry = SignerRegistry::from_initial(&[pk], "@system", 0);
-
         let attacker = signing_key(9);
         let bad_sig = attacker.sign(payload).to_bytes();
         let err = verify_insert(
@@ -348,7 +347,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, SignedWriteError::InvalidSignature);
-
         verify_insert(
             &registry,
             &InsertSignatureFields {

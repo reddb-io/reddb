@@ -63,7 +63,6 @@ fn red_query_csv_file_no_server_no_store() {
     let path = dir.path().join("people.csv");
     fs::write(&path, "id,name,age\n1,Alice,30\n2,Bob,9\n").expect("write fixture");
     let path_str = path.display().to_string();
-
     let (code, stdout, stderr) = run_query(&path_str, "SELECT count(*) AS n FROM t", &["--json"]);
     assert_eq!(code, 0, "exit != 0; stderr: {stderr}");
     assert!(stdout.contains("\"ok\":true"), "stdout: {stdout}");
@@ -71,7 +70,6 @@ fn red_query_csv_file_no_server_no_store() {
         stdout.contains("\"n\":2"),
         "expected count 2; stdout: {stdout}"
     );
-
     let (code, stdout, stderr) = run_query(
         &path_str,
         "SELECT name FROM people WHERE age > 26",
@@ -80,7 +78,6 @@ fn red_query_csv_file_no_server_no_store() {
     assert_eq!(code, 0, "exit != 0; stderr: {stderr}");
     assert!(stdout.contains("\"Alice\""), "stdout: {stdout}");
     assert!(!stdout.contains("\"Bob\""), "Bob leaked: {stdout}");
-
     let mut names: Vec<String> = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

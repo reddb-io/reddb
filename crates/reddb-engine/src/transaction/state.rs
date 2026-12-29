@@ -108,7 +108,6 @@ impl TransactionState {
         let Some(context) = context else {
             return Ok(None);
         };
-
         let _publication = match prepare(&context) {
             Ok(publication) => publication,
             Err(error) => {

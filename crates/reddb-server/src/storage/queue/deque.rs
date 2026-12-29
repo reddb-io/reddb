@@ -263,7 +263,6 @@ mod tests {
         q.push_back(Value::text("low"), Some(1)).unwrap();
         q.push_back(Value::text("high"), Some(10)).unwrap();
         q.push_back(Value::text("medium"), Some(5)).unwrap();
-
         let msg = q.pop_front().unwrap();
         assert_eq!(msg.payload, Value::text("high"));
         let msg = q.pop_front().unwrap();

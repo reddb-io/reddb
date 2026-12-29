@@ -284,7 +284,6 @@ impl SealedColumnBlock {
             proof_state: AtomicU8::new(CLOCK_PROOF_UNINIT),
         }
     }
-
     #[inline]
     pub(crate) fn clock_proof_bytes(&self) -> usize {
         if self.proof_state.load(Ordering::Acquire) != CLOCK_PROOF_PRESENT {
@@ -295,12 +294,10 @@ impl SealedColumnBlock {
             .as_ref()
             .map_or(0, ClockScheduleProof::memory_bytes)
     }
-
     #[inline]
     pub(crate) fn should_try_lazy_clock_proof(&self) -> bool {
         self.proof_state.load(Ordering::Acquire) == CLOCK_PROOF_UNINIT
     }
-
     #[inline]
     pub(crate) fn eval_clock_count(
         &self,
@@ -725,18 +722,15 @@ impl HypertableRegistry {
             Arc::new(SealedColumnBlock::without_clock_proof(bytes)),
         )
     }
-
     #[inline]
     pub fn clock_proof_bytes_in_use(&self) -> u64 {
         self.clock_proof_bytes.load(Ordering::Relaxed)
     }
-
     #[inline]
     pub fn set_clock_proof_pressure_shed(&self, shed: bool) {
         self.clock_proof_pressure_shed
             .store(shed, Ordering::Relaxed);
     }
-
     #[inline]
     pub fn is_clock_proof_pressure_shed(&self) -> bool {
         self.clock_proof_pressure_shed.load(Ordering::Relaxed)
@@ -1023,7 +1017,6 @@ impl HypertableRegistry {
             .filter(|((name, _), meta)| name == hypertable && meta.sealed && meta.is_columnar())
             .map(|(_, meta)| meta)
             .collect();
-
         let mut groups: Vec<Vec<ChunkId>> = Vec::new();
         let mut current: Vec<ChunkId> = Vec::new();
         let mut current_rows: u64 = 0;
@@ -1063,7 +1056,6 @@ impl HypertableRegistry {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-
         for id in source_ids {
             let key = (id.hypertable.clone(), id.start_ns);
             let meta = guard
@@ -1080,7 +1072,6 @@ impl HypertableRegistry {
                 return Err(CompactionError::BlockNotResident(id.clone()));
             }
         }
-
         let mut all_points = Vec::new();
         for id in source_ids {
             let key = (id.hypertable.clone(), id.start_ns);
@@ -1088,9 +1079,7 @@ impl HypertableRegistry {
             let pts = points_from_column_block(&block.bytes).map_err(CompactionError::Decode)?;
             all_points.extend(pts);
         }
-
         all_points.sort_by_key(|p| p.timestamp_ns);
-
         let row_count = all_points.len() as u64;
         let min_ts_ns = all_points.first().map(|p| p.timestamp_ns).unwrap_or(0);
         let max_ts_ns = all_points.last().map(|p| p.timestamp_ns).unwrap_or(0);
@@ -1127,7 +1116,6 @@ impl HypertableRegistry {
             ],
         )
         .map_err(CompactionError::Encode)?;
-
         let merged_start_ns = source_ids.iter().map(|id| id.start_ns).min().unwrap();
         let merged_end_ns_exclusive = source_ids
             .iter()
@@ -1145,7 +1133,6 @@ impl HypertableRegistry {
             hypertable: hypertable.to_string(),
             start_ns: merged_start_ns,
         };
-
         let merged_page = PageLocation::new(0, 0, merged_bytes.len() as u32);
 
         let mut merged_meta = ChunkMeta::new(merged_id.clone(), merged_end_ns_exclusive);
@@ -1154,7 +1141,6 @@ impl HypertableRegistry {
         merged_meta.max_ts_ns = max_ts_ns;
         merged_meta.sealed = true;
         merged_meta.columnar_page = Some(merged_page);
-
         let merged_clock_proof = if ts_clock_count_enabled() && !self.is_clock_proof_pressure_shed()
         {
             let sorted_ts: Vec<u64> = all_points.iter().map(|p| p.timestamp_ns).collect();
@@ -1509,7 +1495,6 @@ mod tests {
         let specs = reg.list();
         let chunks = reg.snapshot_chunks();
         assert!(!reg.is_empty());
-
         let restored = HypertableRegistry::new();
         assert!(restored.is_empty());
         for spec in specs {
@@ -1518,13 +1503,11 @@ mod tests {
         for chunk in chunks {
             restored.restore_chunk(chunk);
         }
-
         let before = reg.get("metrics").unwrap();
         let after = restored.get("metrics").unwrap();
         assert_eq!(after.chunk_interval_ns, before.chunk_interval_ns);
         assert_eq!(after.time_column, before.time_column);
         assert_eq!(after.default_ttl_ns, before.default_ttl_ns);
-
         let m_before = reg.show_chunks("metrics");
         let m_after = restored.show_chunks("metrics");
         assert_eq!(m_after.len(), m_before.len());
@@ -1539,7 +1522,6 @@ mod tests {
         assert_eq!(e_after.len(), 1);
         assert!(e_after[0].sealed, "sealed flag must survive restore");
         assert_eq!(e_after[0].ttl_override_ns, Some(3 * HOUR_NS));
-
         let routed = restored.route("metrics", DAY_NS + 1).unwrap();
         assert_eq!(routed.start_ns, DAY_NS);
         assert_eq!(
@@ -1571,7 +1553,6 @@ mod tests {
         reg.register(HypertableSpec::new("metrics", "ts", DAY_NS).with_ttl_ns(DAY_NS));
         reg.restore_chunk(columnar_chunk("metrics", 0, 0));
         assert!(reg.show_chunks("metrics")[0].columnar_page.is_some());
-
         let dropped = reg.sweep_expired("metrics", 3 * DAY_NS);
         assert_eq!(dropped.len(), 1, "columnar chunk must evict via TTL sweep");
         assert_eq!(
@@ -1719,7 +1700,6 @@ mod tests {
     fn compact_merges_chunks_to_identical_rows() {
         let reg = HypertableRegistry::new();
         reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-
         let pts_a: Vec<(u64, f64)> = (0..10).map(|i| (i * 1_000, i as f64)).collect();
         let pts_b: Vec<(u64, f64)> = (10..20).map(|i| (i * 1_000, i as f64)).collect();
         let pts_c: Vec<(u64, f64)> = (20..30).map(|i| (i * 1_000, i as f64)).collect();
@@ -1731,7 +1711,6 @@ mod tests {
         let merged_id = reg
             .compact_columnar_chunks("m", &[id_a, id_b, id_c], 0, 1, DEFAULT_GRANULE_SIZE)
             .expect("compaction failed");
-
         let chunks = reg.show_chunks("m");
         assert_eq!(chunks.len(), 1, "three source chunks must collapse to one");
         let merged_meta = &chunks[0];
@@ -1739,7 +1718,6 @@ mod tests {
         assert_eq!(merged_meta.row_count, 30);
         assert!(merged_meta.sealed);
         assert!(merged_meta.is_columnar());
-
         let block = reg
             .columnar_block(&merged_id)
             .expect("merged block must be RAM-resident");
@@ -1766,7 +1744,6 @@ mod tests {
     fn compact_reduces_chunk_count_and_recompresses() {
         let reg = HypertableRegistry::new();
         reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-
         let mut ids = Vec::new();
         for i in 0..5u64 {
             let pts: Vec<(u64, f64)> = (0..50u64)
@@ -1781,15 +1758,12 @@ mod tests {
         let merged_id = reg
             .compact_columnar_chunks("m", &ids, 0, 1, DEFAULT_GRANULE_SIZE)
             .expect("compaction failed");
-
         let chunks = reg.show_chunks("m");
         assert_eq!(chunks.len(), 1, "five chunks must compact to one");
         assert_eq!(chunks[0].row_count, 250);
-
         let block = reg.columnar_block(&merged_id).unwrap();
         let pts = points_from_column_block(&block).unwrap();
         assert_eq!(pts.len(), 250, "all 250 points must survive compaction");
-
         let raw_uncompressed = 250 * 16;
         assert!(
             block.len() < raw_uncompressed,
@@ -1809,7 +1783,6 @@ mod tests {
 
         let id_a = seal_columnar_chunk_into(&reg, "m", 0, DAY_NS, &pts_a, 1);
         let id_b = seal_columnar_chunk_into(&reg, "m", DAY_NS, 2 * DAY_NS, &pts_b, 1);
-
         {
             let guard = reg.inner.lock().unwrap();
             let block_a = guard
@@ -1824,7 +1797,6 @@ mod tests {
             let pts_decoded_b = points_from_column_block(&block_b.bytes).unwrap();
             assert_eq!(pts_decoded_a.len(), 20, "source A readable before merge");
             assert_eq!(pts_decoded_b.len(), 20, "source B readable before merge");
-
             assert!(
                 guard.chunks.contains_key(&("m".to_string(), 0)),
                 "source A must remain intact after torn merge"
@@ -1834,15 +1806,12 @@ mod tests {
                 "source B must remain intact after torn merge"
             );
         }
-
         let merged_id = reg
             .compact_columnar_chunks("m", &[id_a, id_b], 0, 1, DEFAULT_GRANULE_SIZE)
             .expect("compaction after torn-merge simulation must succeed");
-
         let chunks = reg.show_chunks("m");
         assert_eq!(chunks.len(), 1, "only the merged chunk must remain");
         assert_eq!(chunks[0].id.start_ns, merged_id.start_ns);
-
         let block = reg.columnar_block(&merged_id).unwrap();
         let pts = points_from_column_block(&block).unwrap();
         assert_eq!(pts.len(), 40, "all 40 points (20+20) must survive");
@@ -1863,7 +1832,6 @@ mod tests {
     fn compact_rejects_unsealed_chunk() {
         let reg = HypertableRegistry::new();
         reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-
         let open_id = ChunkId {
             hypertable: "m".to_string(),
             start_ns: 0,
@@ -1883,12 +1851,10 @@ mod tests {
     fn select_candidates_respects_budget_and_threshold() {
         let reg = HypertableRegistry::new();
         reg.register(HypertableSpec::new("m", "ts", DAY_NS));
-
         for i in 0..5u64 {
             let pts: Vec<(u64, f64)> = (0..100u64).map(|j| (i * DAY_NS + j, j as f64)).collect();
             seal_columnar_chunk_into(&reg, "m", i * DAY_NS, (i + 1) * DAY_NS, &pts, 1);
         }
-
         let groups = reg.select_compaction_candidates("m", 250, 2);
         assert!(
             !groups.is_empty(),
@@ -1911,7 +1877,6 @@ mod tests {
                 "group total rows {total} must not exceed budget 250"
             );
         }
-
         let groups_high = reg.select_compaction_candidates("m", 250, 10);
         assert!(
             groups_high.is_empty(),

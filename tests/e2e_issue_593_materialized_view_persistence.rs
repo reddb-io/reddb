@@ -25,7 +25,6 @@ fn materialized_view_survives_restart() {
 
 fn materialized_view_survives_restart_impl() {
     let path = persistent_path("mv_persist_survives");
-
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("first open");
@@ -42,7 +41,6 @@ fn materialized_view_survives_restart_impl() {
             "CREATE MATERIALIZED VIEW paid_orders AS \
              SELECT * FROM orders WHERE status = 'paid'",
         );
-
         let names: Vec<String> = rt
             .materialized_view_metadata()
             .into_iter()
@@ -54,7 +52,6 @@ fn materialized_view_survives_restart_impl() {
         );
         rt.checkpoint().expect("flush before restart");
     }
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("reopen");
         let names: Vec<String> = rt
@@ -66,14 +63,12 @@ fn materialized_view_survives_restart_impl() {
             names.iter().any(|n| n == "paid_orders"),
             "after restart: paid_orders must still be listed, got {names:?}",
         );
-
         let result = exec(&rt, "SELECT * FROM paid_orders");
         assert_eq!(
             result.result.records.len(),
             0,
             "post-rehydrate, materialized view reads from empty backing collection",
         );
-
         let refreshed = exec(&rt, "REFRESH MATERIALIZED VIEW paid_orders");
         assert_eq!(refreshed.statement_type, "refresh_materialized_view");
     }
@@ -82,7 +77,6 @@ fn materialized_view_survives_restart_impl() {
 #[test]
 fn drop_materialized_view_removes_persisted_descriptor() {
     let path = persistent_path("mv_persist_drop");
-
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("first open");
@@ -91,7 +85,6 @@ fn drop_materialized_view_removes_persisted_descriptor() {
         exec(&rt, "DROP MATERIALIZED VIEW v");
         rt.checkpoint().expect("flush");
     }
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("reopen");
         let names: Vec<String> = rt

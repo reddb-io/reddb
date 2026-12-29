@@ -556,7 +556,6 @@ pub(super) mod tests {
         assert_eq!(as_user("full", &a).unwrap().unwrap(), THROUGH_DISK);
         assert_eq!(as_user("no_disk", &a).unwrap().unwrap(), memory_only);
         assert!(as_user("no_disk", &n0).is_err(), "hidden endpoint");
-
         for query in [
             "CREATE POLICY nodes ON NODES OF disk USING (label != 'n1')",
             "CREATE POLICY edges ON EDGES OF disk USING (true)",
@@ -599,7 +598,6 @@ pub(super) mod tests {
                 )
                 .expect("insert edge");
         };
-
         for spoke in 6..40usize {
             add_edge(0, spoke, "SPOKE", spoke as f32 * 0.25);
         }
@@ -686,7 +684,6 @@ pub(super) mod tests {
                 .collect();
             assert_eq!(idx_edges, mat_edges);
         }
-
         {
             let _budget = function_budget::Scope::enter(2, 10_000).expect("budget");
             let err = runtime
@@ -703,7 +700,6 @@ pub(super) mod tests {
                 "unexpected budget error: {err}"
             );
         }
-
         for query in [
             "CREATE POLICY nodes ON NODES OF links USING (label != 'n1')",
             "CREATE POLICY edges ON EDGES OF links USING (true)",

@@ -237,7 +237,6 @@ fn released_database_recovers_commits_but_not_open_transactions() {
             "{mode}: {}",
             String::from_utf8_lossy(&child.stderr)
         );
-
         for _ in 0..2 {
             let db = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
             let rows = db.execute_query(LOOKUP).unwrap().result.records;

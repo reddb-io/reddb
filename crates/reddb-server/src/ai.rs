@@ -268,7 +268,6 @@ pub fn anthropic_prompt(request: AnthropicPromptRequest) -> RedDBResult<AiPrompt
         request.temperature,
         request.max_output_tokens,
     );
-
     let extra = [
         ("x-api-key", request.api_key.as_str()),
         ("anthropic-version", request.anthropic_version.as_str()),
@@ -1755,7 +1754,6 @@ pub(crate) mod tests {
         let alias = "prod";
         let removed_legacy = removed_plaintext_config_key(&provider, alias);
         let new_path = ai_api_secret_path(&provider, alias);
-
         let err = resolve_api_key(&provider, Some(alias), |key| {
             if key == removed_legacy {
                 Ok(Some("stale-plaintext-key".to_string()))
@@ -1842,7 +1840,6 @@ pub(crate) mod tests {
         let provider = AiProvider::Custom("cred1270envonly".to_string());
         let env_name = provider.default_key_env_name();
         std::env::set_var(&env_name, "env-fallback-key");
-
         let resolved = resolve_api_key(&provider, None, |_| Ok(None));
 
         std::env::remove_var(&env_name);
@@ -1855,7 +1852,6 @@ pub(crate) mod tests {
         let env_name = provider.default_key_env_name();
         let secret_path = ai_api_secret_path(&provider, "default");
         std::env::set_var(&env_name, "env-fallback-key");
-
         let resolved = resolve_api_key(&provider, None, |key| {
             if key == secret_path {
                 Ok(Some("vault-managed-key".to_string()))
@@ -2090,7 +2086,6 @@ pub(crate) mod tests {
         let err = openai_prompt_async(&transport, request).await.unwrap_err();
         assert!(err.to_string().contains("prompt cannot be empty"));
     }
-
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -3163,7 +3158,6 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("ai.providers.<provider>.base_url"), "{err}");
-
         assert!(validate_ai_config_key_on_write("ai.default.provider").is_ok());
         assert!(validate_ai_config_key_on_write("ai.default.model").is_ok());
         assert!(validate_ai_config_key_on_write("ai.inference.provider").is_ok());
@@ -3731,7 +3725,6 @@ where
             ai_api_secret_path(provider, alias),
         )));
     }
-
     if let Some(key) = kv_getter(&ai_api_secret_path(provider, "default"))? {
         if !key.trim().is_empty() {
             return Ok(key);
@@ -3746,14 +3739,12 @@ where
             }
         }
     }
-
     if let Ok(value) = std::env::var(provider.default_key_env_name()) {
         let value = value.trim().to_string();
         if !value.is_empty() {
             return Ok(value);
         }
     }
-
     reject_removed_credential_paths(provider, "default", &kv_getter)?;
     if !provider.requires_api_key() {
         return Ok(String::new());
@@ -3996,7 +3987,6 @@ pub fn huggingface_embeddings(
         let body: JsonValue = crate::serde_json::from_str(&body_str).map_err(|e| {
             crate::RedDBError::Query(format!("HuggingFace response parse error: {e}"))
         })?;
-
         let vector: Vec<f32> = match &body {
             JsonValue::Array(outer) => outer
                 .iter()

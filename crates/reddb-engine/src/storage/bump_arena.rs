@@ -27,7 +27,6 @@ impl RawSlab {
         };
         Self { ptr, len, align }
     }
-
     #[inline]
     fn as_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
@@ -82,7 +81,6 @@ impl BumpArena {
             _not_sync: PhantomData,
         }
     }
-
     #[inline]
     #[allow(clippy::mut_from_ref)]
     pub fn alloc<T>(&self, value: T) -> &mut T {
@@ -107,7 +105,6 @@ impl BumpArena {
             &mut *ptr
         }
     }
-
     #[inline]
     #[allow(clippy::mut_from_ref)]
     pub fn alloc_slice_copy<T: Copy>(&self, src: &[T]) -> &mut [T] {
@@ -132,7 +129,6 @@ impl BumpArena {
             std::slice::from_raw_parts_mut(dst, len)
         }
     }
-
     #[inline]
     #[allow(clippy::mut_from_ref)]
     pub fn alloc_uninit_slice<T>(&self, len: usize) -> &mut [MaybeUninit<T>] {
@@ -155,7 +151,6 @@ impl BumpArena {
             .cast::<MaybeUninit<T>>();
         unsafe { std::slice::from_raw_parts_mut(dst, len) }
     }
-
     #[inline]
     pub fn alloc_str(&self, s: &str) -> &str {
         let bytes = self.alloc_slice_copy(s.as_bytes());
@@ -176,27 +171,22 @@ impl BumpArena {
         self.cursor.set(0);
         self.total_allocated_bytes.set(0);
     }
-
     #[inline]
     pub fn allocated_bytes(&self) -> usize {
         self.total_allocated_bytes.get()
     }
-
     #[inline]
     pub fn keeper_capacity(&self) -> usize {
         self.keeper_base.len
     }
-
     #[inline]
     pub fn overflow_slab_count(&self) -> usize {
         unsafe { (*self.overflow_slabs.get()).len() }
     }
-
     #[inline]
     pub fn keeper_base_addr(&self) -> usize {
         self.keeper_base.as_ptr() as usize
     }
-
     #[inline]
     fn alloc_raw(&self, size: usize, align: usize) -> *mut u8 {
         let base = self.active_ptr.get() as usize;
@@ -286,7 +276,6 @@ mod tests {
     fn bump_arena_spills_overflow_slabs_and_reclaims_them_on_reset() {
         let mut arena = BumpArena::new();
         let initial_addr = arena.keeper_base_addr();
-
         let big1 = arena.alloc_slice_copy(&vec![0xAA_u8; 32 * 1024]);
         let big2 = arena.alloc_slice_copy(&vec![0xBB_u8; 96 * 1024]);
         assert_eq!(big1[0], 0xAA);

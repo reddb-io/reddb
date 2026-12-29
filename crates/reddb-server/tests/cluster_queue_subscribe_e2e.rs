@@ -153,7 +153,6 @@ async fn boot_three_node_cluster(dir: &Path) -> Vec<LiveClusterNode> {
             _http_thread: http_thread,
         });
     }
-
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if nodes.iter().any(|n| {
@@ -196,7 +195,6 @@ async fn connect_anonymous(addr: std::net::SocketAddr) -> TcpStream {
 async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     let dir = tempfile::tempdir().expect("tempdir");
     let nodes = boot_three_node_cluster(dir.path()).await;
-
     let mut target_queue = None;
     let mut non_owner_idx = 0usize;
     let mut owner_idx = 0usize;
@@ -233,7 +231,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         "subscriber must connect to a non-owner cluster node"
     );
     let push_node_idx = (non_owner_idx + 1) % nodes.len();
-
     let sub_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sub");
     let sub_addr = sub_listener.local_addr().expect("sub addr");
     let sub_rt = Arc::new(nodes[non_owner_idx].runtime.clone());
@@ -250,7 +247,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
 
     let mut sub_client = connect_anonymous(sub_addr).await;
     let mut pub_client = connect_anonymous(pub_addr).await;
-
     let bad_sub = build_stream_frame(
         10,
         99,
@@ -277,7 +273,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         MessageKind::StreamError,
         "unknown group on non-owner node must return StreamError"
     );
-
     let sub_frame = build_stream_frame(
         11,
         7,
@@ -306,9 +301,7 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         String::from_utf8_lossy(&open_ack.payload)
     );
     assert_eq!(open_ack.stream_id, 7);
-
     tokio::time::sleep(Duration::from_millis(40)).await;
-
     let push_started = Instant::now();
     let push_frame = build_request_frame(
         20,
@@ -332,7 +325,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         .expect("push ok");
     assert_eq!(push_ok.kind, MessageKind::BulkOk);
     assert_eq!(decode_queue_push_ok(&push_ok.payload).unwrap().len(), 4);
-
     let b1 = tokio::time::timeout(Duration::from_secs(2), read_frame_async(&mut sub_client))
         .await
         .expect("non-owner subscriber failed to wake promptly on remote push")
@@ -346,7 +338,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     assert_eq!(b1.stream_id, 7);
     let msgs1 = decode_queue_push_batch_event(&b1.payload).expect("decode b1");
     assert_eq!(msgs1.len(), 2);
-
     let ack1 = build_stream_frame(
         12,
         7,
@@ -384,7 +375,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     }
     assert!(got_ack1);
     assert_eq!(msgs2.len(), 2);
-
     let ack2 = build_stream_frame(
         13,
         7,
@@ -416,7 +406,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         .expect("stream end timeout")
         .expect("stream end");
     assert_eq!(end.kind, MessageKind::StreamEnd);
-
     let all_payloads: Vec<String> = msgs1
         .iter()
         .chain(msgs2.iter())
@@ -467,7 +456,6 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
 async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let nodes = boot_three_node_cluster(dir.path()).await;
-
     let mut target_queue = None;
     let mut non_owner_idx = 0usize;
     let mut owner_idx = 0usize;
@@ -499,7 +487,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
     let queue_name = target_queue.expect("cluster must route fanout queue");
     assert_ne!(non_owner_idx, owner_idx);
     let other_mirror_idx = 3 - owner_idx - non_owner_idx;
-
     let non_owner_rt = nodes[non_owner_idx].runtime.clone();
     let q1 = queue_name.clone();
     tokio::task::spawn_blocking(move || {
@@ -510,7 +497,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
     })
     .await
     .expect("join group create");
-
     let push_rt = nodes[other_mirror_idx].runtime.clone();
     let q2 = queue_name.clone();
     tokio::task::spawn_blocking(move || {
@@ -551,7 +537,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
     })
     .await
     .expect("join push+drain");
-
     let non_owner_rt2 = nodes[non_owner_idx].runtime.clone();
     let q3 = queue_name.clone();
     let seek_earliest = tokio::task::spawn_blocking(move || {
@@ -571,7 +556,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
         seek_earliest.result.records[0].get("lag"),
         Some(&Value::UnsignedInteger(6))
     );
-
     let non_owner_rt3 = nodes[non_owner_idx].runtime.clone();
     let owner_rt = nodes[owner_idx].runtime.clone();
     let q4 = queue_name.clone();
@@ -651,7 +635,6 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
 async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_poll_tick() {
     let dir = tempfile::tempdir().expect("tempdir");
     let nodes = boot_three_node_cluster(dir.path()).await;
-
     let mut target_queue = None;
     let mut non_owner_idx = 0usize;
     let mut owner_idx = 0usize;
@@ -686,7 +669,6 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
     assert_ne!(non_owner_idx, owner_idx);
 
     let mirror_registry = nodes[non_owner_idx].runtime.queue_wait_registry();
-
     let push_waiter = mirror_registry.async_waiter("", &queue_name);
     let owner_rt = nodes[owner_idx].runtime.clone();
     let push_sql = format!("QUEUE PUSH {queue_name} 'instant-mirror-wake'");
@@ -704,7 +686,6 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
         "Woken",
         "replicated queue_message Insert on cluster mirror must immediately wake non-owner waiters"
     );
-
     let ack_waiter = mirror_registry.async_waiter("", &queue_name);
     let owner_rt2 = nodes[owner_idx].runtime.clone();
     let q_claim = queue_name.clone();
@@ -741,7 +722,6 @@ async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_
         "Timeout",
         "claim/ack mutations must not trigger spurious wake storms on cluster mirrors"
     );
-
     let seek_waiter = mirror_registry.async_waiter("", &queue_name);
     let owner_rt3 = nodes[owner_idx].runtime.clone();
     let seek_sql = format!("QUEUE GROUP SEEK {queue_name} workers TO EARLIEST");

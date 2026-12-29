@@ -567,7 +567,6 @@ mod tests {
     #[test]
     fn test_graph_store_basic() {
         let store = GraphStore::new();
-
         store
             .add_node_with_label("host:192.168.1.1", "Web Server", "host")
             .unwrap();
@@ -579,7 +578,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.node_count(), 3);
-
         store
             .add_edge_with_label(
                 "host:192.168.1.1",
@@ -593,7 +591,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.edge_count(), 2);
-
         let node = store.get_node("host:192.168.1.1").unwrap();
         assert_eq!(node.label, "Web Server");
 
@@ -604,7 +601,6 @@ mod tests {
     #[test]
     fn test_graph_store_serialization() {
         let store = GraphStore::new();
-
         store
             .add_node_with_label("host:10.0.0.1", "Server A", "host")
             .unwrap();
@@ -614,9 +610,7 @@ mod tests {
         store
             .add_edge_with_label("host:10.0.0.1", "host:10.0.0.2", "connects_to", 0.5)
             .unwrap();
-
         let bytes = store.serialize();
-
         let restored = GraphStore::deserialize(&bytes).unwrap();
 
         assert_eq!(restored.node_count(), 2);
@@ -631,13 +625,11 @@ mod tests {
         use std::thread;
 
         let store = Arc::new(GraphStore::new());
-
         for i in 0..100 {
             store
                 .add_node_with_label(&format!("host:{}", i), &format!("Host {}", i), "host")
                 .unwrap();
         }
-
         let mut handles = vec![];
         for _ in 0..4 {
             let store_clone = Arc::clone(&store);
@@ -723,7 +715,6 @@ mod tests {
         assert_eq!(stats.entries, 6);
         assert_eq!(stats.kind, IndexKind::Inverted);
         assert!(stats.has_bloom);
-
         store.add_node_with_label("h:3", "Gamma", "host").unwrap();
         let updated = registry.get(&IndexScope::graph("infra")).unwrap().stats();
         assert_eq!(updated.entries, 8);
@@ -738,7 +729,6 @@ mod tests {
         store
             .add_node_with_label("svc:1", "HTTP", "service")
             .unwrap();
-
         let bytes = store.serialize();
         let restored = GraphStore::deserialize(&bytes).unwrap();
 
@@ -930,7 +920,6 @@ mod tests {
         store
             .add_edge_with_label("h1", "h2", "connects_to", 1.0)
             .unwrap();
-
         let bytes = store.serialize();
         let frame = reddb_file::decode_graph_store_frame(&bytes, PAGE_SIZE).unwrap();
         assert_eq!(frame.version, reddb_file::GRAPH_STORE_VERSION_V2);

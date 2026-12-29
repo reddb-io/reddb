@@ -50,17 +50,14 @@ impl SparseIndex {
         for term in terms {
             *term_counts.entry(term.as_str()).or_insert(0) += 1;
         }
-
         for (term, count) in term_counts {
             self.postings
                 .entry(term.to_lowercase())
                 .or_default()
                 .push((doc_id, count as f32));
         }
-
         self.doc_lengths.insert(doc_id, terms.len());
         self.doc_count += 1;
-
         let total_length: usize = self.doc_lengths.values().sum();
         self.avg_doc_length = total_length as f32 / self.doc_count as f32;
     }
@@ -74,10 +71,8 @@ impl SparseIndex {
         for postings in self.postings.values_mut() {
             postings.retain(|(id, _)| *id != doc_id);
         }
-
         if self.doc_lengths.remove(&doc_id).is_some() {
             self.doc_count = self.doc_count.saturating_sub(1);
-
             if self.doc_count > 0 {
                 let total_length: usize = self.doc_lengths.values().sum();
                 self.avg_doc_length = total_length as f32 / self.doc_count as f32;
@@ -93,7 +88,6 @@ impl SparseIndex {
         if query_terms.is_empty() {
             return Vec::new();
         }
-
         let mut scores: HashMap<NodeId, f32> = HashMap::new();
 
         for term in &query_terms {
@@ -104,7 +98,6 @@ impl SparseIndex {
 
                 for &(doc_id, tf) in postings {
                     let doc_len = self.doc_lengths.get(&doc_id).copied().unwrap_or(1) as f32;
-
                     let tf_component = (tf * (self.config.k1 + 1.0))
                         / (tf
                             + self.config.k1
@@ -115,7 +108,6 @@ impl SparseIndex {
                 }
             }
         }
-
         let mut results: Vec<SparseResult> = scores
             .into_iter()
             .map(|(id, score)| SparseResult { id, score })
@@ -185,19 +177,16 @@ pub fn reciprocal_rank_fusion(
     let mut scores: HashMap<NodeId, f32> = HashMap::new();
     let mut dense_scores: HashMap<NodeId, f32> = HashMap::new();
     let mut sparse_scores: HashMap<NodeId, f32> = HashMap::new();
-
     for (rank, result) in dense_results.iter().enumerate() {
         let rrf_score = 1.0 / (k as f32 + rank as f32 + 1.0);
         *scores.entry(result.id).or_insert(0.0) += rrf_score;
         dense_scores.insert(result.id, result.distance);
     }
-
     for (rank, result) in sparse_results.iter().enumerate() {
         let rrf_score = 1.0 / (k as f32 + rank as f32 + 1.0);
         *scores.entry(result.id).or_insert(0.0) += rrf_score;
         sparse_scores.insert(result.id, result.score);
     }
-
     let mut results: Vec<HybridResult> = scores
         .into_iter()
         .map(|(id, score)| HybridResult {
@@ -223,7 +212,6 @@ pub fn linear_fusion(
     alpha: f32,
 ) -> Vec<HybridResult> {
     let mut scores: HashMap<NodeId, (Option<f32>, Option<f32>)> = HashMap::new();
-
     let dense_min = dense_results
         .iter()
         .map(|r| r.distance)
@@ -238,7 +226,6 @@ pub fn linear_fusion(
         let normalized = 1.0 - (result.distance - dense_min) / dense_range;
         scores.entry(result.id).or_insert((None, None)).0 = Some(normalized);
     }
-
     let sparse_max = sparse_results
         .iter()
         .map(|r| r.score)
@@ -249,7 +236,6 @@ pub fn linear_fusion(
         let normalized = result.score / sparse_max;
         scores.entry(result.id).or_insert((None, None)).1 = Some(normalized);
     }
-
     let mut results: Vec<HybridResult> = scores
         .into_iter()
         .map(|(id, (dense, sparse))| {
@@ -278,7 +264,6 @@ pub fn dbsf_fusion(
     sparse_results: &[SparseResult],
 ) -> Vec<HybridResult> {
     let mut scores: HashMap<NodeId, (Option<f32>, Option<f32>)> = HashMap::new();
-
     if !dense_results.is_empty() {
         let similarities: Vec<f32> = dense_results
             .iter()
@@ -294,7 +279,6 @@ pub fn dbsf_fusion(
             scores.entry(result.id).or_insert((None, None)).0 = Some(z_score);
         }
     }
-
     if !sparse_results.is_empty() {
         let mean: f32 =
             sparse_results.iter().map(|r| r.score).sum::<f32>() / sparse_results.len() as f32;
@@ -310,7 +294,6 @@ pub fn dbsf_fusion(
             scores.entry(result.id).or_insert((None, None)).1 = Some(z_score);
         }
     }
-
     let mut results: Vec<HybridResult> = scores
         .into_iter()
         .map(|(id, (dense, sparse))| HybridResult {
@@ -372,7 +355,6 @@ impl<'a> HybridSearch<'a> {
         post_filter: Option<&dyn Fn(&HybridResult) -> bool>,
     ) -> Vec<HybridResult> {
         let fetch_k = k * 3;
-
         let dense_results = if let Some(vector) = query_vector {
             if let Some(filter) = pre_filter {
                 self.dense_index.search_filtered(vector, fetch_k, filter)
@@ -382,7 +364,6 @@ impl<'a> HybridSearch<'a> {
         } else {
             Vec::new()
         };
-
         let sparse_results = if let Some(text) = query_text {
             let mut results = self.sparse_index.search(text, fetch_k);
             if let Some(filter) = pre_filter {
@@ -392,7 +373,6 @@ impl<'a> HybridSearch<'a> {
         } else {
             Vec::new()
         };
-
         let mut fused = match fusion {
             FusionMethod::RRF(k_param) => {
                 reciprocal_rank_fusion(&dense_results, &sparse_results, k_param)
@@ -400,11 +380,9 @@ impl<'a> HybridSearch<'a> {
             FusionMethod::Linear(alpha) => linear_fusion(&dense_results, &sparse_results, alpha),
             FusionMethod::DBSF => dbsf_fusion(&dense_results, &sparse_results),
         };
-
         if let Some(filter_fn) = post_filter {
             fused.retain(filter_fn);
         }
-
         fused.truncate(k);
         fused
     }
@@ -489,7 +467,6 @@ impl<'a> HybridQueryBuilder<'a> {
         let pre_filter = if let Some(meta_filter) = &self.metadata_filter {
             if let Some(meta_store) = self.search.metadata {
                 let matching_ids = meta_store.filter(meta_filter);
-
                 if let Some(ref explicit_ids) = self.pre_filter_ids {
                     Some(matching_ids.intersection(explicit_ids).copied().collect())
                 } else {
@@ -592,7 +569,6 @@ mod tests {
     #[test]
     fn test_sparse_index() {
         let mut index = SparseIndex::new();
-
         index.index_text(0, "remote code execution vulnerability");
         index.index_text(1, "cross-site scripting XSS vulnerability");
         index.index_text(2, "SQL injection database vulnerability");
@@ -607,7 +583,6 @@ mod tests {
     #[test]
     fn test_sparse_remove() {
         let mut index = SparseIndex::new();
-
         index.index_text(0, "document one");
         index.index_text(1, "document two");
 
@@ -636,7 +611,6 @@ mod tests {
         ];
 
         let fused = reciprocal_rank_fusion(&dense, &sparse, 60);
-
         let top_ids: Vec<NodeId> = fused.iter().take(2).map(|r| r.id).collect();
         assert!(top_ids.contains(&1));
         assert!(top_ids.contains(&2));
@@ -650,10 +624,8 @@ mod tests {
             SparseResult { id: 2, score: 10.0 },
             SparseResult { id: 1, score: 5.0 },
         ];
-
         let fused_dense = linear_fusion(&dense, &sparse, 0.9);
         assert_eq!(fused_dense[0].id, 1);
-
         let fused_sparse = linear_fusion(&dense, &sparse, 0.1);
         assert_eq!(fused_sparse[0].id, 2);
     }
@@ -661,13 +633,11 @@ mod tests {
     #[test]
     fn test_bm25_scoring() {
         let mut index = SparseIndex::new();
-
         index.index_text(0, "vulnerability vulnerability vulnerability");
         index.index_text(1, "vulnerability in system");
         index.index_text(2, "no relevant terms here");
 
         let results = index.search("vulnerability", 10);
-
         assert_eq!(results[0].id, 0);
         assert!(results[0].score > results[1].score);
     }

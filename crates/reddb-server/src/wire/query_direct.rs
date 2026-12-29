@@ -102,7 +102,6 @@ fn try_handle_query_binary_direct_inner(
     if !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT") {
         return None;
     }
-
     if let Some(parsed) = parse_simple_hash_eq_select(trimmed) {
         if let Some(resp) = execute_simple_hash_eq_select(runtime, &parsed) {
             return Some(resp);
@@ -123,7 +122,6 @@ fn try_handle_query_binary_direct_inner(
             return Some(resp);
         }
     }
-
     let expr = reddb_rql::modes::parse_multi(sql).ok()?;
     let tq = match &expr {
         QueryExpr::Table(tq) => tq,
@@ -190,7 +188,6 @@ fn is_shape_direct_eligible(tq: &TableQuery) -> bool {
 fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<BinaryQueryResponse> {
     let manager = open_unchecked_table(runtime, &tq.table)?;
     let effective_filter = crate::runtime::query_exec::bound_table_filter(&runtime.db(), tq);
-
     if extract_entity_id_from_filter(&effective_filter).is_some() {
         return None;
     }
@@ -2171,7 +2168,6 @@ mod tests {
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
         let standard = rt.execute_query(sql).unwrap();
         let standard_rows = standard.result.records.len() as u32;
-
         let body = &fast[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]);
         let mut pos = 2usize;
@@ -2194,7 +2190,6 @@ mod tests {
             .unwrap();
         rt.execute_query("CREATE INDEX idx_city ON u (city) USING HASH")
             .unwrap();
-
         let cities = ["NYC", "LA", "CHI", "HOU", "PHX"];
         for i in 0..500 {
             let city = cities[i % cities.len()];
@@ -2209,7 +2204,6 @@ mod tests {
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
         let standard = rt.execute_query(sql).expect("standard path ok");
         let standard_rows = standard.result.records.len() as u32;
-
         let body = &fast[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]);
         let mut pos = 2usize;
@@ -2319,15 +2313,12 @@ mod tests {
 
         let sql = "SELECT * FROM users WHERE age BETWEEN 30 AND 40";
         let fast = try_handle_query_binary_direct(&rt, sql).expect("fast path should hit");
-
         let standard_result = rt.execute_query(sql).expect("standard path ok");
         let expected_rows = standard_result.result.records.len() as u32;
-
         assert!(fast.len() > 5);
         let body = &fast[5..];
         let ncols = u16::from_le_bytes([body[0], body[1]]);
         assert!(ncols > 0, "expected non-zero column count");
-
         let mut pos = 2usize;
         for _ in 0..ncols {
             let name_len = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
@@ -2336,7 +2327,6 @@ mod tests {
         let nrows = u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
         pos += 4;
         assert_eq!(nrows, expected_rows, "fast path row count mismatch");
-
         for _ in 0..nrows {
             for _ in 0..ncols {
                 let _ = decode_value(body, &mut pos);

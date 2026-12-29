@@ -140,7 +140,6 @@ fn default_retry_delay_defers_requeue_after_nack() {
         &rt,
         &format!("QUEUE NACK qretry_default GROUP workers '{mid}'"),
     );
-
     let after = rt
         .execute_query("QUEUE READ qretry_default GROUP workers CONSUMER c1 COUNT 1")
         .expect("read");
@@ -149,7 +148,6 @@ fn default_retry_delay_defers_requeue_after_nack() {
         "default RETRY_DELAY should defer requeued message, got {:?}",
         after.result.records
     );
-
     thread::sleep(Duration::from_millis(650));
     let later = rt
         .execute_query("QUEUE READ qretry_default GROUP workers CONSUMER c1 COUNT 1")
@@ -178,7 +176,6 @@ fn retry_delay_keeps_ordering_key_blocked_after_nack() {
         &rt,
         &format!("QUEUE NACK qretry_keyed GROUP workers '{mid}'"),
     );
-
     let early = rt
         .execute_query("QUEUE READ qretry_keyed GROUP workers CONSUMER c1 COUNT 1")
         .expect("read");
@@ -187,7 +184,6 @@ fn retry_delay_keeps_ordering_key_blocked_after_nack() {
         "same-key message must not overtake delayed retry, got {:?}",
         early.result.records
     );
-
     thread::sleep(Duration::from_millis(650));
     let later = rt
         .execute_query("QUEUE READ qretry_keyed GROUP workers CONSUMER c1 COUNT 1")
@@ -247,7 +243,6 @@ fn nack_delay_override_is_rejected_for_read_only_identity() {
         msg.contains("not authorized"),
         "expected unauthorized error, got: {msg}"
     );
-
     set_current_auth_identity("bob".to_string(), Role::Write);
     let ok = rt.execute_query(&format!(
         "QUEUE NACK qretry_unauth GROUP workers '{mid}' WITH DELAY 30s"
@@ -265,14 +260,12 @@ fn nack_promotes_to_dlq_once_max_attempts_reached() {
     );
     exec(&rt, "QUEUE GROUP CREATE qretry_dlq workers");
     exec(&rt, "QUEUE PUSH qretry_dlq 'payload-1'");
-
     let mid1 = delivered_message_id(&rt, "qretry_dlq", "workers");
     exec(
         &rt,
         &format!("QUEUE NACK qretry_dlq GROUP workers '{mid1}'"),
     );
     thread::sleep(Duration::from_millis(50));
-
     let mid2 = delivered_message_id(&rt, "qretry_dlq", "workers");
     assert_eq!(mid1, mid2, "same message must be re-delivered");
     let nack_result = rt
@@ -283,7 +276,6 @@ fn nack_promotes_to_dlq_once_max_attempts_reached() {
         nack_msg.contains("dead-letter"),
         "second NACK should report DLQ promotion, got: {nack_msg}"
     );
-
     let after = rt
         .execute_query("SELECT * FROM QUEUE qretry_dlq")
         .expect("select");
@@ -373,7 +365,6 @@ fn alter_queue_set_retry_delay_persists_to_config() {
         &rt,
         &format!("QUEUE NACK qretry_alter GROUP workers '{mid}'"),
     );
-
     let early = rt
         .execute_query("QUEUE READ qretry_alter GROUP workers CONSUMER c1 COUNT 1")
         .expect("read");

@@ -40,15 +40,12 @@ fn view_body_filters_rows_via_select_from_view_impl() {
            (2, 'b@x', false), \
            (3, 'c@x', true)",
     );
-
     exec(
         &rt,
         "CREATE VIEW active_users AS SELECT id, email FROM users WHERE active = true",
     );
-
     let result = exec(&rt, "SELECT * FROM active_users");
     assert_eq!(result.result.records.len(), 2);
-
     exec(
         &rt,
         "CREATE OR REPLACE VIEW active_users AS \
@@ -56,7 +53,6 @@ fn view_body_filters_rows_via_select_from_view_impl() {
     );
     let result = exec(&rt, "SELECT * FROM active_users");
     assert_eq!(result.result.records.len(), 1);
-
     exec(&rt, "DROP VIEW active_users");
     assert!(
         rt.execute_query("SELECT * FROM active_users").is_err()
@@ -87,16 +83,13 @@ fn materialized_view_refresh_executes_body_impl() {
            (2, 200, 'paid'), \
            (3, 300, 'pending')",
     );
-
     exec(
         &rt,
         "CREATE MATERIALIZED VIEW paid_orders AS \
          SELECT * FROM orders WHERE status = 'paid'",
     );
-
     let result = exec(&rt, "REFRESH MATERIALIZED VIEW paid_orders");
     assert_eq!(result.statement_type, "refresh_materialized_view");
-
     let result = exec(&rt, "SELECT * FROM paid_orders");
     assert_eq!(result.result.records.len(), 2);
 }
@@ -123,7 +116,6 @@ fn view_chain_resolves_recursively_impl() {
            (3, 'error', 'auth'), \
            (4, 'error', 'db')",
     );
-
     exec(
         &rt,
         "CREATE VIEW error_events AS SELECT * FROM events WHERE severity = 'error'",
@@ -132,7 +124,6 @@ fn view_chain_resolves_recursively_impl() {
         &rt,
         "CREATE VIEW auth_errors AS SELECT * FROM error_events WHERE module = 'auth'",
     );
-
     let result = exec(&rt, "SELECT * FROM auth_errors");
     assert_eq!(
         result.result.records.len(),

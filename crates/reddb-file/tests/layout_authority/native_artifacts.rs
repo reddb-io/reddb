@@ -129,7 +129,6 @@ fn server_does_not_redeclare_native_artifact_payload_formats() {
             "{label} must consume the reddb-file codec, not redeclare {forbidden:?}"
         );
     }
-
     assert!(
         hnsw_src.contains("reddb_file::encode_hnsw_index_frame")
             && hnsw_src.contains("reddb_file::decode_hnsw_index_frame"),

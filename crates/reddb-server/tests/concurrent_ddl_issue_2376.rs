@@ -127,7 +127,6 @@ fn replay_round(round: u32) {
         insert_one_row_per_table(&runtime, &format!("round {round} after race"));
         runtime.checkpoint().expect("checkpoint after race");
     }
-
     let runtime = open_paged(&db_path);
     assert_rows_intact(&runtime, &format!("round {round} after reopen"));
     assert_ddl_and_reads_work(&runtime, "f", &format!("round {round} after reopen"));
@@ -282,7 +281,6 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
     ready_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("blocker acquired locks");
-
     for sql in [
         "CREATE TABLE IF NOT EXISTS busy_table (id TEXT, payload TEXT)",
         "CREATE UNIQUE INDEX IF NOT EXISTS busy_table_id ON busy_table (id)",
@@ -302,7 +300,6 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
             res.result.records
         );
     }
-
     assert!(
         runtime
             .execute_query("CREATE TABLE IF NOT EXISTS busy_table (id NOT_A_REAL_TYPE)")

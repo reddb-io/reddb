@@ -283,7 +283,6 @@ fn chunk_order_is_descriptor_then_cursor_then_rows_then_end() {
         head.to_ascii_lowercase().contains("application/x-ndjson"),
         "stream must be NDJSON, head=\n{head}"
     );
-
     assert!(
         lines[0].starts_with("{\"descriptor\":"),
         "descriptor must be first: {}",
@@ -323,7 +322,6 @@ fn paging_streams_every_row_once_across_multiple_chunks() {
     let h = start_server();
     const N: usize = 1500;
     seed_big(h.addr, N);
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"query\": {}}}", json_string("SELECT id FROM big")),
@@ -355,7 +353,6 @@ fn representative_long_running_read_drains_complete_under_a_slow_reader() {
     let h = start_server();
     const N: usize = 2000;
     seed_big(h.addr, N);
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"query\": {}}}", json_string("SELECT id FROM big")),
@@ -374,7 +371,6 @@ fn representative_long_running_read_drains_complete_under_a_slow_reader() {
         chunks >= 2,
         "slow read still flushes incrementally: {chunks}"
     );
-
     let ids: Vec<usize> = lines
         .iter()
         .filter(|l| l.starts_with("{\"row\":"))
@@ -428,7 +424,6 @@ fn read_only_gate_refuses_mutation_without_streaming() {
             && body.contains("\"statement_kind\":\"mutation\""),
         "structured refusal names the statement kind: {body}"
     );
-
     let (_s, after) = post_query(h.addr, "SELECT id FROM users");
     assert!(
         !after.contains("carol") && !after.contains("\"id\":3"),
@@ -441,7 +436,6 @@ fn cursor_resume_restreams_the_pinned_view() {
     let h = start_server();
     seed_users(h.addr);
     let token = open_cursor(h.addr);
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -465,7 +459,6 @@ fn authorization_scope_masks_foreign_tenant_and_principal_as_404() {
     let h = start_server();
     seed_users(h.addr);
     let token = open_cursor(h.addr);
-
     let (status, body) = request_collect(
         h.addr,
         "POST",
@@ -479,7 +472,6 @@ fn authorization_scope_masks_foreign_tenant_and_principal_as_404() {
         !body.contains(&token) && !body.to_ascii_lowercase().contains("forbidden"),
         "no existence leak: {body}"
     );
-
     let (status, body) = request_collect(
         h.addr,
         "POST",
@@ -489,7 +481,6 @@ fn authorization_scope_masks_foreign_tenant_and_principal_as_404() {
     );
     assert_eq!(status, 404, "cross-principal resume masked: {body}");
     assert!(body.contains("cursor_not_found"), "uniform code: {body}");
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -508,7 +499,6 @@ fn authorization_scope_masks_foreign_tenant_and_principal_as_404() {
 fn cursor_expiry_after_ttl_is_refused_410_to_owner() {
     let h = start_server();
     seed_users(h.addr);
-
     let (s, b) = put_config(h.addr, "stream.snapshot.ttl_ms", "1");
     assert_eq!(s, 200, "set ttl config: {b}");
 
@@ -534,7 +524,6 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
     let h = start_server();
     seed_users(h.addr);
     let token = open_cursor(h.addr);
-
     let (status, body) = post_cancel(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -545,14 +534,12 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
         body.contains("\"status\":\"cancelled\""),
         "cancel envelope: {body}"
     );
-
     let (status, body) = post_cancel(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
         &[TENANT_ACME, PRINCIPAL_ALICE],
     );
     assert_eq!(status, 200, "second cancel still 200: {body}");
-
     let (status, body) = request_collect(
         h.addr,
         "POST",
@@ -571,7 +558,6 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
 fn client_disconnect_midstream_tombstones_the_cursor() {
     let h = start_server();
     seed_big(h.addr, 20_000);
-
     let body = format!("{{\"query\": {}}}", json_string("SELECT id FROM big"));
     let request = format!(
         "POST /query/stream HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{}: {}\r\n{}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -588,7 +574,6 @@ fn client_disconnect_midstream_tombstones_the_cursor() {
         .expect("set read timeout");
     stream.write_all(request.as_bytes()).expect("write request");
     stream.shutdown(Shutdown::Write).expect("shutdown write");
-
     let mut prefix = Vec::new();
     let mut buf = [0u8; 512];
     let token = loop {
@@ -603,10 +588,8 @@ fn client_disconnect_midstream_tombstones_the_cursor() {
         }
         assert!(prefix.len() < 64 * 1024, "cursor frame not seen in prelude");
     };
-
     stream.shutdown(Shutdown::Both).ok();
     drop(stream);
-
     let deadline = Instant::now() + Duration::from_secs(10);
     let (status, resume_body) = loop {
         let result = request_collect(

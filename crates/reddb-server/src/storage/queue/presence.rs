@@ -200,15 +200,12 @@ mod tests {
         let reg = ConsumerPresenceRegistry::new();
         let t0 = 1_000_000_000_000_u64;
         reg.heartbeat("orders", "workers", "w1", 0, t0);
-
         let in_ttl = t0 + (TTL_MS - 1) * MS_NS;
         assert_eq!(reg.snapshot(in_ttl, TTL_MS)[0].state, PresenceState::Active);
-
         let in_stale = t0 + (TTL_MS + 1) * MS_NS;
         let row = &reg.snapshot(in_stale, TTL_MS)[0];
         assert_eq!(row.state, PresenceState::Stale);
         assert_eq!(row.last_seen_age_ms, TTL_MS + 1);
-
         let in_expired = t0 + (TTL_MS * 2 + 1) * MS_NS;
         assert_eq!(
             reg.snapshot(in_expired, TTL_MS)[0].state,
@@ -239,7 +236,6 @@ mod tests {
     fn count_active_by_group_segregates_queue_and_group() {
         let reg = ConsumerPresenceRegistry::new();
         let t0 = 1_000_000_000_000_u64;
-
         reg.heartbeat("orders", "workers", "w1", 0, t0);
         reg.heartbeat("orders", "workers", "w2", 0, t0);
         reg.heartbeat("orders", "audit", "a1", 0, t0);
@@ -257,7 +253,6 @@ mod tests {
     fn aliveness_is_heartbeat_driven_not_pending_driven() {
         let reg = ConsumerPresenceRegistry::new();
         let t0 = 1_000_000_000_000_u64;
-
         reg.heartbeat("q", "g", "idle_poller", 0, t0);
         reg.heartbeat("q", "g", "stuck_with_leases", 5, t0 - (TTL_MS * 3) * MS_NS);
 

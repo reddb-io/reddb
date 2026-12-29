@@ -87,27 +87,22 @@ impl CompactProjRow {
             flags: 0,
         }
     }
-
     #[inline]
     pub const fn is_present(self) -> bool {
         (self.flags & FLAG_PRESENT) != 0
     }
-
     #[inline]
     pub const fn group_kind(self) -> u64 {
         (self.flags >> GROUP_KIND_SHIFT) & GROUP_KIND_MASK
     }
-
     #[inline]
     pub const fn agg_is_valid(self, slot: usize) -> bool {
         ((self.flags >> (AGG_VALID_SHIFT + slot as u32)) & 1) != 0
     }
-
     #[inline]
     pub const fn agg_is_int(self, slot: usize) -> bool {
         ((self.flags >> (AGG_IS_INT_SHIFT + slot as u32)) & 1) != 0
     }
-
     #[inline]
     pub fn agg_as_f64(self, slot: usize) -> Option<f64> {
         if !self.agg_is_valid(slot) {
@@ -119,7 +114,6 @@ impl CompactProjRow {
             Some(f64::from_bits(self.val_bits[slot]))
         }
     }
-
     #[inline]
     pub fn agg_as_value(self, slot: usize) -> Value {
         if !self.agg_is_valid(slot) {
@@ -136,7 +130,6 @@ impl CompactProjRow {
             Value::Float(f64::from_bits(self.val_bits[slot]))
         }
     }
-
     #[inline]
     pub fn encode_into(&self, dst: &mut [u8]) {
         debug_assert_eq!(dst.len(), COMPACT_PROJ_ROW_BYTES);
@@ -149,7 +142,6 @@ impl CompactProjRow {
         dst[48..56].copy_from_slice(&self.val_bits[2].to_ne_bytes());
         dst[56..64].copy_from_slice(&self.flags.to_ne_bytes());
     }
-
     #[inline]
     pub fn decode_from(src: &[u8]) -> Self {
         debug_assert_eq!(src.len(), COMPACT_PROJ_ROW_BYTES);
@@ -180,7 +172,6 @@ impl ProjectedRange {
     pub fn admits_projected(&self, value: Option<f64>) -> bool {
         value.is_some_and(|value| value >= self.low as f64 && value <= self.high as f64)
     }
-
     #[inline]
     pub fn admits_value(&self, value: Option<&Value>) -> Option<bool> {
         match value {
@@ -189,7 +180,6 @@ impl ProjectedRange {
             Some(_) => None,
         }
     }
-
     #[inline]
     pub fn admits_row(&self, row: &CompactProjRow) -> Option<bool> {
         if !row.agg_is_valid(self.slot) {
@@ -300,7 +290,6 @@ impl TextGroupDict {
         self.bytes_estimated = self.bytes_estimated.saturating_add(added);
         Some(idx)
     }
-
     #[inline]
     fn get(&self, idx: u32) -> Option<&Arc<str>> {
         self.strings.get(idx as usize)
@@ -329,7 +318,6 @@ impl SqlProjectionGeneration {
     fn total_rows(&self) -> usize {
         self.base_row_count.saturating_add(self.overlay_row_count)
     }
-
     #[inline]
     fn base_tile_rows(&self, tile_idx: usize) -> usize {
         let start = tile_idx * ROWS_PER_ELASTIC_TILE;
@@ -337,7 +325,6 @@ impl SqlProjectionGeneration {
             .saturating_sub(start)
             .min(ROWS_PER_ELASTIC_TILE)
     }
-
     #[inline]
     fn overlay_tile_rows(&self, tile_idx: usize) -> usize {
         let start = tile_idx * ROWS_PER_ELASTIC_TILE;
@@ -519,7 +506,6 @@ impl ElasticParallelIntGroupState {
             }
         }
     }
-
     #[inline]
     fn merge(&mut self, other: &Self, agg_slot_count: usize) {
         self.rows += other.rows;
@@ -660,7 +646,6 @@ impl ElasticSqlProjectionCache {
             fallback_repair_aborted: AtomicU64::new(0),
         }
     }
-
     #[inline]
     fn record_fallback(&self, reason: FallbackReason) {
         self.fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -943,7 +928,6 @@ impl ElasticSqlProjectionCache {
                         }
                         return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
                     }
-
                     self.invalidations.fetch_add(1, Ordering::Relaxed);
                     let removed_prev = {
                         let mut state = self.state.lock();
@@ -962,7 +946,6 @@ impl ElasticSqlProjectionCache {
                         retired_prev: removed_prev,
                     });
                 }
-
                 if !self.pool.is_accepting_admissions() {
                     return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
                 }
@@ -1211,11 +1194,9 @@ impl ElasticSqlProjectionCache {
         };
         let boundary = key.boundary_tag();
         let limit_bytes = view.read_bytes_max();
-
         let mut captured_at = self.clock.fetch_add(1, Ordering::SeqCst);
         let mut revisions_cur = manager.checkpoint_revisions();
         let mut removed_cur = sorted_dedup_removed(manager);
-
         let expected_base_rows = usize::try_from(view.total_entities()).unwrap_or(usize::MAX);
         if expected_base_rows == usize::MAX {
             return Ok(Err(FallbackReason::BudgetDenied));
@@ -1231,7 +1212,6 @@ impl ElasticSqlProjectionCache {
         let mut text_dict = TextGroupDict::default();
         let mut all_agg_values_int = true;
         let mut prev_entity_id: Option<u64> = None;
-
         let mut base_rows = BaseRowReader::new(request);
         let mut cursor = view.source().cursor()?;
         while let Some(rec_id) = cursor.peek_id()? {
@@ -1292,14 +1272,12 @@ impl ElasticSqlProjectionCache {
             }
             base_row_count += 1;
         }
-
         let used_base_tiles = base_row_count.div_ceil(ROWS_PER_ELASTIC_TILE);
         while base_tiles_mut.len() > used_base_tiles {
             if let Some(extra) = base_tiles_mut.pop() {
                 self.pool.retire_mut(extra);
             }
         }
-
         let resident_ids = view.resident_identities();
         let mut overlay_rows: BTreeMap<u64, CompactProjRow> = BTreeMap::new();
         for id in resident_ids {
@@ -1337,7 +1315,6 @@ impl ElasticSqlProjectionCache {
                 }
             }
         }
-
         let mut revisions_after = manager.checkpoint_revisions();
         let mut removed_after = sorted_dedup_removed(manager);
         let mut catchup_pass = 0usize;
@@ -1435,7 +1412,6 @@ impl ElasticSqlProjectionCache {
             self.build_catchup_rows
                 .fetch_add(catchup_rows_total, Ordering::Relaxed);
         }
-
         let overlay_row_count = overlay_rows.len();
         let overlay_tile_count = overlay_row_count.div_ceil(ROWS_PER_ELASTIC_TILE);
         let Some(mut overlay_tiles_mut) = self.pool.try_acquire_tiles(overlay_tile_count, boundary)
@@ -1452,7 +1428,6 @@ impl ElasticSqlProjectionCache {
                 row,
             );
         }
-
         let aux_bytes = estimate_generation_aux_bytes(
             base_tile_max_ids.len(),
             removed_cur.len(),
@@ -1501,7 +1476,6 @@ impl ElasticSqlProjectionCache {
             _aux_guard: aux_guard,
         })))
     }
-
     #[allow(clippy::too_many_arguments)]
     fn repair_generation_pinned(
         &self,
@@ -1530,7 +1504,6 @@ impl ElasticSqlProjectionCache {
 
         let boundary = key.boundary_tag();
         let limit_bytes = view.read_bytes_max();
-
         const WORDS_PER_TILE: usize = ROWS_PER_ELASTIC_TILE / 64;
         let mut dirty_tile_masks: HashMap<usize, [u64; WORDS_PER_TILE]> = HashMap::new();
         let mut dirty_overlay_ids: Vec<EntityId> = Vec::new();
@@ -1544,7 +1517,6 @@ impl ElasticSqlProjectionCache {
                 dirty_overlay_ids.push(id);
             }
         }
-
         let dirty_tile_count = dirty_tile_masks.len();
         let Some(mut replacement_base_muts) =
             self.pool.try_acquire_tiles(dirty_tile_count, boundary)
@@ -1557,11 +1529,9 @@ impl ElasticSqlProjectionCache {
         let mut xid_bounds = (prev.min_xid, prev.max_xid);
         let mut new_base_tiles = prev.base_tiles.clone();
         let mut repaired_slots_count = 0u64;
-
         let mut dirty_tiles_sorted: Vec<(usize, [u64; WORDS_PER_TILE])> =
             dirty_tile_masks.into_iter().collect();
         dirty_tiles_sorted.sort_unstable_by_key(|(tile_idx, _)| *tile_idx);
-
         for (tile_idx, words) in dirty_tiles_sorted {
             let mut tile_mut = replacement_base_muts
                 .pop()
@@ -1604,7 +1574,6 @@ impl ElasticSqlProjectionCache {
             }
             new_base_tiles[tile_idx] = tile_mut.freeze();
         }
-
         let mut repaired_overlay_count = 0u64;
         let (new_overlay_tiles, new_overlay_row_count) = if dirty_overlay_ids.is_empty() {
             (prev.overlay_tiles.clone(), prev.overlay_row_count)
@@ -1612,7 +1581,6 @@ impl ElasticSqlProjectionCache {
             let dirty_set: HashSet<EntityId> = dirty_overlay_ids.iter().copied().collect();
             let mut merged_overlay: Vec<CompactProjRow> =
                 Vec::with_capacity(prev.overlay_row_count + dirty_overlay_ids.len());
-
             for (t_idx, tile) in prev.overlay_tiles.iter().enumerate() {
                 let count = prev.overlay_tile_rows(t_idx);
                 for slot in 0..count {
@@ -1622,7 +1590,6 @@ impl ElasticSqlProjectionCache {
                     }
                 }
             }
-
             for id in dirty_overlay_ids {
                 let mut row_opt: Option<CompactProjRow> = None;
                 let mut row_unsupported = false;
@@ -1670,7 +1637,6 @@ impl ElasticSqlProjectionCache {
                 new_count,
             )
         };
-
         if !hides_later_changes
             && (manager.checkpoint_revisions() != expected_revisions
                 || sorted_dedup_removed(manager).as_slice() != expected_removed)
@@ -1681,7 +1647,6 @@ impl ElasticSqlProjectionCache {
             }
             return Ok(Err(FallbackReason::RacedMutation));
         }
-
         let aux_bytes = estimate_generation_aux_bytes(
             prev.base_tile_max_ids.len(),
             expected_removed.len(),
@@ -1753,7 +1718,6 @@ impl ElasticSqlProjectionCache {
         }
         Ok(outcome)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_execute_backed_agg(
         &self,
@@ -1909,7 +1873,6 @@ impl ElasticSqlProjectionCache {
         }
         Ok(ElasticProjectionScanOutcome::Handled(()))
     }
-
     #[allow(clippy::too_many_arguments)]
     fn fold_generation_parallel_exact_int(
         gen: &SqlProjectionGeneration,
@@ -1924,7 +1887,6 @@ impl ElasticSqlProjectionCache {
     {
         let base_tile_count = gen.base_tiles.len();
         let mut merged = HashMap::<ElasticFoldGroupKey, ElasticParallelIntGroupState>::new();
-
         let part_results: Vec<
             Result<HashMap<ElasticFoldGroupKey, ElasticParallelIntGroupState>, RedDBError>,
         > = std::thread::scope(|scope| {
@@ -2009,7 +1971,6 @@ impl ElasticSqlProjectionCache {
                 }
             }
         }
-
         for (tile_idx, tile) in gen.overlay_tiles.iter().enumerate() {
             let count = gen.overlay_tile_rows(tile_idx);
             let slice = tile.as_slice();
@@ -2671,7 +2632,6 @@ mod tests {
             .elastic_sql_projection_stats()
             .expect("projection cache initialized");
         assert_eq!(stats1.builds, 0);
-
         let run2 = run_group_agg_map(&rt, sql);
         assert_eq!(run2, oracle_initial);
         let stats2 = rt
@@ -2681,13 +2641,11 @@ mod tests {
         assert_eq!(stats2.builds, 1);
         assert_eq!(stats2.hits, 1);
         assert!(stats2.covered_snapshot_scans >= 1);
-
         assert!(
             manager.backing_is_free(),
             "elastic projection must never retain any Arc/Weak handle to backing.source"
         );
         assert!(rt.memory_accounting().elastic_accel_bytes() > 0);
-
         let run3 = run_group_agg_map(&rt, sql);
         assert_eq!(run3, oracle_initial);
         let stats3 = rt
@@ -2697,7 +2655,6 @@ mod tests {
         assert_eq!(stats3.builds, 1);
         assert_eq!(stats3.repairs, 0);
         assert_eq!(stats3.hits, 2);
-
         for i in (1..=64i64).step_by(2) {
             rt.execute_query(&format!(
                 "UPDATE accounts SET tenant = 't{}', balance = {} WHERE id = {}",
@@ -2713,7 +2670,6 @@ mod tests {
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (9001, 't_new', 5000, 'p'), (9002, NULL, 777, 'p')",
         )
         .expect("sparse insert");
-
         let after_repair = run_group_agg_map(&rt, sql);
         let stats_after_repair = rt
             .memory_accounting()
@@ -2723,7 +2679,6 @@ mod tests {
         assert!(stats_after_repair.repaired_base_slots > 0);
         assert!(stats_after_repair.repaired_overlay_rows > 0);
         assert!(manager.backing_is_free());
-
         rt.memory_accounting()
             .shed_elastic_accelerators_under_pressure(1, Some((95, 100)), true, 0);
         assert_eq!(rt.memory_accounting().elastic_accel_bytes(), 0);
@@ -2770,7 +2725,6 @@ mod tests {
             0
         );
         assert_eq!(rt_edge.memory_accounting().elastic_accel_bytes(), 0);
-
         let dir_tx = tempfile::tempdir().expect("tx fixture");
         let rt_tx = open_persistent_runtime(&dir_tx, "tx.rdb", 512 * 1024 * 1024);
         rt_tx
@@ -2802,7 +2756,6 @@ mod tests {
                 .builds,
             1
         );
-
         rt_tx.execute_query("BEGIN").unwrap();
         rt_tx
             .execute_query("INSERT INTO items (id, grp, amt) VALUES (9000, 0, 9000)")
@@ -2812,10 +2765,8 @@ mod tests {
         let tx_g0 = res_tx.get("Integer(0)").copied().unwrap();
         assert_eq!(tx_g0, (before_g0.0 + 1, before_g0.1 + 9000));
         rt_tx.execute_query("ROLLBACK").unwrap();
-
         let after_rb = run_group_agg_map(&rt_tx, sql);
         assert_eq!(after_rb, before);
-
         rt_tx
             .execute_query("UPDATE items SET amt = 25 WHERE id <= 600")
             .unwrap();
@@ -2869,7 +2820,6 @@ mod tests {
             }
         }
         rt.checkpoint().expect("checkpoint");
-
         let sum_sql =
             "SELECT region, COUNT(*), SUM(amount) FROM ledger GROUP BY region ORDER BY region";
         let t_oracle_start = std::time::Instant::now();
@@ -2902,7 +2852,6 @@ mod tests {
         }
         let avg_hit_us = t_hit_start.elapsed().as_micros() / 4;
         assert_eq!(hit_res, oracle);
-
         let serial_sql = "SELECT region, COUNT(amount), SUM(amount) FROM ledger GROUP BY region";
         let t_serial_start = std::time::Instant::now();
         let mut serial_res = BTreeMap::new();
@@ -2942,7 +2891,6 @@ mod tests {
             st.covered_snapshot_scans,
             rt.memory_accounting().elastic_slab_pool_stats()
         );
-
         let minmax_sql =
             "SELECT region, COUNT(amount), MIN(amount), MAX(amount) FROM ledger GROUP BY region";
         let mm1 = rt.execute_query(minmax_sql).expect("minmax 1");
@@ -2966,7 +2914,6 @@ mod tests {
         let mm1_map = to_map(mm1);
         assert_eq!(mm1_map, to_map(mm2));
         assert_eq!(mm1_map, to_map(mm3));
-
         rt.execute_query("UPDATE ledger SET amount = amount + 500 WHERE id <= 20")
             .expect("update 20");
         rt.checkpoint().expect("re-checkpoint");
@@ -2978,7 +2925,6 @@ mod tests {
                 .invalidations
                 >= 1
         );
-
         drop(rt);
         let rt2 = open_persistent_runtime(&dir, "stage2_par.rdb", 256 * 1024 * 1024);
         let reopen_oracle = run_group_agg_map(&rt2, sum_sql);
@@ -3028,7 +2974,6 @@ mod tests {
         assert_eq!(st1.fallbacks, 1);
         assert_eq!(st1.fallback_warming_observations, 1);
         assert_eq!(sum_fallback_reasons(&st1), st1.fallbacks);
-
         assert_eq!(run_group_agg_map(&rt, sql), expected);
         assert_eq!(run_group_agg_map(&rt, sql), expected);
         let st2 = rt
@@ -3040,11 +2985,9 @@ mod tests {
         assert_eq!(st2.serial_hits + st2.parallel_hits, st2.hits);
         assert!(st2.last_effective_workers >= 1);
         assert_eq!(sum_fallback_reasons(&st2), st2.fallbacks);
-
         rt.execute_query("UPDATE orders SET amt = amt + 5 WHERE id < 400")
             .expect("update 400");
         rt.checkpoint().expect("forced checkpoint after updates");
-
         let rt_bg = rt.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -3073,7 +3016,6 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().expect("join writer");
-
         let final_agg = run_group_agg_map(&rt, sql);
         let st_final = rt
             .memory_accounting()
@@ -3104,7 +3046,6 @@ mod tests {
                 .backing_is_free(),
             "projection must keep backing_is_free() == true"
         );
-
         drop(rt);
         let rt_oracle = open_persistent_runtime(&dir, "c5_gc_recovery.rdb", 256 * 1024 * 1024);
         assert_eq!(final_agg, run_group_agg_map(&rt_oracle, sql));
@@ -3140,7 +3081,6 @@ mod tests {
             .expect("stats");
         assert_eq!(before.cached_entries, 1);
         assert_eq!(before.hits, 1);
-
         let gov = rt.hardware_governor();
         let vcpus = rt.hardware_envelope().effective_vcpus.max(1.0);
         let budget_usec = (2.0 * vcpus * 1_000_000.0) as u64;
@@ -3201,7 +3141,6 @@ mod tests {
         assert_eq!(after_cpu.cached_entries, 1);
         assert_eq!(after_cpu.hits, 2);
         assert_eq!(after_cpu.pressure_evictions, 0);
-
         let mem_posture = gov.evaluate_sample(
             HostPressureSample {
                 memory_psi: Some(PsiMetric {
@@ -3245,7 +3184,6 @@ mod tests {
             .expect("stats");
         assert_eq!(after_mem.cached_entries, 0);
         assert!(after_mem.pressure_evictions >= 1);
-
         assert_eq!(run_group_agg_map(&rt, sql), expected);
         let after_frozen = rt
             .memory_accounting()

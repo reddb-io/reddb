@@ -370,7 +370,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let mut inner_columns = BTreeSet::new();
         if let Some(predicate) = &inner.where_expr {
             collect_expr_columns(

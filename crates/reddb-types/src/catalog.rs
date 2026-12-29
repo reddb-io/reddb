@@ -12,7 +12,6 @@ impl TableProfile {
             Self::Ledger => "ledger",
         }
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -39,7 +38,6 @@ impl KvProfile {
             Self::Vault => "vault",
         }
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -65,7 +63,6 @@ impl GraphProfile {
             Self::Tree => "tree",
         }
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -90,7 +87,6 @@ impl TimeSeriesProfile {
             Self::Metrics => "metrics",
         }
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -115,7 +111,6 @@ impl VectorIndexStrategy {
             Self::Turbo => "turbo",
         }
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -234,7 +229,6 @@ impl SubscriptionOperation {
             Self::Delete => "DELETE",
         }
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.to_ascii_uppercase().as_str() {
@@ -273,7 +267,6 @@ impl AnalyticsOutput {
             Self::Centrality => "centrality",
         }
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
@@ -339,7 +332,6 @@ impl ModerateDegradedMode {
             Self::Closed => "closed",
         }
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -366,7 +358,6 @@ impl ModerateRejectAction {
             Self::Redact => "redact",
         }
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -945,7 +936,6 @@ mod tests {
             ColumnMaskingFunction::Email
         );
         assert!(ColumnMaskingFunction::from_spec("unknown()").is_err());
-
         assert_eq!(
             ColumnMaskingFunction::Email.mask_value(&Value::text("alice@example.com")),
             Value::text("a***@example.com")

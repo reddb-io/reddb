@@ -97,7 +97,6 @@ impl Engine {
             }),
         })
     }
-
     #[napi(ts_return_type = "Promise<string>")]
     pub fn call(&self, request: String) -> AsyncTask<CallTask> {
         AsyncTask::new(CallTask {
@@ -105,12 +104,10 @@ impl Engine {
             request,
         })
     }
-
     #[napi]
     pub fn call_sync(&self, request: String) -> Result<String> {
         self.inner.call(&request)
     }
-
     #[napi]
     pub fn close(&self) -> Result<()> {
         let mut state = self.inner.state.lock().map_err(|_| closed_error())?;

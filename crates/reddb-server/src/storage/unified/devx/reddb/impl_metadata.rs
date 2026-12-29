@@ -141,12 +141,10 @@ impl RedDB {
         if self.options.read_only || self.is_replica_role() {
             return Ok(());
         }
-
         if self.options.mode == StorageMode::Persistent {
             let Some(_) = self.path() else {
                 return Ok(());
             };
-
             let _publication = self.store.vault_publication_lock.lock();
             let Ok(mut metadata) = self.load_or_bootstrap_physical_metadata(true) else {
                 return Ok(());
@@ -397,7 +395,6 @@ impl RedDB {
         {
             return Ok(());
         }
-
         let Some(state) = self.native_physical_state() else {
             return Ok(());
         };
@@ -1538,14 +1535,12 @@ impl RedDB {
         let Some(_) = self.path() else {
             return Err("database path is not available".into());
         };
-
         let _publication = self.store.vault_publication_lock.lock();
         let one_file = self.is_one_file_without_pages();
         let mut metadata = match one_file {
             true => self.metadata_of_one_file()?,
             false => self.load_or_bootstrap_physical_metadata(true)?,
         };
-
         if !one_file {
             if metadata.indexes.is_empty() {
                 metadata.indexes = self
@@ -1958,7 +1953,6 @@ mod catalog_observation_tests {
         use crate::storage::engine::PAGE_SIZE;
         use reddb_file::VfsFile;
         use std::fs;
-
         let disk_image = |store: &crate::storage::UnifiedStore| {
             store
                 .pager()
@@ -2032,7 +2026,6 @@ mod catalog_observation_tests {
                 }
             }
         }
-
         let mut inconsistent = header;
         inconsistent.manifest_checksum ^= 1;
         store.update_physical_file_header(inconsistent).unwrap();
@@ -2351,7 +2344,6 @@ mod catalog_observation_tests {
             reconciliation_reads, observation_reads,
             "catalog reconciliation must not reread artifact pages per index"
         );
-
         let page_id = native.header.vector_artifact_page;
         let mut page = pager.read_page(page_id).expect("artifact directory");
         page.as_bytes_mut()[crate::storage::engine::HEADER_SIZE..].fill(0);

@@ -118,7 +118,6 @@ impl JsonValue {
     pub fn array(items: Vec<JsonValue>) -> JsonValue {
         JsonValue::Array(items)
     }
-
     #[deprecated(note = "Use crate::json::canonicalize_v1 for external documents")]
     pub fn to_json_string(&self) -> String {
         crate::serde_json::Value::from(self.clone()).to_string_compact()

@@ -185,7 +185,6 @@ fn legacy_defaults_and_corruption() {
             "typed failure for retired model {retired}"
         );
     }
-
     let named = |name: &str, model: &str| {
         let mut value = collection_contract_to_json(&contract());
         value["name"] = reddb_types::json::Value::String(name.into());

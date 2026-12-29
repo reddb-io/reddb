@@ -505,21 +505,18 @@ mod tests {
             label: "knows".to_string(),
         };
         let traverser = Traverser::with_value(edge);
-
         let out_v = EdgeVertexStep::out_v();
         let result = out_v.process_traverser(traverser.clone());
         if let StepResult::Emit(t) = result {
             assert_eq!(t.len(), 1);
             assert!(matches!(t[0].value(), TraverserValue::Vertex(id) if id == "v2"));
         }
-
         let in_v = EdgeVertexStep::in_v();
         let result = in_v.process_traverser(traverser.clone());
         if let StepResult::Emit(t) = result {
             assert_eq!(t.len(), 1);
             assert!(matches!(t[0].value(), TraverserValue::Vertex(id) if id == "v1"));
         }
-
         let both_v = EdgeVertexStep::both_v();
         let result = both_v.process_traverser(traverser);
         if let StepResult::Emit(t) = result {

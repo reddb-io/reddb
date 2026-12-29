@@ -71,7 +71,6 @@ fn normalize_params(params: &Argon2Params) -> Argon2Params {
 
 fn initialize(ctx: &mut Context) {
     let mut h0 = Blake2b::new(64);
-
     h0.update(&ctx.params.p.to_le_bytes());
     h0.update(&ctx.params.tag_len.to_le_bytes());
     h0.update(&ctx.params.m_cost.to_le_bytes());
@@ -92,12 +91,9 @@ fn initialize(ctx: &mut Context) {
     h0.update(ctx.ad);
 
     let h0_hash = h0.finalize();
-
     for l in 0..ctx.params.p {
         let lane_start = (l * (ctx.params.m_cost / ctx.params.p)) as usize;
-
         fill_block_h_prime(&h0_hash, 0, l, &mut ctx.memory[lane_start]);
-
         fill_block_h_prime(&h0_hash, 1, l, &mut ctx.memory[lane_start + 1]);
     }
 }
@@ -107,7 +103,6 @@ fn fill_block_h_prime(h0: &[u8], j: u32, l: u32, block: &mut Block) {
     input.extend_from_slice(h0);
     input.extend_from_slice(&j.to_le_bytes());
     input.extend_from_slice(&l.to_le_bytes());
-
     let length = 1024u32;
     let mut initial = Vec::with_capacity(4 + input.len());
     initial.extend_from_slice(&length.to_le_bytes());
@@ -116,10 +111,8 @@ fn fill_block_h_prime(h0: &[u8], j: u32, l: u32, block: &mut Block) {
     let mut v = Blake2b::new_keyed(64, &[]);
     v.update(&initial);
     let mut prev_hash = v.finalize();
-
     for i in 0..16 {
         let slice = &mut block.0[i * 8..(i + 1) * 8];
-
         for k in 0..8 {
             slice[k] = u64::from_le_bytes(prev_hash[k * 8..(k + 1) * 8].try_into().unwrap());
         }
@@ -147,22 +140,18 @@ fn fill_memory_blocks(ctx: &mut Context) {
                     if t == 0 && i < 2 {
                         continue;
                     }
-
                     let prev_idx = if i > 0 {
                         lane_offset + i - 1
                     } else {
                         lane_offset + lane_len - 1
                     };
-
                     let first_pass_first_half = t == 0 && l == 0 && i < lane_len / 2;
                     let ref_idx =
                         index_alpha(ctx, t, l, i, prev_idx, lane_len, first_pass_first_half);
-
                     let mut curr_block = ctx.memory[prev_idx as usize];
                     let ref_block = &ctx.memory[ref_idx as usize];
 
                     compress_block(&mut curr_block, ref_block);
-
                     if t == 0 {
                         ctx.memory[(lane_offset + i) as usize] = curr_block;
                     } else {
@@ -191,7 +180,6 @@ fn index_alpha(
     } else {
         0
     };
-
     let mut mixer = ctx.params.m_cost as u64;
     mixer ^= (ctx.params.t_cost as u64) << 16;
     mixer ^= (ctx.params.p as u64) << 8;
@@ -266,7 +254,6 @@ fn mix_round_16(v: &mut [u64; 16]) {
     g(v, 1, 5, 9, 13);
     g(v, 2, 6, 10, 14);
     g(v, 3, 7, 11, 15);
-
     g(v, 0, 5, 10, 15);
     g(v, 1, 6, 11, 12);
     g(v, 2, 7, 8, 13);
@@ -300,7 +287,6 @@ fn finalize(ctx: &mut Context) -> Vec<u8> {
         let idx = l * lane_len + lane_len - 1;
         xor_block(&mut final_block, &ctx.memory[idx as usize]);
     }
-
     let mut result = Vec::with_capacity(ctx.params.tag_len as usize);
     let mut final_bytes = [0u8; 1024];
     for (i, value) in final_block.0.iter().enumerate() {

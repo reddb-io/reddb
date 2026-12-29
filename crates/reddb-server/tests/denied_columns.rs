@@ -1103,14 +1103,12 @@ fn kept_tag_names_are_never_old() {
         must(&runtime, &format!("CREATE TIMESERIES {table}"));
         add(&runtime, table, "zone");
     }
-
     shows(&runtime, "net", 1);
     add(&runtime, "net", "city");
     for _ in 0..2 {
         refuses(&runtime, "net");
         shows(&runtime, "cpu", 1);
     }
-
     let in_memory = || {
         let store = runtime.db().store();
         let series = store.get_collection("red.timeseries.series");
@@ -1123,13 +1121,11 @@ fn kept_tag_names_are_never_old() {
     runtime.checkpoint().expect("checkpoint");
     assert_eq!(in_memory(), before, "the checkpoint left series in memory");
     refuses(&runtime, "disk");
-
     shows(&runtime, "again", 1);
     must(&runtime, "DROP TIMESERIES again");
     must(&runtime, "CREATE TIMESERIES again");
     add(&runtime, "again", "city");
     refuses(&runtime, "again");
-
     shows(&runtime, "undone", 1);
     must(&runtime, "BEGIN");
     add(&runtime, "undone", "city");
@@ -1137,7 +1133,6 @@ fn kept_tag_names_are_never_old() {
     let _ = run(&runtime, "any", "SELECT tags FROM undone");
     add(&runtime, "undone", "city");
     refuses(&runtime, "undone");
-
     let other = open(&dir.path().join("other.rdb"));
     must(&other, "CREATE TIMESERIES cpu");
     add(&other, "cpu", "city");
@@ -1146,7 +1141,6 @@ fn kept_tag_names_are_never_old() {
         refuses(&other, "cpu");
     }
     drop(other);
-
     runtime.checkpoint().expect("checkpoint");
     drop(runtime);
     let runtime = open(&path);

@@ -116,12 +116,10 @@ impl SeedAuthority {
                 presented: request.target_cluster,
             });
         }
-
         let allowed_kind = match self.allowlist.get(&request.identity) {
             Some(kind) => *kind,
             None => return Err(JoinRejection::UnauthorizedPeer(request.identity)),
         };
-
         if allowed_kind != request.kind {
             return Err(JoinRejection::KindMismatch {
                 identity: request.identity,
@@ -129,7 +127,6 @@ impl SeedAuthority {
                 requested: request.kind,
             });
         }
-
         let member = ClusterMember::joined_empty(request.identity, request.kind);
         let outcome = self.catalog.admit(member);
         Ok(JoinGrant {
@@ -178,7 +175,6 @@ mod tests {
             .evaluate_join(req)
             .expect("authorized join should succeed");
         assert_eq!(grant.outcome, AdmissionOutcome::Admitted);
-
         assert!(seed.catalog().is_authorized(&ident("CN=node-c")));
         assert_eq!(grant.snapshot.cluster_id, cid());
         assert_eq!(grant.snapshot.members.len(), 3);
@@ -270,7 +266,6 @@ mod tests {
             MemberKind::Data,
         ))
         .unwrap();
-
         assert!(seed.catalog().is_autodetect_eligible(&ident("CN=node-c")));
         assert!(!seed.catalog().is_autodetect_eligible(&ident("CN=stranger")));
     }

@@ -181,7 +181,6 @@ impl<'rt> MutationEngine<'rt> {
             .runtime
             .prepare_entity_policies(&collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         self.enforce_insert_rls(&collection, &rows)?;
-
         self.runtime
             .apply_sync_moderation_gate(&collection, &mut rows)?;
 
@@ -391,7 +390,6 @@ impl<'rt> MutationEngine<'rt> {
                 (s.as_slice(), slots.as_slice())
             };
         let has_secondary_indexes = !indexed_slots.is_empty();
-
         let (target_schema, places): (Arc<Vec<String>>, Option<Vec<Option<usize>>>) = {
             let manager_schema = self.store.get_collection(&collection).and_then(|mgr| {
                 if mgr.column_schema().is_none() {
@@ -721,7 +719,6 @@ impl<'rt> MutationEngine<'rt> {
         }
         drop(publication);
         drop(topology_guard);
-
         self.runtime.invalidate_result_cache();
         let lsns = self
             .runtime
@@ -840,7 +837,6 @@ impl<'rt> MutationEngine<'rt> {
         if let Some(hook) = self.after_admission {
             hook();
         }
-
         if let Some(first) = rows.first().filter(|_| topology_guard.is_exclusive()) {
             self.maybe_auto_index_id(&collection, &first.fields);
         }
@@ -869,7 +865,6 @@ impl<'rt> MutationEngine<'rt> {
             &row.node_links,
             &row.vector_links,
         );
-
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
         let mut branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
         let transaction_xid = if self.keyed_previous.is_some() {
@@ -899,7 +894,6 @@ impl<'rt> MutationEngine<'rt> {
                 self.keyed_previous.flatten().as_slice(),
             )?;
         }
-
         let previous_fields = self
             .keyed_previous
             .flatten()
@@ -1117,7 +1111,6 @@ impl<'rt> MutationEngine<'rt> {
             return Err(err);
         }
         drop(publication);
-
         drop(topology_guard);
 
         if let Some(staged) = staged_primary {
@@ -1180,7 +1173,6 @@ impl<'rt> MutationEngine<'rt> {
                 }),
             ));
         }
-
         let lsns = if records.is_some() {
             self.runtime.invalidate_result_cache();
             self.runtime
@@ -1249,7 +1241,6 @@ impl<'rt> MutationEngine<'rt> {
             Vec::new()
         };
         let mut entities: Vec<UnifiedEntity> = Vec::with_capacity(n);
-
         let versioned = self.runtime.vcs_is_versioned(&collection)?;
         let branch_publication = versioned.then(|| self.store.vault_publication_lock.lock());
         let current_xid = match self.runtime.write_xid_closing(&collection, None) {
@@ -1262,7 +1253,6 @@ impl<'rt> MutationEngine<'rt> {
             }
             None => self.runtime.snapshot_manager().allocate_committed_xid(),
         };
-
         let ci_enabled = self
             .store
             .context_index()
@@ -1275,9 +1265,7 @@ impl<'rt> MutationEngine<'rt> {
             &collection,
             rows.first().map(|row| row.fields.as_slice()),
         );
-
         let table_arc: Arc<str> = Arc::from(collection.as_str());
-
         let shared_schema: Option<(Arc<Vec<String>>, Option<Vec<usize>>)> =
             rows.first().and_then(|first| {
                 let mut names = Vec::with_capacity(first.fields.len());
@@ -1432,7 +1420,6 @@ impl<'rt> MutationEngine<'rt> {
             branch_publication,
             add,
         )?;
-
         if needs_entity_fetch {
             for &id in &ids {
                 if let Some(entity) = self.store.get(&collection, id) {
@@ -1447,7 +1434,6 @@ impl<'rt> MutationEngine<'rt> {
                 }
             }
         }
-
         if has_secondary_indexes {
             let index_rows: Vec<(EntityId, Vec<(String, Value)>)> = ids
                 .iter()
@@ -1460,9 +1446,7 @@ impl<'rt> MutationEngine<'rt> {
                 .map_err(RedDBError::Internal)?;
         }
         drop(publication);
-
         drop(topology_guard);
-
         self.runtime.invalidate_result_cache();
         let lsns = self
             .runtime

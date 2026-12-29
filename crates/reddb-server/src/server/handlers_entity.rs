@@ -298,7 +298,6 @@ impl RedDBServer {
                 Ok(k) => k,
                 Err(e) => return json_error(400, e.to_string()),
             };
-
         let texts: Vec<String> = rows
             .iter()
             .map(|row| {
@@ -317,7 +316,6 @@ impl RedDBServer {
                 parts.join(" ")
             })
             .collect();
-
         let batch_client =
             crate::runtime::ai::batch_client::AiBatchClient::from_runtime(&self.runtime);
         let embeddings = match tokio::runtime::Handle::try_current() {
@@ -348,7 +346,6 @@ impl RedDBServer {
         {
             return json_error(400, err.to_string());
         }
-
         let mut embedded_count = 0usize;
         for (combined, dense) in texts.iter().zip(embeddings) {
             if dense.is_empty() || combined.trim().is_empty() {
@@ -440,7 +437,6 @@ impl RedDBServer {
             Ok(parsed) => parsed,
             Err(err) => return patch_error_response(400, &err),
         };
-
         if parsed.dry_run {
             return patch_dry_run_response(parsed.operations.len());
         }
@@ -1157,7 +1153,6 @@ pub(crate) fn process_batch_insert(
 
     let config = BatchInsertConfig::from_env();
     let now_ms = unix_time_ms();
-
     let cache_key = idempotency_key.filter(|k| !k.is_empty());
     if cache_key.is_some()
         && runtime
@@ -1186,7 +1181,6 @@ pub(crate) fn process_batch_insert(
             got: items.len(),
         });
     }
-
     let mut row_inputs = Vec::with_capacity(items.len());
     let store = runtime.db().store();
     for (index, item) in items.iter().enumerate() {
@@ -1555,7 +1549,6 @@ mod tests {
     }
 
     type Create = fn(&RedDBServer, &str, Vec<u8>) -> HttpResponse;
-
     const LISTS: [(&str, &str, Create, &str, &str); 4] = [
         (
             "people",
@@ -1618,7 +1611,6 @@ mod tests {
             assert_eq!(stored.status, 200, "{name}: {text}");
             assert!(text.contains(r#""count":2"#), "{name}: {text}");
             assert_eq!(how_many(&server.runtime, name), 2, "{name}");
-
             let new = format!("new_{name}");
             assert_eq!(bulk(&server, &new, create, good).status, 200, "{new}");
         }
@@ -1755,7 +1747,6 @@ mod tests {
         let response = server.handle_get_kv("typed", "missing");
         assert_eq!(response.status, 400);
         assert!(String::from_utf8_lossy(&response.body).contains("does not allow 'kv' reads"));
-
         server
             .runtime
             .execute_query("KV PUT legacy.'key' = 'value'")
@@ -1971,14 +1962,12 @@ mod tests {
                 assert_eq!(field("f0"), Some(value as f64), "{name}");
                 assert_eq!(field("x"), Some(1.0), "{name}");
             }
-
             let tried = br#"{"dry_run": true,
                 "operations": [{"op": "set", "path": "/f0", "value": 9}]}"#;
             let tried = server.handle_patch_kv("keys", "a", tried.to_vec());
             assert_eq!(tried.status, 200, "{name}");
             assert_eq!(kept(), before, "{name}");
             assert_eq!(field("f0"), Some(2.0), "{name}");
-
             let list = "KV PUT keys.b = [1, 2]";
             server.runtime.execute_query(list).expect(list);
             let read = kv_response(server, "keys", "b");
@@ -2200,7 +2189,6 @@ mod tests {
     fn batch_insert_happy_path_returns_200_with_count() {
         let server = make_server();
         create_table(&server, "CREATE TABLE events (id INTEGER, name TEXT)");
-
         let body = r#"[
             {"fields": {"id": 1, "name": "a"}},
             {"fields": {"id": 2, "name": "b"}},
@@ -2216,7 +2204,6 @@ mod tests {
     fn batch_insert_oversize_returns_413_before_storage() {
         let server = make_server();
         create_table(&server, "CREATE TABLE events (id INTEGER, name TEXT)");
-
         let max = 10_000;
         let mut body = String::from("[");
         for i in 0..(max + 1) {
@@ -2231,7 +2218,6 @@ mod tests {
         let text = String::from_utf8_lossy(&r.body);
         assert!(text.contains("BatchTooLarge"), "body={text}");
         assert!(text.contains("\"code\":\"BatchTooLarge\""), "body={text}");
-
         let scan = server.handle_scan("events", &Default::default());
         let scan_text = String::from_utf8_lossy(&scan.body);
         assert!(
@@ -2244,7 +2230,6 @@ mod tests {
     fn batch_insert_row_failure_rolls_back_whole_batch() {
         let server = make_server();
         create_table(&server, "CREATE TABLE events (id INTEGER, name TEXT)");
-
         let body = r#"[
             {"fields": {"id": 1, "name": "a"}},
             {"not_fields": {"id": 2}},
@@ -2255,7 +2240,6 @@ mod tests {
         let text = String::from_utf8_lossy(&r.body);
         assert!(text.contains("\"row_index\":1"), "body={text}");
         assert!(text.contains("RowParseFailure"), "body={text}");
-
         let scan = server.handle_scan("events", &Default::default());
         let scan_text = String::from_utf8_lossy(&scan.body);
         assert!(
@@ -2273,7 +2257,6 @@ mod tests {
         let r1 = post_batch(&server, "events", body, Some("replay-token-1"));
         assert_eq!(r1.status, 200);
         let body1 = String::from_utf8_lossy(&r1.body).to_string();
-
         let other_body = r#"[{"fields": {"id": 2, "name": "second"}}]"#;
         let r2 = post_batch(&server, "events", other_body, Some("replay-token-1"));
         assert_eq!(r2.status, 200);
@@ -2282,7 +2265,6 @@ mod tests {
             body1,
             "replay must return the committed body byte-for-byte"
         );
-
         let scan = server.handle_scan("events", &Default::default());
         assert_eq!(scan.status, 200);
         let page = crate::json::parse_json(std::str::from_utf8(&scan.body).unwrap()).unwrap();
@@ -2363,12 +2345,10 @@ mod tests {
             &server,
             "CREATE TABLE events (event_name TEXT, payload TEXT)",
         );
-
         let schema =
             r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#;
         reg::register(server.runtime().db().store().as_ref(), "click", schema)
             .expect("register schema");
-
         let body = r#"[
             {"fields": {"event_name": "click", "payload": "{\"url\":\"/a\"}"}},
             {"fields": {"event_name": "click", "payload": "{\"url\":\"/b\",\"extra\":1}"}}
@@ -2378,7 +2358,6 @@ mod tests {
         let text = String::from_utf8_lossy(&r.body);
         assert!(text.contains("RowSchemaRejected"), "body={text}");
         assert!(text.contains("\"row_index\":1"), "body={text}");
-
         let scan = server.handle_scan("events", &Default::default());
         let scan_text = String::from_utf8_lossy(&scan.body);
         assert!(
@@ -2569,14 +2548,12 @@ mod tests {
         assert_eq!(page.items.len(), 1, "a refused document is not there");
         let first = page.items[0].logical_id().raw();
         assert!(has_lifetime(&server, first));
-
         assert_eq!(post(r#"{"id": 2, "ttl": 3, "title": "x"}"#).status, 200);
         let page = server.runtime.scan_collection("t", None, 10).expect("scan");
         let mut ids = page.items.iter().map(|item| item.logical_id().raw());
         let second = ids.find(|id| *id != first).expect("the second");
         assert!(!has_lifetime(&server, second));
         assert!(read_all(&server).contains(r#""ttl":3"#));
-
         let put =
             |body: &str| server.handle_replace_document("t", second, body.as_bytes().to_vec());
         assert_eq!(put(r#"{"body": {"id": 3}, "title": "x"}"#).status, 400);

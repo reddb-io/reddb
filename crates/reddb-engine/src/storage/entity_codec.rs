@@ -42,7 +42,6 @@ pub fn required_file_capabilities(entity: &UnifiedEntity) -> u64 {
             required | reddb_file::native_value::required_file_capabilities(value)
         })
     }
-
     match &entity.data {
         EntityData::Row(row) => row.named.as_ref().map_or_else(
             || values(row.columns.iter()),
@@ -125,7 +124,6 @@ fn write_entity_impl(
             }
         };
     }
-
     let intern_table_row_names = paged_writer.is_some()
         && matches!(&entity.kind, EntityKind::TableRow { .. })
         && match &entity.data {
@@ -153,9 +151,7 @@ fn write_entity_impl(
             }
             _ => false,
         };
-
     write_varu64(buf, entity.id.raw());
-
     match &entity.kind {
         EntityKind::TableRow { table, row_id } => {
             let table = persistent_name(table);
@@ -219,7 +215,6 @@ fn write_entity_impl(
             write_varu64(buf, *position);
         }
     }
-
     match &entity.data {
         EntityData::Row(row) => {
             if row.named.is_some()
@@ -452,10 +447,8 @@ fn write_entity_impl(
             write_varu32(buf, msg.attempts);
         }
     }
-
     write_varu64(buf, entity.created_at);
     write_varu64(buf, entity.updated_at);
-
     write_varu32(buf, entity.embeddings().len() as u32);
     for emb in entity.embeddings() {
         write_varu32(buf, emb.name.len() as u32);
@@ -467,7 +460,6 @@ fn write_entity_impl(
         write_varu32(buf, emb.model.len() as u32);
         buf.extend_from_slice(emb.model.as_bytes());
     }
-
     write_varu32(buf, entity.cross_refs().len() as u32);
     for cross_ref in entity.cross_refs() {
         write_varu64(buf, cross_ref.source.raw());
@@ -481,7 +473,6 @@ fn write_entity_impl(
             write_varu64(buf, cross_ref.created_at);
         }
     }
-
     write_varu64(buf, entity.sequence_id);
 
     if format_version >= STORE_VERSION_V4 {
@@ -1587,7 +1578,6 @@ pub(super) fn project_table_row_for_group_agg<'a>(
         }
         _ => return Ok(ProjectedRowOutcome::NeedFullDecode),
     }
-
     let _ = reader
         .variable_u64()
         .map_err(super::metadata_codec::decode_error)?;

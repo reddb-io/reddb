@@ -288,7 +288,6 @@ pub(super) fn show_create_snapshot(
             "NOT_APPLICABLE: SHOW CREATE TABLE {collection} has no declared column schema"
         )));
     }
-
     let ddl = runtime
         .table_definition(contract, runtime.caller_is_platform_admin())?
         .to_script();
@@ -1864,7 +1863,6 @@ fn infer_document_columns(
         }
 
         document_count += 1;
-
         let mut record = |name: &str, value: &Value| {
             let entry = fields.entry(name.to_string()).or_insert(InferredColumn {
                 data_type: None,

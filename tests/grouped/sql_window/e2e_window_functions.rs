@@ -207,7 +207,6 @@ fn mixed_select_window_alongside_columns_does_not_promote_to_aggregate() {
     let mut ids: Vec<i64> = rows.iter().map(id_int).collect();
     ids.sort();
     assert_eq!(ids, vec![1, 2, 3]);
-
     for row in rows {
         match row.get("rn") {
             Some(Value::Integer(_)) | Some(Value::BigInt(_)) => {}

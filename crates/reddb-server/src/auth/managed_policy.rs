@@ -273,7 +273,6 @@ mod tests {
             .expect("register");
         assert!(entry.managed);
         assert_eq!(entry.resource_type, RESOURCE_TYPE_POLICY);
-
         let other = reg
             .register(
                 &store,
@@ -366,10 +365,8 @@ mod tests {
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
         };
-
         let d1 = gate.check_mutation(&store, &alice, &ctx, "p-baseline-readonly", PolicyOp::Put);
         assert!(matches!(d1, ManagedPolicyDecision::Allow { .. }), "{d1:?}");
-
         let d2 = gate.check_mutation(&store, &alice, &ctx, "p-baseline-readonly", PolicyOp::Put);
         assert!(matches!(d2, ManagedPolicyDecision::Allow { .. }), "{d2:?}");
 

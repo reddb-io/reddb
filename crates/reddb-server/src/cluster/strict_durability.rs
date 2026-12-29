@@ -935,7 +935,6 @@ mod tests {
         let mut progress = spec
             .track_write(42)
             .expect("invariant: valid spec tracks write");
-
         assert_eq!(
             progress.record_owner_local_durable(42),
             AckRecordOutcome::Accepted
@@ -948,9 +947,7 @@ mod tests {
             progress.record_ack("a3", ReplicaDurabilityClass::FullDurable, 42),
             AckRecordOutcome::Accepted
         );
-
         assert_eq!(progress.evaluate(), WriteDurabilityDecision::Pending);
-
         assert_eq!(
             progress.record_ack("b1", ReplicaDurabilityClass::FullDurable, 41),
             AckRecordOutcome::IgnoredBelowTargetLsn {
@@ -960,7 +957,6 @@ mod tests {
             }
         );
         assert_eq!(progress.evaluate(), WriteDurabilityDecision::Pending);
-
         assert_eq!(
             progress.record_ack("b1", ReplicaDurabilityClass::FullDurable, 42),
             AckRecordOutcome::Accepted
@@ -983,7 +979,6 @@ mod tests {
 
         for class in ineligible_classes {
             assert!(!class.is_strict_data_eligible());
-
             let invalid_spec = StrictQuorumSpec {
                 owner_id: "a1".to_owned(),
                 owner_region: "region-a".to_owned(),
@@ -1005,7 +1000,6 @@ mod tests {
                     excluded_ineligible_count: 1,
                 })
             );
-
             let mixed_spec = StrictQuorumSpec {
                 owner_id: "a1".to_owned(),
                 owner_region: "region-a".to_owned(),
@@ -1086,11 +1080,9 @@ mod tests {
             }
             other => panic!("unexpected error variant: {other:?}"),
         }
-
         let good_two = three_region_spec();
         assert_eq!(good_two.minimum_safe_remote_recovery_quorum(), Ok(2));
         assert_eq!(good_two.verify_quorum_intersection(), Ok(()));
-
         let valid_three_remote = StrictQuorumSpec {
             owner_id: "a1".to_owned(),
             owner_region: "region-a".to_owned(),
@@ -1119,7 +1111,6 @@ mod tests {
                 ..
             })
         ));
-
         let mut unbalanced = StrictQuorumSpec {
             owner_id: "a1".to_owned(),
             owner_region: "region-a".to_owned(),
@@ -1147,7 +1138,6 @@ mod tests {
         ));
         unbalanced.remote_recovery_quorum_min = 3;
         assert_eq!(unbalanced.verify_quorum_intersection(), Ok(()));
-
         let mut large_remotes = Vec::with_capacity(18);
         for idx in 1u32..=18u32 {
             large_remotes.push(replica(
@@ -1200,7 +1190,6 @@ mod tests {
         };
         let joint = JointQuorumSpec { old_spec, new_spec };
         assert_eq!(joint.validate(), Ok(()));
-
         let mut progress = joint
             .track_write(77)
             .expect("invariant: valid joint spec tracks write");
@@ -1217,7 +1206,6 @@ mod tests {
             AckRecordOutcome::Accepted
         );
         assert_eq!(progress.evaluate(), WriteDurabilityDecision::Pending);
-
         assert_eq!(
             progress.record_ack("d1", ReplicaDurabilityClass::FullDurable, 77),
             AckRecordOutcome::Accepted
@@ -1226,7 +1214,6 @@ mod tests {
             progress.evaluate(),
             WriteDurabilityDecision::ConfirmedStrict
         );
-
         let only_old: BTreeSet<String> = ["b1".to_owned(), "c1".to_owned()].into_iter().collect();
         let only_new: BTreeSet<String> = ["c1".to_owned(), "d1".to_owned()].into_iter().collect();
         let both: BTreeSet<String> = ["b1".to_owned(), "c1".to_owned(), "d1".to_owned()]
@@ -1243,7 +1230,6 @@ mod tests {
         let mut progress = spec
             .track_write(99)
             .expect("invariant: valid spec tracks write");
-
         assert_eq!(
             progress.record_owner_local_durable(99),
             AckRecordOutcome::Accepted
@@ -1256,10 +1242,8 @@ mod tests {
             progress.record_ack("a3", ReplicaDurabilityClass::FullDurable, 99),
             AckRecordOutcome::Accepted
         );
-
         progress.record_replica_failure("b1", "region-b killed");
         assert_eq!(progress.evaluate(), WriteDurabilityDecision::Pending);
-
         progress.record_replica_failure("c1", "region-c killed");
         assert!(matches!(
             progress.evaluate(),

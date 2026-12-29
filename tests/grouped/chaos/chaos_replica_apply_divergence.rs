@@ -29,7 +29,6 @@ fn replica_applier_fails_closed_on_lsn_collision_diff_payload() {
         ApplyOutcome::Applied
     );
     assert_eq!(applier.last_applied_lsn(), 7);
-
     let err = applier
         .apply(&db, &record(7, b"forged"), ApplyMode::Replica)
         .expect_err("divergence must fail closed");
@@ -42,7 +41,6 @@ fn replica_applier_fails_closed_on_lsn_collision_diff_payload() {
         }
         other => panic!("expected Divergence, got {other:?}"),
     }
-
     assert_eq!(
         applier
             .apply(&db, &record(7, b"original"), ApplyMode::Replica)

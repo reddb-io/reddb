@@ -279,7 +279,6 @@ lexer):\n\n",
         out.push_str(&render_code_list(&names));
         out.push_str("\n\n");
     }
-
     while out.ends_with("\n\n") {
         out.pop();
     }

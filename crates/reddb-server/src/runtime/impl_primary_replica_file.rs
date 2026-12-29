@@ -936,7 +936,6 @@ impl RedDBRuntime {
         }
         Ok(end_lsn)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_replica_stage_backed_relay_with_cursor(
         &self,
@@ -956,7 +955,6 @@ impl RedDBRuntime {
         };
         let pending_key = replica_relay_wal_key(replica_id);
         let force_seal = super::impl_replica_loop::replica_loop_has_relay_crash_injection();
-
         let mut publication = store.vault_publication_lock.lock();
         let existing_raw = crate::replication::metadata::read(&store, &pending_key)?;
         let (need_pre_seal, mut existing_bm) = match existing_raw.as_deref() {
@@ -2138,7 +2136,6 @@ fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
     .unwrap();
     let replica = "replica-coalesced";
     let plan = runtime.primary_replica_file_plan().unwrap();
-
     let dummy_action = || {
         let mut actions = crate::storage::unified::DeferredStoreWalActions::default();
         let row = UnifiedEntity::table_row(
@@ -2197,7 +2194,6 @@ fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
         !seg_path.exists(),
         "buffered WAL-backed relay segment should not create a file before sealing"
     );
-
     runtime
         .validate_replica_relay_history(replica)
         .expect("validate_replica_relay_history materializes coalesced tail");
@@ -2541,7 +2537,6 @@ mod tests {
         .expect("replica");
         catch_up(&primary, &replica);
         assert_eq!(columns(&replica), ["LEVEL"]);
-
         primary.repair_keyword_indexes();
         primary.execute_query(&insert(3, "c")).expect("insert");
         catch_up(&primary, &replica);
@@ -2705,7 +2700,6 @@ mod tests {
             RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("blob_relay.rdb")))
                 .expect("open runtime");
         let store = runtime.db().store();
-
         let legacy_key = "replication.test.legacy_hex";
         let payload = b"legacy-hex-payload-bytes";
         store
@@ -2718,7 +2712,6 @@ mod tests {
             crate::replication::metadata::read(&store, legacy_key).expect("read legacy"),
             Some(payload.to_vec())
         );
-
         let blob_key = "replication.test.raw_blob";
         crate::replication::metadata::write(&store, blob_key, payload).expect("write blob");
         assert_eq!(
@@ -2731,7 +2724,6 @@ mod tests {
             crate::replication::metadata::read(&store, blob_key).expect("read blob"),
             Some(payload.to_vec())
         );
-
         let replica = "replica-blob";
         let cursor = crate::json!({ "last_applied_lsn": 1u64 });
         let mut replay_wal = crate::storage::unified::DeferredStoreWalActions::default();
@@ -2817,7 +2809,6 @@ mod tests {
         let stage_path = replica
             .replica_stage_wal_path(&replica_id)
             .expect("stage wal path");
-
         {
             let mut stage_wal = ReplicaStageWal::open(&stage_path, 0).expect("open stage wal");
             let refs: Vec<(u64, u64, &[u8])> = records
@@ -2851,7 +2842,6 @@ mod tests {
             records.len(),
             "torn tail must be ignored while all valid CRC frames recover"
         );
-
         replica
             .validate_replica_relay_history(&replica_id)
             .expect("validate + recover staged WAL");
@@ -2902,7 +2892,6 @@ mod tests {
         assert_eq!(records.len() as u64, head);
         let (before, removal) = records.split_at(usize::try_from(applied).expect("records"));
         assert!(!removal.is_empty());
-
         let start = || {
             open(
                 "replica.rdb",
@@ -2994,7 +2983,6 @@ mod tests {
             .replica_stage_wal_path(&replica_id)
             .expect("stage wal path");
         let plan = replica.primary_replica_file_plan().expect("plan");
-
         let applier = crate::replication::logical::LogicalChangeApplier::new(0);
         for (_, raw) in ddl {
             let ddl_change =
@@ -3024,7 +3012,6 @@ mod tests {
                 false,
             )
             .expect("record ddl relay");
-
         let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("open stage wal");
         assert_eq!(
             std::fs::metadata(&stage_path).expect("prealloc meta").len(),
@@ -3075,7 +3062,6 @@ mod tests {
                     ),
                 )
                 .expect("apply staged wave");
-
             let pending_bytes = crate::replication::metadata::read(
                 &replica.inner.db.snapshot().store(),
                 &replica_relay_wal_key(&replica_id),
@@ -3093,7 +3079,6 @@ mod tests {
             assert_eq!(bm.stage_start_offset, 0);
             assert_eq!(bm.stage_end_offset, end_off);
         }
-
         let tail = &dml[15..];
         let tail_refs: Vec<(u64, u64, &[u8])> = tail
             .iter()
@@ -3104,7 +3089,6 @@ mod tests {
             .expect("stage tail");
         assert_eq!(tail_lsn, head);
         drop(stage_wal);
-
         replica
             .validate_replica_relay_history(&replica_id)
             .expect("validate_replica_relay_history must seal RRP1 and replay staged tail");
@@ -3141,7 +3125,6 @@ mod tests {
         let mut wal = ReplicaStageWal::open(&path, 0).expect("open stage wal");
         let initial_len = std::fs::metadata(&path).expect("meta").len();
         assert_eq!(initial_len, REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES);
-
         let big = vec![b'A'; 512 * 1024];
         for lsn in 1..=5u64 {
             let (staged, _, _) = wal
@@ -3161,12 +3144,10 @@ mod tests {
         assert_eq!(start, 0);
         assert!(end < 128);
         drop(wal);
-
         let recovered = read_staged_wal_records_after(&path, 5).expect("recover after wrap");
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].0, 6);
         assert_eq!(recovered[0].1, small);
-
         let reopened = ReplicaStageWal::open(&path, 6).expect("reopen after wrap");
         assert_eq!(reopened.write_offset, end);
     }

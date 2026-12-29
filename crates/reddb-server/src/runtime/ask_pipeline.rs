@@ -181,7 +181,6 @@ impl AskPipeline {
             graph_depth = ?graph_depth,
         );
         let _enter = span.enter();
-
         let stage1 = Instant::now();
         let tokens = if remote {
             extract_tokens_routed(runtime, scope, question)?
@@ -208,7 +207,6 @@ impl AskPipeline {
                     .to_string(),
             ));
         }
-
         let stage2 = Instant::now();
         let candidates = match_schema(runtime, scope, &tokens)?;
         let schema_us = stage2.elapsed().as_micros() as u64;
@@ -219,7 +217,6 @@ impl AskPipeline {
             elapsed_us = schema_us,
             "stage 2 done"
         );
-
         let stage3 = Instant::now();
         let text_hits = text_search_bm25_scoped(runtime, scope, question, &candidates, row_cap);
         let text_us = stage3.elapsed().as_micros() as u64;
@@ -230,7 +227,6 @@ impl AskPipeline {
             elapsed_us = text_us,
             "stage 3 done"
         );
-
         let stage3b = Instant::now();
         let vector_hits = if remote {
             vector_search_scoped(runtime, scope, question, &candidates, row_cap, min_score)
@@ -245,7 +241,6 @@ impl AskPipeline {
             elapsed_us = vector_us,
             "stage 3b done"
         );
-
         let stage3c = Instant::now();
         let graph_hits = graph_search_scoped(
             runtime,
@@ -264,7 +259,6 @@ impl AskPipeline {
             elapsed_us = graph_us,
             "stage 3c done"
         );
-
         let stage4 = Instant::now();
         let filtered_rows = filter_values(runtime, scope, &candidates, &tokens, row_cap);
         let filter_us = stage4.elapsed().as_micros() as u64;
@@ -484,7 +478,6 @@ fn extract_tokens_routed(
         "propagate" => HeuristicFallback::Propagate,
         _ => HeuristicFallback::UseHeuristic,
     };
-
     let provider = if endpoint.is_empty() && model.is_empty() {
         NerProvider::Stub(super::ai::ner::StubBehavior::Empty)
     } else {
@@ -582,7 +575,6 @@ pub fn extract_tokens(question: &str) -> TokenSet {
     if !buf.is_empty() {
         classify_token(&buf, &mut keywords, &mut literals);
     }
-
     let mut seen = HashSet::new();
     keywords.retain(|tok| seen.insert(tok.clone()));
     let mut seen_lit = HashSet::new();
@@ -994,7 +986,6 @@ impl AskScopeGuard {
     pub(crate) fn install(runtime: &RedDBRuntime, scope: &EffectiveScope) -> Self {
         let prev_auth = crate::runtime::impl_core::current_auth_identity();
         let prev_principal = super::execution_context::current_auth_principal();
-
         crate::runtime::impl_core::clear_current_auth_identity();
         match (scope.auth_principal.as_ref(), scope.identity()) {
             (Some(principal), Some((user, role))) => {
@@ -1041,7 +1032,6 @@ fn literal_match_in_entity(
         EntityData::Row(row) => row,
         _ => return None,
     };
-
     for column in hint_columns {
         if let Some(value) = row.get_field(column) {
             if let Some(lit) = first_literal_in_value(value, literals) {
@@ -1138,7 +1128,6 @@ mod tests {
                 .is_none()
         );
     }
-
     use crate::api::RedDBOptions;
     use crate::auth::Role;
     use crate::runtime::statement_frame::EffectiveScope;
@@ -1558,7 +1547,6 @@ mod tests {
             .expect("hint columns");
         assert!(cols.contains(&"passport".to_string()));
     }
-
     use proptest::prelude::*;
 
     fn arb_collection() -> impl Strategy<Value = String> {
@@ -1633,14 +1621,10 @@ mod tests {
             "quais as novidades sobre o passport FDD-12313?",
         )
         .expect("pipeline runs");
-
         assert!(ctx.tokens.keywords.contains(&"passport".to_string()));
         assert!(ctx.tokens.literals.contains(&"FDD-12313".to_string()));
-
         assert_eq!(ctx.candidates.collections, vec!["travel".to_string()]);
-
         let _ = &ctx.vector_hits;
-
         assert!(
             ctx.filtered_rows
                 .iter()
@@ -1654,7 +1638,6 @@ mod tests {
                 "secrets row leaked into Stage 4 output"
             );
         }
-
         let _ = ctx.timings.extract_us
             + ctx.timings.schema_us
             + ctx.timings.vector_us

@@ -173,7 +173,6 @@ fn bench_sealed_hypertable_unfiltered(metrics: &mut BenchMetrics) {
     let rt = RedDBRuntime::with_options(options).expect("reopen");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
-
     let q_seq = "SELECT COUNT(*) AS n FROM events WHERE seq >= 5000";
     let warm = rt.execute_query(q_seq).expect("warmup seq count");
     assert_eq!(
@@ -197,7 +196,6 @@ fn bench_sealed_hypertable_unfiltered(metrics: &mut BenchMetrics) {
         "[02a_sealed_count_no_time_filter] p50={:.3}ms p95={:.3}ms mean={:.3}ms (20k rows, WHERE seq>=5000)",
         p50, p95, mean
     );
-
     let q_time = format!(
         "SELECT COUNT(*) AS n FROM events WHERE emitted >= 1000 AND emitted <= {}",
         HOUR_NS + 9000
@@ -297,7 +295,6 @@ fn bench_http_post_query(metrics: &mut BenchMetrics) {
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream.set_nodelay(true).expect("nodelay");
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-
     let body_trivial = r#"{"query":"SELECT 1"}"#;
     for _ in 0..30 {
         send_http_post_keepalive(&mut stream, &mut reader, "/query", body_trivial);
@@ -317,7 +314,6 @@ fn bench_http_post_query(metrics: &mut BenchMetrics) {
         mean,
         1e6 / mean
     );
-
     let body_indexed =
         r#"{"query":"SELECT id, name, score FROM users WHERE id = $1","params":[42]}"#;
     for _ in 0..30 {
@@ -414,7 +410,6 @@ fn bench_insert_on_conflict(metrics: &mut BenchMetrics) {
         ))
         .expect("seed accounts");
     }
-
     let t0 = Instant::now();
     for i in 0..50 {
         let q = format!(
@@ -499,7 +494,6 @@ fn bench_entity_cache(metrics: &mut BenchMetrics) {
         );
         cache.insert(i, ("users".to_string(), ent));
     }
-
     let t0 = Instant::now();
     let mut hits = 0usize;
     for i in 0..50_000u64 {
@@ -509,7 +503,6 @@ fn bench_entity_cache(metrics: &mut BenchMetrics) {
     }
     let st_ms = t0.elapsed().as_secs_f64() * 1e3;
     assert!(hits > 40_000);
-
     let t1 = Instant::now();
     let handles: Vec<_> = (0..6u64)
         .map(|tid| {
@@ -546,7 +539,6 @@ fn bench_page_cache(metrics: &mut BenchMetrics) {
         p.as_bytes_mut()[32] = (pid & 0xff) as u8;
         let _ = cache.insert(pid, p);
     }
-
     let t0 = Instant::now();
     let mut acc = 0u64;
     for i in 0..50_000u32 {
@@ -556,7 +548,6 @@ fn bench_page_cache(metrics: &mut BenchMetrics) {
         }
     }
     let st_ms = t0.elapsed().as_secs_f64() * 1e3;
-
     let t1 = Instant::now();
     let handles: Vec<_> = (0..6u32)
         .map(|tid| {
@@ -634,7 +625,6 @@ fn bench_turboquant_search(metrics: &mut BenchMetrics) {
     let query: Vec<f32> = (0..DIM)
         .map(|d| ((d * 13) % 997) as f32 / 997.0 - 0.5)
         .collect();
-
     let _ = index.search(&query, 10, DistanceMetric::Cosine);
     let mut samples = Vec::with_capacity(30);
     for _ in 0..30 {
@@ -767,7 +757,6 @@ fn bench_http_post_query_authed(metrics: &mut BenchMetrics) {
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream.set_nodelay(true).expect("nodelay");
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-
     let body_trivial = r#"{"query":"SELECT 1"}"#;
     for _ in 0..30 {
         send_http_post_keepalive_auth(
@@ -799,7 +788,6 @@ fn bench_http_post_query_authed(metrics: &mut BenchMetrics) {
         mean,
         1e6 / mean
     );
-
     let body_indexed =
         r#"{"query":"SELECT id, name, score FROM users WHERE id = $1","params":[42]}"#;
     for _ in 0..30 {
@@ -851,7 +839,6 @@ fn bench_turboquant_concurrent_6t(metrics: &mut BenchMetrics) {
             .map(|d| ((d * 13) % 997) as f32 / 997.0 - 0.5)
             .collect(),
     );
-
     let rw = Arc::new(parking_lot::RwLock::new(index));
     let t0 = Instant::now();
     let mut handles = Vec::with_capacity(6);
@@ -921,7 +908,6 @@ fn bench_redwire_frame_decode(metrics: &mut BenchMetrics) {
     let header: [u8; FRAME_HEADER_SIZE] =
         wire[..FRAME_HEADER_SIZE].try_into().expect("header slice");
     let body = &wire[FRAME_HEADER_SIZE..];
-
     let t0 = Instant::now();
     let mut acc = 0usize;
     for _ in 0..ITERS {
@@ -930,7 +916,6 @@ fn bench_redwire_frame_decode(metrics: &mut BenchMetrics) {
         acc += decoded.payload.len();
     }
     let copy_ms = t0.elapsed().as_secs_f64() * 1e3;
-
     let t1 = Instant::now();
     for _ in 0..ITERS {
         let read_buf = body.to_vec();

@@ -109,7 +109,6 @@ pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
     if let (Some(left), Some(right)) = (runtime_value_number(left), runtime_value_number(right)) {
         return left == right;
     }
-
     if let (Some(ls), Some(rs)) = (runtime_value_text_str(left), runtime_value_text_str(right)) {
         return ls == rs;
     }
@@ -184,7 +183,6 @@ pub fn runtime_partial_cmp(
         (Value::Duration(left), Value::Duration(right)) => return Some(left.cmp(right)),
         _ => {}
     }
-
     if let (Some(ls), Some(rs)) = (runtime_value_text_str(left), runtime_value_text_str(right)) {
         let l_abbrev = text_abbrev_key(ls);
         let r_abbrev = text_abbrev_key(rs);

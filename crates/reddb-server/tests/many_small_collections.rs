@@ -188,7 +188,6 @@ fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
         add_vectors(&runtime, vectors, number);
     }
     close_and_scrub(runtime, &path);
-
     let old_pages: Vec<u32>;
     {
         let store = UnifiedStore::open_with_config(&path, UnifiedStoreConfig::default())

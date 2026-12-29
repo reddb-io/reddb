@@ -436,7 +436,6 @@ impl StatementExecutionFrame {
             current_tenant()
         };
         let identity = current_auth_identity();
-
         let required_privilege = classify_privilege(query);
         let lock_intent = classify_lock_intent(query);
 
@@ -621,7 +620,6 @@ impl StatementExecutionFrame {
         if matches!(mode, QueryMode::Unknown) {
             return Err(RedDBError::Query("unable to detect query mode".to_string()));
         }
-
         let first_word = split_command_word(query).0;
         let is_keyed_dsl =
             first_word.eq_ignore_ascii_case("KV") || first_word.eq_ignore_ascii_case("VAULT");
@@ -630,7 +628,6 @@ impl StatementExecutionFrame {
                 || first_word.eq_ignore_ascii_case("UPDATE")
                 || first_word.eq_ignore_ascii_case("PUT"));
         let bypass_plan_cache = is_keyed_dsl || is_large_mutation || self.has_volatile_plan;
-
         let (cache_key, prescan_binds) = if bypass_plan_cache {
             (String::new(), Vec::new())
         } else {
@@ -688,7 +685,6 @@ impl StatementExecutionFrame {
                 parsed
             }
         };
-
         let expr = runtime.rewrite_view_refs(expr)?;
 
         Ok(PreparedStatement { expr, mode })
@@ -772,7 +768,6 @@ impl StatementExecutionFrame {
         if !is_candidate {
             return Ok(None);
         }
-
         let _probe_guard = if runtime.config_bool("concurrency.locking.enabled", true) {
             let mut guard = LockerGuard::new(runtime.inner.lock_manager.clone());
             guard
@@ -1583,7 +1578,6 @@ mod tests {
         let rt = fresh_runtime();
         let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1"))
             .expect("frame builds for SELECT 1");
-
         let f: &dyn ReadFrame = &frame;
         assert!(f.as_of_floor().is_none(), "live read has no AS OF floor");
         assert_eq!(f.snapshot().xid, rt.snapshot_manager().peek_next_xid() - 1);
@@ -2007,7 +2001,6 @@ mod tests {
         let id = f.identity().expect("identity captured");
         assert_eq!(id.0, "alice");
         assert!(matches!(id.1, Role::Write));
-
         assert!(
             f.cache_key().contains("acme") && f.cache_key().contains("alice"),
             "cache key folds in scope + identity, got {:?}",
@@ -2021,7 +2014,6 @@ mod tests {
     fn as_of_rejects_non_versioned_user_collection() {
         reset_thread_locals();
         let rt = fresh_runtime();
-
         let err = match StatementExecutionFrame::build(
             &rt,
             StatementIdentity::Text("SELECT * FROM not_versioned AS OF COMMIT 'deadbeef'"),
@@ -2048,7 +2040,6 @@ mod tests {
             .execute_query("SELECT 1")
             .expect("SELECT 1 executes under tenant=acme/identity=alice");
         assert_eq!(result.statement_type, "select");
-
         let cache = rt.inner.result_blob_entries.read();
         let any_keyed_with_scope = cache
             .0
@@ -2068,7 +2059,6 @@ mod tests {
     fn volatile_select_does_not_populate_result_cache() {
         reset_thread_locals();
         let rt = fresh_runtime();
-
         let frame = StatementExecutionFrame::build(
             &rt,
             StatementIdentity::Text("SELECT pg_advisory_unlock(1)"),
@@ -2079,7 +2069,6 @@ mod tests {
             !f.should_cache_result(),
             "volatile builtin must disable result-cache safety"
         );
-
         let _ = rt
             .execute_query("SELECT pg_advisory_unlock(1)")
             .expect("volatile SELECT executes");
@@ -2284,13 +2273,11 @@ mod tests {
     fn as_of_on_red_collection_records_floor() {
         reset_thread_locals();
         let rt = fresh_runtime();
-
         let frame = StatementExecutionFrame::build(
             &rt,
             StatementIdentity::Text("SELECT * FROM red.vcs.commits AS OF SNAPSHOT 1"),
         )
         .expect("AS OF SNAPSHOT 1 on red.vcs.commits resolves");
-
         let f: &dyn ReadFrame = &frame;
         assert_eq!(
             f.as_of_floor(),
@@ -2395,7 +2382,6 @@ mod tests {
             !f.required_privilege().is_satisfied_by(id.1),
             "Role::Read does not satisfy Privilege::Write — frame must deny"
         );
-
         use reddb_rql::ast::{QueryExpr, TableQuery};
         let expr = QueryExpr::Table(TableQuery::new("t"));
         let err = frame
@@ -2416,7 +2402,6 @@ mod tests {
         let rt = fresh_runtime();
         rt.execute_query("CREATE TABLE big (id INT)")
             .expect("create table");
-
         const N: usize = 2_500;
         for start in (0..N).step_by(250) {
             let end = (start + 250).min(N);
@@ -2472,7 +2457,6 @@ mod tests {
                 "{relative} must not bind SQL params in the transport adapter"
             );
         }
-
         let seam = std::fs::read_to_string(manifest_dir.join("src/runtime/query_request.rs"))
             .expect("read src/runtime/query_request.rs");
         assert!(
@@ -2502,7 +2486,6 @@ mod tests {
             .expect("frame builds for BEGIN");
         let f: &dyn ReadFrame = &frame;
         assert_eq!(f.lock_intent(), LockIntent::None);
-
         use reddb_rql::ast::{QueryExpr, TableQuery};
         let expr = QueryExpr::Table(TableQuery::new("t"));
         let guard = frame
@@ -2527,7 +2510,6 @@ mod tests {
         )
         .expect("outer frame builds");
         let _outer_guards = outer.install(&rt);
-
         rt.execute_query("INSERT INTO nested_snap (id) VALUES (1)")
             .expect("concurrent insert");
 
@@ -2555,7 +2537,6 @@ mod tests {
         )
         .expect("outer frame builds");
         let _outer_guards = outer.install(&rt);
-
         rt.execute_query("INSERT INTO nested_text_snap (id) VALUES (1)")
             .expect("concurrent insert");
 

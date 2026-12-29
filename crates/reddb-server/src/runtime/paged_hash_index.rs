@@ -65,7 +65,6 @@ impl OverlayPostings {
             },
         }
     }
-
     #[inline]
     fn remove(&mut self, id: EntityId) -> (bool, bool) {
         match self {
@@ -89,7 +88,6 @@ impl OverlayPostings {
             },
         }
     }
-
     #[inline]
     fn as_slice(&self) -> &[EntityId] {
         match self {
@@ -226,14 +224,12 @@ impl OverlayHash {
         use std::sync::atomic::Ordering;
         self.scan_required_count.0.load(Ordering::Acquire) == 0
     }
-
     #[inline]
     fn holds_every_row(&self) -> bool {
         self.holds_every_row
             .0
             .load(std::sync::atomic::Ordering::Acquire)
     }
-
     #[inline]
     fn set_holds_every_row(&self, value: bool) {
         use std::sync::atomic::Ordering;
@@ -244,7 +240,6 @@ impl OverlayHash {
                 .store(true, Ordering::Release);
         }
     }
-
     #[inline]
     fn note_overlay_key(&self, key: &[u8]) {
         use std::sync::atomic::Ordering;
@@ -267,7 +262,6 @@ impl OverlayHash {
                 .store(false, Ordering::Release);
         }
     }
-
     #[inline]
     fn note_overlay_packed_batch(&self, buf: &[u8], ranges: &[(usize, usize)]) {
         use std::sync::atomic::Ordering;
@@ -301,7 +295,6 @@ impl OverlayHash {
                 .fetch_max(bmax, Ordering::Release);
         }
     }
-
     #[inline]
     fn invalidate_i64_bounds(&self) {
         use std::sync::atomic::Ordering;
@@ -312,7 +305,6 @@ impl OverlayHash {
             .published_exact
             .store(false, Ordering::Release);
     }
-
     #[inline]
     fn fold_overlay_bounds_into_published(&self) {
         use std::sync::atomic::Ordering;
@@ -335,7 +327,6 @@ impl OverlayHash {
             }
         }
     }
-
     #[inline]
     fn published_disjoint_from_packed_i64(&self, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
         use std::sync::atomic::Ordering;
@@ -476,7 +467,6 @@ impl OverlayHash {
             }
             return;
         }
-
         let mut by_id: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
         for (idx, &id) in ids.iter().enumerate() {
             by_id.push((overlay_id_shard(id), idx));
@@ -508,7 +498,6 @@ impl OverlayHash {
                 t_shard.bytes.fetch_add(added_bytes, Ordering::Relaxed);
             }
         }
-
         let mut by_key: Vec<(usize, usize)> = Vec::with_capacity(by_id.len());
         for &(_, idx) in &by_id {
             if !fallback_indices.is_empty() && fallback_indices.contains(&idx) {
@@ -551,7 +540,6 @@ impl OverlayHash {
             self.insert(buf[start..end].to_vec(), ids[idx]);
         }
     }
-
     #[inline]
     fn is_touched(&self, entity_id: EntityId) -> bool {
         self.touched[overlay_id_shard(entity_id)]
@@ -560,7 +548,6 @@ impl OverlayHash {
             .touched
             .contains_key(&entity_id)
     }
-
     #[inline]
     fn contains_key(&self, key: &[u8]) -> bool {
         self.postings[overlay_key_shard(key)]
@@ -568,7 +555,6 @@ impl OverlayHash {
             .read()
             .contains_key(key)
     }
-
     #[inline]
     fn with_postings<R>(&self, key: &[u8], visit: impl FnOnce(&[EntityId]) -> R) -> R {
         let p_map = self.postings[overlay_key_shard(key)].map.read();
@@ -963,13 +949,11 @@ impl<T> SecondaryCacheRwLock<T> {
             data: UnsafeCell::new(value),
         }
     }
-
     #[inline]
     fn with_read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         let _guard = self.slots[current_secondary_cache_slot()].0.read();
         f(unsafe { &*self.data.get() })
     }
-
     #[inline]
     fn with_write<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         let mut guards = Vec::with_capacity(self.slots.len());
@@ -1882,7 +1866,6 @@ impl RuntimeHashIndex {
                 UnfencedEntities::Fallback
             }
         };
-
         if candidates.len() == 1 {
             let id = candidates[0];
             let is_published = untouched_published == 1;
@@ -1923,11 +1906,9 @@ impl RuntimeHashIndex {
                 },
             };
         }
-
         if candidates.len() > MULTI_CANDIDATE_INLINE_MAX {
             return Ok(UnfencedEntities::Fallback);
         }
-
         let mut tagged: Vec<(EntityId, bool)> = candidates
             .into_iter()
             .enumerate()
@@ -2085,7 +2066,6 @@ impl RuntimeHashIndex {
             }
             Ok(())
         };
-
         let overlay_alone =
             index.is_none() && no_rows_on_disk(&manager) && self.overlay.holds_every_row();
         if index.is_some() || overlay_alone {
@@ -2152,7 +2132,6 @@ impl RuntimeHashIndex {
         }
         #[cfg(test)]
         SCANNING_LOOKUPS.with(|count| count.set(count.get() + 1));
-
         let mut output = runtime
             .try_reserve_query_buffer(0)
             .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
@@ -2606,7 +2585,6 @@ mod tests {
         );
         assert_eq!(changed(), [(3, 11), (7, 12), (500, 2), (600, 1)]);
         assert_eq!(visits.load(Ordering::Relaxed), 0, "no walk of the table");
-
         let many = (0..200).map(|id| id.to_string()).collect::<Vec<_>>();
         assert_eq!(
             affected(&format!(
@@ -2762,7 +2740,6 @@ mod tests {
             !scanned.load(Ordering::SeqCst),
             "a posting the index saw retired must not scan the backing"
         );
-
         hash.clear_paged_retired(&Default::default());
         assert!(lookup(&runtime, "alpha").is_empty());
         assert!(scanned.load(Ordering::SeqCst));
@@ -3127,7 +3104,6 @@ mod tests {
         }
         assert_eq!(lookup(&runtime, "never-indexed").len(), 0);
         assert_eq!(scans(), before, "resident changes must not force a scan");
-
         runtime.flush().expect("rebase");
         let before = scans();
         for (key, rows) in [("gamma", 1), ("renamed", 1), ("beta", 1), ("alpha", 0)] {
@@ -3180,7 +3156,6 @@ mod tests {
         let found = |n: i64| (vec![Some(Value::Integer(n))], 0, true);
         let found_by_code = |n: i64| (vec![Some(Value::Integer(n))], 0, false);
         assert_eq!(read(by_id, 1), found(0));
-
         let (logged, is_logged) = std::sync::mpsc::channel();
         let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
@@ -3210,7 +3185,6 @@ mod tests {
         });
         assert_eq!(read(by_id, 1), found(1));
         assert_eq!(read(by_code, 10), found_by_code(1));
-
         set_current_connection_id(5);
         for sql in [
             "BEGIN",
@@ -3268,7 +3242,6 @@ mod tests {
         };
         let found = |n: i64| vec![Some(Value::Integer(n))];
         let nothing: Vec<Option<Value>> = Vec::new();
-
         let (logged, is_logged) = channel();
         let (go_on, may_go_on) = channel::<()>();
         std::thread::scope(|scope| {
@@ -3294,7 +3267,6 @@ mod tests {
         });
         assert_eq!(read(OLD, 1, 10), found(0), "the snapshot is older");
         assert_eq!(read(NEW, 1, 10), found(1));
-
         for sql in [
             "BEGIN",
             "UPDATE seen SET n = 7 WHERE id = 2",
@@ -3349,7 +3321,6 @@ mod tests {
         assert_eq!(overlay.memory_bytes(), overlay.recounted_bytes());
         assert!(overlay.memory_bytes() > 0);
     }
-
     const LARGE_LOAD_ROWS: u64 = 1_200_000;
 
     #[test]
@@ -3776,7 +3747,6 @@ mod tests {
         );
         assert!(ids("SELECT id FROM ranged WHERE score BETWEEN 19 AND 21").is_empty());
         assert!(ids("SELECT id FROM ranged WHERE score BETWEEN 29 AND 31").is_empty());
-
         let below = reddb_rql::ast::Filter::Compare {
             field: reddb_rql::ast::FieldRef::column("ranged", "score"),
             op: reddb_rql::ast::CompareOp::Lt,
@@ -3857,7 +3827,6 @@ mod tests {
             Some(2),
             "the ordered index stopped answering after a column was declared"
         );
-
         runtime.flush().expect("republish");
         drop(runtime);
         let runtime = replay_runtime(&path);
@@ -3917,7 +3886,6 @@ mod tests {
             let rows = runtime.execute_query(sql).expect(sql).result.records.len();
             (rows, pager.cache_stats().misses - before)
         };
-
         let (rows, absent) = loads("SELECT id FROM ledger WHERE id = 'never-inserted'");
         assert_eq!(rows, 0);
         let (rows, walked) = loads("SELECT id FROM ledger WHERE code = 'never-inserted'");
@@ -3930,7 +3898,6 @@ mod tests {
             absent < 32,
             "an absent indexed key loaded {absent} pages; a walk loads {walked}"
         );
-
         assert_eq!(loads("SELECT id FROM ledger WHERE id = '4321'").0, 1);
         assert_eq!(
             loads("SELECT id FROM ledger WHERE id = 4321").0,
@@ -3973,7 +3940,6 @@ mod tests {
         let store = runtime.db().store();
         let pager = Arc::clone(store.pager().expect("pager"));
         let manager = store.get_collection("wide").expect("wide");
-
         let epoch = pager.lock_ownership_mutations();
         let scanned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (scan_ended, scan_done) = std::sync::mpsc::channel();
@@ -4217,7 +4183,6 @@ mod tests {
                 (prng >> 56) as u8
             })
             .collect();
-
         runtime.execute_query("BEGIN").expect("begin bulk load");
         for id in 1i64..=200 {
             runtime
@@ -4263,7 +4228,6 @@ mod tests {
         let inline_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 42";
         let overflow_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 1007";
         let miss_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 999999";
-
         let r_inline = runtime.execute_query(inline_sql).expect("warm inline");
         assert_eq!(r_inline.result.records.len(), 1);
         assert_eq!(
@@ -4318,7 +4282,6 @@ mod tests {
             "warm lookups must actually traverse borrowed cached B-tree pages: delta={}",
             after.hits.saturating_sub(before.hits)
         );
-
         let dup_grp = runtime
             .execute_query("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 777")
             .expect("multi-leaf group count");
@@ -4334,7 +4297,6 @@ mod tests {
             ovf_grp.result.records[0].get("cnt"),
             Some(&Value::Integer(16))
         );
-
         runtime
             .execute_query("UPDATE m14_zc SET grp = 888 WHERE id = 1007")
             .expect("update published row");
@@ -4427,12 +4389,10 @@ mod tests {
                     if !insert_before_index {
                         runtime.execute_query(&create_idx_sql).expect("create idx");
                     }
-
                     runtime
                         .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"solo"})"#)
                         .expect("insert solo");
                     let r_solo = b90c_rid_for_name(&runtime, "docs", "solo");
-
                     runtime
                         .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#)
                         .expect("insert absent");
@@ -4442,14 +4402,12 @@ mod tests {
                             r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"also"}})"#
                         ))
                         .expect("insert also");
-
                     runtime
                         .execute_query(
                             r#"INSERT INTO docs DOCUMENT VALUES ({"id":null,"name":"null_id"})"#,
                         )
                         .expect("insert null_id");
                     let r_null = b90c_rid_for_name(&runtime, "docs", "null_id");
-
                     runtime
                         .execute_query(
                             r#"INSERT INTO docs DOCUMENT VALUES ({"id":50,"name":"other"})"#,
@@ -4518,13 +4476,10 @@ mod tests {
                             "explicit id:50 lookup failed ({ctx})"
                         );
                     };
-
                     verify(&runtime, "live");
-
                     runtime.flush().expect("flush checkpoint");
                     verify(&runtime, "post_checkpoint");
                     drop(runtime);
-
                     let reopened = if paged {
                         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
                             RedDBRuntime::with_options(options.clone())
@@ -4610,7 +4565,6 @@ mod tests {
                     ),
                     vec!["del_me".to_string()]
                 );
-
                 runtime
                     .execute_query(&format!("UPDATE docs SET id = 9999 WHERE id = {r_add}"))
                     .expect("update add explicit id");
@@ -4665,12 +4619,10 @@ mod tests {
                         "unrelated doc must remain indexed ({ctx})"
                     );
                 };
-
                 verify(&runtime, "live");
                 runtime.flush().expect("flush");
                 verify(&runtime, "post_checkpoint");
                 drop(runtime);
-
                 let reopened = if paged {
                     crate::storage::RedDB::with_disk_residency_for_qualification(|| {
                         RedDBRuntime::with_options(options.clone())
@@ -4712,7 +4664,6 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("b90c negative tempdir");
         let (_, runtime) = b90c_open_runtime(dir.path().join("b90c_neg.rdb"), false);
-
         runtime
             .execute_query("CREATE TABLE tbl (id INTEGER, body JSON, name TEXT)")
             .expect("create tbl");
@@ -4731,7 +4682,6 @@ mod tests {
             .is_empty(),
             "regular TABLE rows with id=NULL must never match LogicalId"
         );
-
         runtime
             .execute_query("CREATE COLLECTION docs KIND DOCUMENT")
             .expect("create docs");
@@ -4782,7 +4732,6 @@ mod tests {
         runtime
             .flush()
             .expect("checkpoint 1 publishes secondary tree");
-
         let bar = Arc::new(std::sync::Barrier::new(8));
         let mut readers = Vec::with_capacity(8);
         for tid in 0..8usize {
@@ -4818,7 +4767,6 @@ mod tests {
         for r in readers {
             r.join().expect("b105 reader thread");
         }
-
         for i in 201..=250i64 {
             runtime
                 .execute_query(&format!(
@@ -4848,7 +4796,6 @@ mod tests {
             hit_upd.result.records[0].get("label"),
             Some(&reddb_types::Value::text("updated_42"))
         );
-
         let epoch_before = secondary_index_mutation_epoch();
         runtime
             .execute_query("DROP INDEX idx_items_code ON items")
@@ -4865,7 +4812,6 @@ mod tests {
             after_drop.result.records[0].get("label"),
             Some(&reddb_types::Value::text("v2_250"))
         );
-
         runtime
             .execute_query("CREATE INDEX idx_items_code ON items (label) USING HASH")
             .expect("recreate index on label");

@@ -512,7 +512,6 @@ mod tests {
         }
         let label = ticket.describe();
         assert!(label.len() <= OVERDUE_LABEL_BYTES_MAX && label.starts_with('é'));
-
         let http = watchdog.start();
         http.set_origin("HTTP POST /query".to_string());
         assert_eq!(http.describe(), "HTTP POST /query");
@@ -543,7 +542,6 @@ mod tests {
             from_wire.mark_timed_out_if_overdue(Duration::ZERO),
             DeadlineCheck::TimedOut
         );
-
         let (count, listed) = watchdog.overdue_executions();
         assert_eq!(count, 2);
         assert_eq!(
@@ -553,7 +551,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some("HTTP POST /query"), None]
         );
-
         drop(from_http.completion());
         assert_eq!(watchdog.overdue_executions().0, 1);
         drop(from_wire.completion());

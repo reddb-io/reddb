@@ -291,7 +291,6 @@ pub fn start_prepared_lease_loop(
     }
     let lifecycle = Arc::new(lifecycle);
     lifecycle.try_acquire()?;
-
     let lifecycle_for_runtime = Arc::clone(&lifecycle);
     let _ = runtime.set_lease_lifecycle(lifecycle_for_runtime);
 
@@ -467,7 +466,6 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
                 if lifecycle.refresh().is_err() {
                     return false;
                 }
-
                 wheel_for_handler.schedule(
                     "lease-refresh".to_string(),
                     Instant::now() + lifecycle.refresh_delay(),

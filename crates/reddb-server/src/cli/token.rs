@@ -16,13 +16,11 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
             tokens.push(Token::Positional(arg.clone()));
             continue;
         }
-
         if arg == "--" {
             tokens.push(Token::EndOfOptions);
             past_eoo = true;
             continue;
         }
-
         if let Some(rest) = arg.strip_prefix("--") {
             if let Some(eq_pos) = rest.find('=') {
                 tokens.push(Token::LongFlag {
@@ -37,17 +35,14 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
             }
             continue;
         }
-
         if arg.starts_with('-') && arg.len() > 1 {
             let chars: Vec<char> = arg.chars().collect();
-
             if chars[1].is_ascii_digit() {
                 tokens.push(Token::Positional(arg.clone()));
                 continue;
             }
 
             let flag_char = chars[1];
-
             if arg.len() == 2 {
                 tokens.push(Token::ShortFlag {
                     name: flag_char,
@@ -55,7 +50,6 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
                 });
                 continue;
             }
-
             if arg.len() == 3 && chars[2] == '=' {
                 tokens.push(Token::ShortFlag {
                     name: flag_char,
@@ -63,7 +57,6 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
                 });
                 continue;
             }
-
             if let Some(eq_pos) = arg.find('=') {
                 tokens.push(Token::ShortFlag {
                     name: flag_char,
@@ -71,11 +64,9 @@ pub fn tokenize(args: &[String]) -> Vec<Token> {
                 });
                 continue;
             }
-
             tokens.push(Token::ShortCluster(chars[1..].to_vec()));
             continue;
         }
-
         tokens.push(Token::Positional(arg.clone()));
     }
 

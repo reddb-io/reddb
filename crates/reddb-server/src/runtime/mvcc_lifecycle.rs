@@ -2424,7 +2424,6 @@ mod b109a_document_mvcc_tests {
         let full_sql = "SELECT doc_id, score FROM b109_docs ORDER BY score DESC, doc_id ASC";
         let page_sql =
             "SELECT doc_id, score FROM b109_docs ORDER BY score DESC, doc_id ASC LIMIT 10 OFFSET 5";
-
         exec_conn(rt, 20, "BEGIN ISOLATION LEVEL REPEATABLE READ");
         let rr_full_before = doc_tuples(&exec_conn(rt, 20, full_sql));
         let rr_page_before = doc_tuples(&exec_conn(rt, 20, page_sql));
@@ -2444,7 +2443,6 @@ mod b109a_document_mvcc_tests {
             !rr_full_before.iter().any(|(d, _)| *d == insert_id),
             "new insert doc must not exist before concurrent insert"
         );
-
         exec_conn(
             rt,
             10,
@@ -2487,7 +2485,6 @@ mod b109a_document_mvcc_tests {
             10,
             &format!("DELETE FROM b109_docs WHERE doc_id = {delete_id}"),
         );
-
         {
             let mgr = rt
                 .db()
@@ -2521,7 +2518,6 @@ mod b109a_document_mvcc_tests {
                 "multi-row autocommit DOCUMENT insert must share one single commit-boundary xmin"
             );
         }
-
         let rr_full_after = doc_tuples(&exec_conn(rt, 20, full_sql));
         let rr_page_after = doc_tuples(&exec_conn(rt, 20, page_sql));
         assert_eq!(
@@ -2532,7 +2528,6 @@ mod b109a_document_mvcc_tests {
             rr_page_after, rr_page_before,
             "REPEATABLE READ paginated DOCUMENT scan must isolate concurrent INSERT/UPDATE/DELETE"
         );
-
         let auto_full = doc_tuples(&exec_conn(rt, 10, full_sql));
         assert!(auto_full.contains(&(insert_id, 9999)));
         assert!(auto_full.contains(&(batch_a, 9998)));
@@ -2541,7 +2536,6 @@ mod b109a_document_mvcc_tests {
         assert!(auto_full.contains(&(update_id, 8888)));
         assert!(!auto_full.iter().any(|(d, _)| *d == delete_id));
         assert!(auto_full.iter().any(|(d, _)| *d == 0));
-
         exec_conn(rt, 20, "COMMIT");
         let post_commit_full = doc_tuples(&exec_conn(rt, 20, full_sql));
         assert_eq!(
@@ -2563,7 +2557,6 @@ mod b109a_document_mvcc_tests {
                 .expect("disable cache");
             rt.execute_query("CREATE COLLECTION b109_docs KIND document")
                 .expect("create document collection");
-
             let values = (1i64..=40)
                 .map(|i| {
                     let score = ((i * 37) % 100) + 10;
@@ -2576,7 +2569,6 @@ mod b109a_document_mvcc_tests {
                 10,
                 &format!("INSERT INTO b109_docs DOCUMENT VALUES {values}"),
             );
-
             let legacy_body = crate::document_body::serialize_document_body(
                 &crate::json!({"doc_id": 0, "score": 5}),
                 rt.binary_document_body_enabled(),
@@ -2593,13 +2585,10 @@ mod b109a_document_mvcc_tests {
                 .get("b109_docs", legacy_id)
                 .expect("legacy entity");
             assert_eq!(legacy_entity.xmin, 0, "legacy control must have xmin == 0");
-
             verify_rr_cycle(&rt, 41, 35, 16);
-
             rt.checkpoint().expect("checkpoint b109a");
             rt.graceful_shutdown(true).expect("shutdown");
         }
-
         {
             let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
                 .expect("reopen persistent rt");

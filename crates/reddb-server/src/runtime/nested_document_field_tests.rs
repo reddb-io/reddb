@@ -784,7 +784,6 @@ fn groups_and_aggregates_of_a_field_inside_an_object() {
                     "SELECT deep.org AS g, COUNT(*) AS c FROM {table} WHERE {condition} GROUP BY deep.org"
                 );
                 assert_eq!(ask(&runtime, &sql, &["g", "c"]), expected, "{place}");
-
                 let mut groups = std::collections::BTreeMap::new();
                 for row in &found {
                     let (sum, last) = groups.entry(row.org).or_insert((0, "NULL"));

@@ -319,7 +319,6 @@ fn a_log_without_marks_keeps_its_rules() {
     let mut image = log.clone();
     image[last..last + 40].fill(0);
     assert_eq!(read(&image), (vec![1], Some(InvalidData)));
-
     let mut marked = Log(log);
     marked.wave(&[commit(3, 40)]);
     assert_eq!(read(&marked.0), (vec![1, 2, 3], None));

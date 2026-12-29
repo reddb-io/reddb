@@ -179,7 +179,6 @@ fn edge_update_order_by_limit_uses_graph_edge_properties() {
 #[test]
 fn ordered_non_row_updates_require_limit_and_top_level_fields() {
     let rt = runtime();
-
     for (marker, collection) in [
         ("", "ordered_docs"),
         ("", "ordered_kv"),

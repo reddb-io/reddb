@@ -274,9 +274,7 @@ impl RedDBRuntime {
             started_at_ms: started_ms,
             ..Default::default()
         };
-
         self.inner.queue_wait_registry.cancel_all();
-
         let stop_started = std::time::Instant::now();
         tracing::info!(target: "reddb::lifecycle", phase = "stop_workers", "shutdown phase started");
         self.stop_replica_loop();
@@ -291,7 +289,6 @@ impl RedDBRuntime {
             "shutdown phase ended"
         );
         self.inner.write_gate.begin_stop();
-
         let flush_started = std::time::Instant::now();
         tracing::info!(target: "reddb::lifecycle", phase = "local_flush", "shutdown phase started");
         if let Some(repl) = self.primary_replication() {
@@ -356,7 +353,6 @@ impl RedDBRuntime {
                 published_at = Some(before);
             }
         }
-
         if backup_on_shutdown && self.inner.db.snapshot().remote_backend.is_some() {
             match self.trigger_backup() {
                 Ok(result) => {

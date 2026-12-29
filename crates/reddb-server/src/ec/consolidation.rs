@@ -61,7 +61,6 @@ pub(crate) fn consolidate_with(
     if pending.is_empty() {
         return Ok(ConsolidationResult::default());
     }
-
     let mut groups: HashMap<u64, Vec<(EntityId, EcTransaction)>> = HashMap::new();
     for (eid, tx) in pending {
         groups.entry(tx.target_id).or_default().push((eid, tx));
@@ -151,14 +150,12 @@ fn consolidate_record(
     let last_set_idx = transactions
         .iter()
         .rposition(|(_, tx)| tx.operation == EcOperation::Set);
-
     let current_value = field_value(&entity, &config.field);
     let base_value = if let Some(idx) = last_set_idx {
         transactions[idx].1.value
     } else {
         current_value.unwrap_or(config.initial_value)
     };
-
     let start_idx = last_set_idx.map(|i| i + 1).unwrap_or(0);
     let mut new_value = base_value;
     let mut count = 0u64;

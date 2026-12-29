@@ -72,7 +72,6 @@ impl VectorTopK {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
-
     #[inline]
     pub(crate) fn worst_distance(&self) -> Option<f32> {
         (self.limit > 0 && self.entries.len() == self.limit)

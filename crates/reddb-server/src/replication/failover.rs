@@ -147,7 +147,6 @@ impl FailoverCoordinator {
     ) -> Result<FailoverOutcome, FailoverError> {
         let new_term = req.new_term();
         let frontier = tx.freeze_primary();
-
         if req.target_frontier_hint >= frontier {
             let timeline_history = Self::promoted_timeline_history(req, frontier)?;
             tx.commit_handover(new_term);
@@ -159,7 +158,6 @@ impl FailoverCoordinator {
                 timeline_history,
             ));
         }
-
         let deadline = req.mode.deadline();
         let mut reached = req.target_frontier_hint;
         while tx.elapsed() < deadline {
@@ -177,7 +175,6 @@ impl FailoverCoordinator {
                 ));
             }
         }
-
         let waited = tx.elapsed();
         if req.mode.is_force() {
             let timeline_history = Self::promoted_timeline_history(req, reached)?;

@@ -52,7 +52,6 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
     auth.ensure_vault_secret_key();
     let key = auth.vault_secret_key().expect("fixture key");
     runtime.set_auth_store(auth.clone());
-
     let encoded = Value::text("x".repeat(512 * 1024)).to_bytes();
     assert!(encoded.len() < 1024, "fixture must actually be compressed");
     let nonce = [7u8; 12];

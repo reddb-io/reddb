@@ -116,7 +116,6 @@ fn check(numbers: &[i64], calculations: &[Calculation]) {
                 let mut found = self::numbers(&result.result.records);
                 found.sort_unstable();
                 assert_eq!(found, equal, "{sql} with {wanted}");
-
                 if wanted == i64::MIN {
                     continue;
                 }

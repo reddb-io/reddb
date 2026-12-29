@@ -433,7 +433,6 @@ pub(crate) fn inject_rls_filters(
 ) -> RedDBResult<Option<reddb_rql::ast::TableQuery>> {
     let role = frame.identity().map(|(_, role)| role);
     let role_str = role.map(|r| r.as_str().to_string());
-
     let Some(combined) = select_policy(runtime, &table.table, role_str.as_deref())? else {
         return Ok(None);
     };
@@ -545,7 +544,6 @@ pub(crate) fn apply_foreign_table_filters(
 
     let filter = effective_table_filter(query);
     let projections = effective_table_projections(query);
-
     let mut filtered: Vec<_> = records
         .into_iter()
         .filter(|record| match &filter {
@@ -555,7 +553,6 @@ pub(crate) fn apply_foreign_table_filters(
             None => true,
         })
         .collect();
-
     if let Some(offset) = query.offset {
         let offset = offset as usize;
         if offset >= filtered.len() {
@@ -567,7 +564,6 @@ pub(crate) fn apply_foreign_table_filters(
     if let Some(limit) = query.limit {
         filtered.truncate(limit as usize);
     }
-
     let columns: Vec<String> = if projections.is_empty() {
         let first = filtered.first().map(|row| row.column_names());
         let mut columns: Vec<String> = first

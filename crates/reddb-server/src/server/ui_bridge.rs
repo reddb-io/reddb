@@ -202,7 +202,6 @@ pub async fn spawn_direct_ui_server(
         auth_mode: config.auth_mode,
         direct_ws_url: Some(Arc::new(ws_url.clone())),
     };
-
     let router = axum::Router::new().fallback(serve_ui).with_state(state);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -393,7 +392,6 @@ async fn serve_ui(State(state): State<BridgeState>, uri: Uri) -> Response {
             }
         }
     };
-
     if content_type.starts_with("text/html") {
         if let Some(ws_url) = &state.direct_ws_url {
             body = inject_ws_url_config(body, ws_url);

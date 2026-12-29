@@ -186,7 +186,6 @@ fn a_policy_that_cannot_be_tested_is_refused() {
         let sql = format!("CREATE POLICY p ON deals USING ({using})");
         assert!(runtime.execute_query(&sql).is_err(), "{using}");
     }
-
     for sql in [
         "CREATE TABLE moved (id INT, made TEXT)",
         "CREATE POLICY p ON moved USING (NOT (made >= 'yesterday'))",
@@ -264,7 +263,6 @@ fn a_refused_enum_value_tells_nothing_of_a_hidden_row() {
         )
     );
     assert_eq!(stored(&runtime, "val = 0"), [1, 2, 3, 4]);
-
     for (test, found) in [
         ("status IN (SELECT status FROM blocked)", vec![1, 3]),
         ("status = (SELECT 'open') AND id > 1", vec![3]),

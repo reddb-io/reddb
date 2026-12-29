@@ -15,7 +15,6 @@ impl InMemoryEngine {
 
     fn execute_bgp(&self, bgp: &OpBGP) -> Box<dyn BindingIterator> {
         let mut bindings = Vec::new();
-
         for triple in &bgp.triples {
             if let Pattern::Uri(pred) = &triple.predicate {
                 if let Some(data) = self.data.get(pred) {
@@ -75,7 +74,6 @@ impl InMemoryEngine {
         }
         let right_set: std::collections::HashSet<_> =
             right_bindings.iter().map(binding_hash).collect();
-
         Box::new(QueryIterFilter::new(left, move |b| {
             right_set.contains(&binding_hash(b))
         }))

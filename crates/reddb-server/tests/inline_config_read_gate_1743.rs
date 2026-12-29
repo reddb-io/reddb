@@ -50,7 +50,6 @@ fn resolver_matches(rt: &RedDBRuntime, resolver_expr: &str) -> bool {
 #[test]
 fn inline_config_resolver_gates_on_config_read() {
     let rt = RedDBRuntime::in_memory().expect("runtime boots");
-
     rt.execute_query("CREATE TABLE t (id INT)")
         .expect("create t");
     rt.execute_query("INSERT INTO t (id) VALUES (1)")
@@ -59,7 +58,6 @@ fn inline_config_resolver_gates_on_config_read() {
         .expect("stage sensitive config key");
     rt.execute_query("SET CONFIG app.feature.key = 'sk-secret'")
         .expect("stage ordinary config key");
-
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user("reader", "p", Role::Read).expect("reader");
     auth.create_user("tenant", "p", Role::Read).expect("tenant");
@@ -72,7 +70,6 @@ fn inline_config_resolver_gates_on_config_read() {
     attach(&auth, &UserId::platform("reader"), &config_read);
     attach(&auth, &UserId::platform("tenant"), &table_read);
     rt.set_auth_store(auth);
-
     as_user("tenant", Role::Read, || {
         for key in ["app.feature.key", "ai.openrouter.default.key"] {
             for expr in [
@@ -87,7 +84,6 @@ fn inline_config_resolver_gates_on_config_read() {
             }
         }
     });
-
     as_user("reader", Role::Read, || {
         for expr in [
             "$config.app.feature.key",

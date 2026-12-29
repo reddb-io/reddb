@@ -478,7 +478,6 @@ impl UnifiedStore {
             *result.lock() = Some(on_disk.clone());
         }
     }
-
     #[must_use = "these requests wait for their answer"]
     fn publish_prepared_group(&self, requests: Vec<Request>) -> Vec<Unanswered> {
         let early = requests.iter().all(|request| request.early) && self.can_wait_without_lock();

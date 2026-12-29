@@ -61,21 +61,16 @@ impl ContextFusion {
 
     pub fn fuse(&self, context: &mut RetrievalContext) {
         self.normalize_scores(context);
-
         if context.sources_used.len() > 1 {
             self.apply_rrf(context);
         }
-
         if self.config.graph_rerank {
             self.graph_rerank(context);
         }
-
         self.deduplicate(context);
-
         if self.config.diversify {
             self.diversify(context);
         }
-
         context.sort_by_relevance();
     }
 
@@ -93,7 +88,6 @@ impl ContextFusion {
                 _ => other_chunks.push(i),
             }
         }
-
         self.normalize_group(&mut context.chunks, &vector_chunks);
         self.normalize_group(&mut context.chunks, &graph_chunks);
         self.normalize_group(&mut context.chunks, &table_chunks);
@@ -125,7 +119,6 @@ impl ContextFusion {
         let mut vector_rankings: HashMap<String, usize> = HashMap::new();
         let mut graph_rankings: HashMap<String, usize> = HashMap::new();
         let mut table_rankings: HashMap<String, usize> = HashMap::new();
-
         let mut by_source: HashMap<String, Vec<(usize, f32)>> = HashMap::new();
         for (i, chunk) in context.chunks.iter().enumerate() {
             let source_key = match &chunk.source {
@@ -139,7 +132,6 @@ impl ContextFusion {
                 .or_default()
                 .push((i, chunk.relevance));
         }
-
         for (source, mut items) in by_source {
             items.sort_by(|a, b| {
                 b.1.partial_cmp(&a.1)
@@ -157,7 +149,6 @@ impl ContextFusion {
                 }
             }
         }
-
         let k = self.config.rrf_k;
         for (i, chunk) in context.chunks.iter_mut().enumerate() {
             let key = format!("chunk_{}", i);
@@ -173,7 +164,6 @@ impl ContextFusion {
             if let Some(&rank) = table_rankings.get(&key) {
                 rrf_score += self.config.table_weight * (1.0 / (k + rank as f32));
             }
-
             chunk.relevance = 0.6 * chunk.relevance + 0.4 * rrf_score * 100.0;
         }
     }
@@ -183,7 +173,6 @@ impl ContextFusion {
             Some(s) => s,
             None => return,
         };
-
         let mut entity_chunks: HashMap<EntityId, Vec<usize>> = HashMap::new();
         for (i, chunk) in context.chunks.iter().enumerate() {
             if let Some(ref id_str) = chunk.entity_id {
@@ -192,7 +181,6 @@ impl ContextFusion {
                 }
             }
         }
-
         let mut boosts: HashMap<usize, f32> = HashMap::new();
 
         for (entity_id, chunk_indices) in &entity_chunks {
@@ -222,7 +210,6 @@ impl ContextFusion {
                 }
             }
         }
-
         for (idx, boost) in boosts {
             context.chunks[idx].relevance += boost;
         }
@@ -259,7 +246,6 @@ impl ContextFusion {
                 }
             }
         }
-
         let mut idx = 0;
         context.chunks.retain(|_| {
             let keep = !to_remove.contains(&idx);
@@ -305,10 +291,8 @@ impl ContextFusion {
 
     fn diversify(&self, context: &mut RetrievalContext) {
         let max_per_type = self.config.max_per_type;
-
         let mut type_counts: HashMap<EntityType, usize> = HashMap::new();
         let mut to_remove: HashSet<usize> = HashSet::new();
-
         for (i, chunk) in context.chunks.iter().enumerate() {
             let entity_type = chunk.entity_type.unwrap_or(EntityType::Unknown);
             let count = type_counts.entry(entity_type).or_insert(0);
@@ -319,7 +303,6 @@ impl ContextFusion {
                 *count += 1;
             }
         }
-
         let mut idx = 0;
         context.chunks.retain(|_| {
             let keep = !to_remove.contains(&idx);
@@ -366,13 +349,11 @@ impl ResultReranker {
     pub fn rerank(&self, context: &mut RetrievalContext) {
         for chunk in &mut context.chunks {
             let mut final_score = self.relevance_weight * chunk.relevance;
-
             let type_boost = chunk
                 .entity_type
                 .and_then(|t| self.type_priority.get(&t))
                 .unwrap_or(&0.5);
             final_score += 0.1 * type_boost;
-
             if let Some(depth) = chunk.graph_depth {
                 let connection_score = 1.0 / (1.0 + depth as f32);
                 final_score += self.connection_weight * connection_score;
@@ -380,7 +361,6 @@ impl ResultReranker {
 
             chunk.relevance = final_score;
         }
-
         context.sort_by_relevance();
     }
 }

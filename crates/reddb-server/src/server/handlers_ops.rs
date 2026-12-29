@@ -100,7 +100,6 @@ impl RedDBServer {
         if name.trim().is_empty() {
             return json_error(400, "field 'name' cannot be empty");
         }
-
         match self.native_use_cases().create_export(name.to_string()) {
             Ok(export) => json_response(
                 200,
@@ -647,7 +646,6 @@ impl RedDBServer {
             let (status, message) = map_runtime_error(&err);
             return json_error(status, message);
         }
-
         match self
             .admin_use_cases()
             .rebuild_indexes(collection.as_deref())
@@ -1063,7 +1061,6 @@ mod b146_tests {
             assert_eq!(rows("b146_t"), table_rows, "no refused call may write");
             assert_eq!(rows("b146_v"), vector_rows, "no refused call may drop");
             assert!(rows("b146_new").is_none(), "no refused call may create");
-
             for token in [&f.writer, &f.admin] {
                 for (method, path, body, canary) in [
                     (
@@ -1124,11 +1121,9 @@ mod b146_tests {
                     assert_eq!(status, 403, "{name}: {text}");
                 }
             }
-
             let (status, text) = call(&f.server, &f.writer, "GET", "/logs/b146_absent/query", "");
             assert_eq!(status, 200, "{text}");
             assert!(store.get_collection("b146_absent").is_none());
-
             sql(
                 &f.server.runtime,
                 "ALTER TABLE b146_t ENABLE ROW LEVEL SECURITY",

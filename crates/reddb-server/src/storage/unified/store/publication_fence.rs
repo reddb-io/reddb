@@ -99,7 +99,6 @@ impl PublicationFence {
             collection_stripes,
         }
     }
-
     #[inline]
     fn thread_state(&self) -> (u32, u32, Option<usize>) {
         let fence_id = self.fence_id;
@@ -117,7 +116,6 @@ impl PublicationFence {
             (0, 0, None)
         })
     }
-
     #[inline]
     fn push_exclusive(&self) {
         let fence_id = self.fence_id;
@@ -138,7 +136,6 @@ impl PublicationFence {
             }
         });
     }
-
     #[inline]
     fn push_shared(&self, stripe: usize) {
         let fence_id = self.fence_id;
@@ -160,7 +157,6 @@ impl PublicationFence {
             }
         });
     }
-
     #[inline]
     fn pop_exclusive(fence_id: u64) {
         THREAD_FENCES.with(|cell| {
@@ -175,7 +171,6 @@ impl PublicationFence {
             }
         });
     }
-
     #[inline]
     fn pop_shared(fence_id: u64) {
         THREAD_FENCES.with(|cell| {
@@ -330,19 +325,16 @@ impl PublicationFence {
             released: false,
         }
     }
-
     #[inline]
     pub(crate) fn is_owned_by_current_thread(&self) -> bool {
         let (exclusive_depth, shared_depth, _) = self.thread_state();
         exclusive_depth > 0 || shared_depth > 0
     }
-
     #[inline]
     pub(crate) fn is_exclusively_owned_by_current_thread(&self) -> bool {
         let (exclusive_depth, _, _) = self.thread_state();
         exclusive_depth > 0
     }
-
     #[inline]
     pub(crate) fn is_shared_owned_by_current_thread(&self) -> bool {
         let (exclusive_depth, shared_depth, _) = self.thread_state();
@@ -464,7 +456,6 @@ mod tests {
     fn b106_publication_fence_reentrancy_exclusion_and_upgrade_guard() {
         let fence = Arc::new(PublicationFence::new());
         let cols = distinct_collection_names(4);
-
         assert!(!fence.is_owned_by_current_thread());
         assert!(!fence.is_exclusively_owned_by_current_thread());
         assert!(!fence.is_shared_owned_by_current_thread());
@@ -494,22 +485,18 @@ mod tests {
             outer.unlock_fair();
         }
         assert!(!fence.is_owned_by_current_thread());
-
         {
             let shared = fence.lock_collection(&cols[0]);
             assert!(!shared.is_exclusive());
             assert!(fence.is_owned_by_current_thread());
             assert!(!fence.is_exclusively_owned_by_current_thread());
             assert!(fence.is_shared_owned_by_current_thread());
-
             let nested = fence.lock_collection(&cols[0]);
             assert!(!nested.is_exclusive());
             drop(nested);
             assert!(fence.is_shared_owned_by_current_thread());
-
             assert!(fence.try_lock().is_none());
             assert!(fence.try_lock_for(Duration::from_millis(2)).is_none());
-
             let upgrade = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _illegal = fence.lock();
             }));
@@ -517,7 +504,6 @@ mod tests {
                 upgrade.is_err(),
                 "upgrading shared collection fence to exclusive barrier must panic"
             );
-
             if COLLECTION_STRIPES > 1 {
                 let cross_col = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _illegal = fence.lock_collection(&cols[1]);
@@ -531,7 +517,6 @@ mod tests {
             shared.unlock_fair();
         }
         assert!(!fence.is_owned_by_current_thread());
-
         if COLLECTION_STRIPES > 1 {
             let barrier = Arc::new(Barrier::new(cols.len()));
             std::thread::scope(|scope| {
@@ -547,7 +532,6 @@ mod tests {
                 }
             });
         }
-
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         let entered_w = Arc::clone(&entered);

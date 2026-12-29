@@ -577,7 +577,6 @@ fn types_crate_owns_the_logical_type_system() {
 #[test]
 fn engine_and_server_must_not_redeclare_the_logical_type_system() {
     let root = repo_root();
-
     const TYPE_NAMES: &[&str] = &[
         "DataType",
         "SqlTypeName",
@@ -617,7 +616,6 @@ fn engine_and_server_must_not_redeclare_the_logical_type_system() {
             );
         }
     }
-
     let schema = root.join("crates/reddb-server/src/storage/schema");
     for path in rust_files_under(&schema) {
         let raw = read(&path);
@@ -717,7 +715,6 @@ fn server_imports_name_types_keystone_directly() {
             "retired storage/schema/{shim} shim must not exist"
         );
     }
-
     let retired_paths = [
         "crate::storage::schema::",
         "reddb_server::storage::schema::",
@@ -755,7 +752,6 @@ fn server_imports_name_types_keystone_directly() {
         "call sites still name retired storage::schema paths:\n{}",
         violations.join("\n")
     );
-
     let mod_rs = read(&schema.join("mod.rs"));
     assert!(
         !mod_rs.contains("pub use reddb_types::"),

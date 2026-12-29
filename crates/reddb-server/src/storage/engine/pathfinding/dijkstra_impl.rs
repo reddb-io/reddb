@@ -22,20 +22,17 @@ impl Dijkstra {
 
         while let Some(DijkstraState { node, cost, path }) = heap.pop() {
             nodes_visited += 1;
-
             if node == target {
                 return ShortestPathResult {
                     path: Some(path),
                     nodes_visited,
                 };
             }
-
             if let Some(&d) = dist.get(&node) {
                 if cost > d {
                     continue;
                 }
             }
-
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&node) {
                 let new_cost = cost + weight as f64;
 
@@ -75,7 +72,6 @@ impl Dijkstra {
                     continue;
                 }
             }
-
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&node) {
                 let new_cost = cost + weight as f64;
 

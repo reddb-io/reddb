@@ -86,7 +86,6 @@ fn drive_primary(
     primary_rt.db().flush().expect("flush primary");
 
     let primary_live = live_rows(&primary_rt.db().store(), collection);
-
     primary_rt
         .primary_replication()
         .expect("primary")
@@ -135,7 +134,6 @@ fn repull_from_lsn_zero_does_not_inflate_table_rows() {
     assert!(!records.is_empty(), "primary must spool the inserts");
 
     let replica = RedDB::open(&replica_path).expect("open replica");
-
     replay_from_zero(&replica, &records);
     let after_first = entity_count(&replica, "accounts");
     assert_eq!(after_first, 5, "first replay must land exactly 5 rows");
@@ -197,11 +195,9 @@ fn repull_with_updates_converges_to_primary_live_set() {
             "UPDATE inventory SET qty = 555 WHERE id = 2",
         ],
     );
-
     assert_eq!(primary_live.len(), 2, "primary must show two live rows");
 
     let replica = RedDB::open(&replica_path).expect("open replica");
-
     replay_from_zero(&replica, &records);
     assert_eq!(
         live_rows(&replica.store(), "inventory"),
@@ -209,7 +205,6 @@ fn repull_with_updates_converges_to_primary_live_set() {
         "after first replay the replica's live rows must equal the primary's \
          (a stale live version would mean the pre-update row was never superseded)"
     );
-
     replay_from_zero(&replica, &records);
     assert_eq!(
         live_rows(&replica.store(), "inventory"),

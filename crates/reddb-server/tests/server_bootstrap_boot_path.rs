@@ -82,7 +82,6 @@ fn http_shape_boot_path_logs_listener_online() {
     let dir = std::env::temp_dir().join(format!("reddb-boot-path-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp data dir");
     let config = http_only_config(dir.join("data.rdb"));
-
     let node = thread::spawn(move || bootstrap_server(config).and_then(|node| node.run()));
 
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -105,6 +104,5 @@ fn http_shape_boot_path_logs_listener_online() {
         online,
         "the HTTP shape's boot path must log its readiness line.\ncaptured:\n{captured}"
     );
-
     let _ = std::fs::remove_dir_all(&dir);
 }

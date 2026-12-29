@@ -1433,7 +1433,6 @@ fn build_region_from_source(
         .right_edge_min
         .map(|m| m.saturating_add(1))
         .unwrap_or(decomp.last_full_min);
-
     for m in decomp.first_full_min..decomp.last_full_min {
         region.slot_mut(m).reset_for_minute(m);
     }
@@ -1753,7 +1752,6 @@ fn sync_and_evaluate_region(
                 out
             }
         };
-
         if items.iter().any(|(_, entity)| {
             entity
                 .as_ref()
@@ -1810,7 +1808,6 @@ fn sync_and_evaluate_region(
                 } else if slot.minute_idx == m {
                     slot.record_eid_extra(raw_id);
                 }
-
                 let can_create_forward_edge = !region.edge_minutes.contains_key(&m)
                     && m >= tail_edge_start
                     && m <= upcoming_tail_min
@@ -1866,7 +1863,6 @@ fn sync_and_evaluate_region(
         region.next_eid_watermark = current_next_eid;
         region.max_entity_id = new_max_eid;
     }
-
     let mut missing_full: HashSet<u64> = HashSet::new();
     for m in decomp.first_full_min..decomp.last_full_min {
         let slot = region.slot(m);
@@ -1901,7 +1897,6 @@ fn sync_and_evaluate_region(
             }
         }
     }
-
     if !missing_full.is_empty() || !missing_edges.is_empty() {
         let mut probed_edges = HashSet::new();
         for &m in &missing_edges {
@@ -1933,7 +1928,6 @@ fn sync_and_evaluate_region(
         for m in probed_edges {
             missing_edges.remove(&m);
         }
-
         if !missing_full.is_empty() || !missing_edges.is_empty() {
             if !missing_full.is_empty() {
                 inc(
@@ -1966,7 +1960,6 @@ fn sync_and_evaluate_region(
         decomp.right_edge_min,
         upcoming_tail_min,
     );
-
     combine_window(region, req, decomp)
 }
 
@@ -2229,7 +2222,6 @@ pub fn evaluate_window(
         .get()
         .and_then(|w| w.upgrade())
         .map(|rt| rt.snapshot_manager().clone());
-
     if config.mode == AdaptiveRegionMode::Off {
         let Some(raw) = raw_window_scan(&manager, req, snapshot.as_ref())? else {
             return Ok(None);
@@ -2245,7 +2237,6 @@ pub fn evaluate_window(
             bytes: 0,
         }));
     }
-
     if !eligibility_check(db, req, &config) {
         inc(&engine.counters.fallbacks, &GLOBAL_COUNTERS.fallbacks);
         let Some(raw) = raw_window_scan(&manager, req, snapshot.as_ref())? else {
@@ -2277,7 +2268,6 @@ pub fn evaluate_window(
         kind: req.kind,
     };
     let decomp = decompose_window(req.start_ns, req.end_ns);
-
     inc(&engine.counters.observations, &GLOBAL_COUNTERS.observations);
     let (tick, existing_slot, admitted_now) = {
         let mut st = engine.state.lock();
@@ -2310,12 +2300,10 @@ pub fn evaluate_window(
             existing_is_none && qualified && config.slots > 0,
         )
     };
-
     let mut candidate_region: Option<CachedRegion> = None;
     let mut candidate_value: Option<AdaptiveWindowValue> = None;
     let mut used_fallback = false;
     let mut revision_confirmed = true;
-
     let stale_snapshot = existing_slot.is_some()
         && snapshot.as_ref().is_some_and(|ctx| {
             ctx.manager.peek_next_xid().saturating_sub(1) > ctx.snapshot.xid
@@ -2394,7 +2382,6 @@ pub fn evaluate_window(
             revision_confirmed = false;
         }
     }
-
     let (active_slots, bytes_used) = {
         let mut st = engine.state.lock();
         if let Some(region) = candidate_region {
@@ -2406,7 +2393,6 @@ pub fn evaluate_window(
         }
         (st.slots.len(), st.bytes_used)
     };
-
     let outcome = match config.mode {
         AdaptiveRegionMode::Off => unreachable!(),
         AdaptiveRegionMode::Shadow => {
@@ -2595,7 +2581,6 @@ mod b78c_tests {
             before = query_adaptive_json(&rt, &sql);
         }
         assert_eq!(before["slots"].as_u64(), Some(u64::from(warm == 3)));
-
         let paused = std::thread::scope(|scope| {
             let (ready, wait) = channel();
             let (resume, committed) = channel();
@@ -2705,7 +2690,6 @@ mod b78c_tests {
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
-
         let mut id = 1i64;
         for series in 0..2i64 {
             let mut batch = Vec::new();
@@ -2730,7 +2714,6 @@ mod b78c_tests {
 
         let db = rt.db();
         let manager = db.store().get_collection("panel").unwrap();
-
         for (kind_str, col, hll_on, hll_min) in [
             ("numeric", "val", false, 8192u64),
             ("hll", "user_id", true, 128u64),
@@ -2741,7 +2724,6 @@ mod b78c_tests {
             for step in 0..12u64 {
                 let hi = t0 + window_ns + step * step_ns;
                 let lo = hi - window_ns;
-
                 if step % 2 == 1 {
                     let mut vals = Vec::new();
                     for series in 0..2i64 {
@@ -2860,7 +2842,6 @@ mod b78c_tests {
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
-
         let mut id = 1i64;
         let mut batch = Vec::new();
         for i in 0..360u64 {
@@ -2887,7 +2868,6 @@ mod b78c_tests {
         );
 
         configure_adaptive(&rt, "opt_in", true, 100);
-
         for step in 0..3u64 {
             let hi = t0 + window_ns + step * step_ns;
             let lo = hi - window_ns;
@@ -2907,7 +2887,6 @@ mod b78c_tests {
 
         let backing_rev_before = manager.backing_revision();
         let admissions_before = stats_snapshot_for_db(&db).admissions;
-
         for step in 3..8u64 {
             let mut vals = Vec::new();
             for k in 0..3u64 {
@@ -2999,7 +2978,6 @@ mod b78c_tests {
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
-
         let mut id = 1i64;
         let mut batch = Vec::new();
         for i in 0..360u64 {
@@ -3066,7 +3044,6 @@ mod b78c_tests {
             );
             out
         };
-
         for step in 0..3u64 {
             let hi = t0 + window_ns + step * step_ns;
             let out = assert_exact(hi - window_ns, hi, "admission");
@@ -3074,7 +3051,6 @@ mod b78c_tests {
                 assert_eq!(out["served"].as_str(), Some("candidate"));
             }
         }
-
         let late_ts_full = t0 + 10 * ADAPTIVE_SEGMENT_NS + 5_000_000_000;
         let late_ts_edge = t0 + 35_000_000_000;
         exec(
@@ -3087,18 +3063,15 @@ mod b78c_tests {
         id += 2;
         let hi3 = t0 + window_ns + 3 * step_ns;
         assert_exact(hi3 - window_ns, hi3, "late_arrival_before_rollover");
-
         exec(&rt, "UPDATE mutable_ts SET val = 999 WHERE id = 150");
         exec(&rt, "DELETE FROM mutable_ts WHERE id = 151");
         let hi4 = t0 + window_ns + 4 * step_ns;
         assert_exact(hi4 - window_ns, hi4, "after_update_delete");
-
         rt.checkpoint().unwrap();
         exec(&rt, "UPDATE mutable_ts SET val = 555 WHERE id = 160");
         rt.checkpoint().unwrap();
         let hi5 = t0 + window_ns + 5 * step_ns;
         assert_exact(hi5 - window_ns, hi5, "after_mutable_checkpoint_update");
-
         exec(&rt, "BEGIN");
         let tx_ts = t0 + 20 * ADAPTIVE_SEGMENT_NS + 1_000_000_000;
         exec(
@@ -3113,7 +3086,6 @@ mod b78c_tests {
         assert_eq!(in_tx_out["served"].as_str(), Some("raw"));
         assert_eq!(in_tx_out["fallback"].as_bool(), Some(true));
         exec(&rt, "ROLLBACK");
-
         assert_exact(hi6 - window_ns, hi6, "after_rollback");
     }
 
@@ -3130,7 +3102,6 @@ mod b78c_tests {
             .with_bounded_disk_residency(true);
         let rt = RedDBRuntime::with_options(opts).unwrap();
         exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
-
         exec(&rt, "CREATE TIMESERIES b116_ts");
         exec(
             &rt,
@@ -3144,7 +3115,6 @@ mod b78c_tests {
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
-
         let text_series: [(&str, i64); 5] =
             [("0", 11), ("00", 23), ("01", 37), ("1", 53), ("dev0", 71)];
 
@@ -3253,7 +3223,6 @@ mod b78c_tests {
                     other => panic!("expected json text, got {other:?}"),
                 }
             };
-
         for mode in ["off", "shadow", "opt_in"] {
             exec(&rt, "SELECT TS_ADAPTIVE_RESET()");
             configure_adaptive(&rt, mode, mode != "off", 100);
@@ -3265,13 +3234,11 @@ mod b78c_tests {
                 "SELECT TS_ADAPTIVE_WINDOW('b116_text_tbl', 'ts', 'series', $1, 'val', $2, $3, 'numeric', 14) AS j";
             let param_int_sql =
                 "SELECT TS_ADAPTIVE_WINDOW('b116_int_tbl', 'ts', 'series', $1, 'val', $2, $3, 'numeric', 14) AS j";
-
             let mut saw_candidate_ts = false;
             let mut saw_candidate_text = false;
             for step in 0..3u64 {
                 let hi = t0 + window_ns + step * step_ns;
                 let lo = hi - window_ns;
-
                 for &(key, _) in &text_series {
                     let (exp_ts_n, exp_ts_sum) =
                         sql_oracle_text("b116_ts", "timestamp", "metric", key, "value", lo, hi);
@@ -3322,7 +3289,6 @@ mod b78c_tests {
                         saw_candidate_text = true;
                     }
                 }
-
                 for key in ["01", "1", "0", "00", "dev0"] {
                     let (exp_n, exp_sum) =
                         sql_oracle_text("b116_ts", "timestamp", "metric", key, "value", lo, hi);
@@ -3369,7 +3335,6 @@ mod b78c_tests {
                         "param text_tbl sum '{key}' mode={mode}"
                     );
                 }
-
                 let p_ts_int = run_param_adaptive(
                     &reg,
                     param_ts_sql,
@@ -3406,7 +3371,6 @@ mod b78c_tests {
                     Some(0),
                     "integer 1 on TEXT column must not match '1' (mode={mode})"
                 );
-
                 for int_key in [0i64, 1i64] {
                     let (exp_n, exp_sum) = sql_oracle_int(int_key, lo, hi);
                     assert!(exp_n > 0);

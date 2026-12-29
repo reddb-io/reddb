@@ -96,7 +96,6 @@ fn test_parse_create_graph_document_and_collection_forms() {
         turbo.vector_metric,
         Some(reddb_types::distance::DistanceMetric::InnerProduct)
     );
-
     let pk_a = "11".repeat(32);
     let pk_b = "22".repeat(32);
     let sql = format!("CREATE COLLECTION sc KIND graph SIGNED_BY ('{pk_a}', '{pk_b}')");
@@ -108,17 +107,13 @@ fn test_parse_create_graph_document_and_collection_forms() {
     assert_eq!(signed.allowed_signers.len(), 2);
     assert_eq!(signed.allowed_signers[0], [0x11u8; 32]);
     assert_eq!(signed.allowed_signers[1], [0x22u8; 32]);
-
     assert!(parse("CREATE COLLECTION sc KIND graph SIGNED_BY ()").is_err());
-
     assert!(parse("CREATE COLLECTION sc KIND graph SIGNED_BY ('deadbeef')").is_err());
-
     let bad = format!(
         "CREATE COLLECTION sc KIND graph SIGNED_BY ('{}')",
         "g".repeat(64)
     );
     assert!(parse(&bad).is_err());
-
     let pk_add = "44".repeat(32);
     let add = parse(&format!("ALTER COLLECTION sc ADD SIGNER '{pk_add}'")).unwrap();
     let QueryExpr::AlterTable(alter) = add else {
@@ -144,7 +139,6 @@ fn test_parse_create_graph_document_and_collection_forms() {
         other => panic!("expected RevokeSigner, got {other:?}"),
     }
     assert!(parse("ALTER COLLECTION sc ADD SIGNER 'deadbeef'").is_err());
-
     let chain = parse("CREATE COLLECTION audit_log KIND blockchain").unwrap();
     let QueryExpr::CreateCollection(chain) = chain else {
         panic!("Expected CreateCollectionQuery");
@@ -216,7 +210,6 @@ fn test_parse_alter_collection_set_unset_retention() {
         alter.operations[0],
         crate::ast::AlterOperation::UnsetRetention
     ));
-
     let q = parse("ALTER TABLE events SET RETENTION 1 h").unwrap();
     let QueryExpr::AlterTable(alter) = q else {
         panic!("Expected AlterTable for ALTER TABLE SET RETENTION");
@@ -238,7 +231,6 @@ fn test_parse_alter_collection_set_unset_retention() {
         } if column == "Event Time"
     ));
     assert!(parse("ALTER TABLE events SET RETENTION 7 DAYS ON").is_err());
-
     assert!(parse("ALTER COLLECTION events SET RETENTION").is_err());
     assert!(parse("ALTER COLLECTION events UNSET").is_err());
 }
@@ -1384,7 +1376,6 @@ fn test_parse_table_join_variants_and_from_subquery() {
     };
     assert_eq!(join.join_type, JoinType::FullOuter);
     assert!(join.filter.is_some());
-
     let query = parse("FROM ANY LIMIT $1 OFFSET $2").unwrap();
     let QueryExpr::Table(table) = query else {
         panic!("Expected TableQuery");
@@ -1511,7 +1502,6 @@ fn test_parse_inner_join_on_keeps_every_condition() {
         assert_eq!(join(on).filter, total, "{on}");
     }
     assert_eq!(join("u.id = o.user_id").filter, None);
-
     let on = "u.id = u.boss AND o.user_id = u.id";
     assert_eq!(key(on), "o.user_id=u.id");
     assert_eq!(
@@ -1523,7 +1513,6 @@ fn test_parse_inner_join_on_keeps_every_condition() {
         })
     );
     assert_eq!(key("id = user_id AND o.total = 50"), ".id=.user_id");
-
     for on in [
         "o.total = 50",
         "u.id = u.boss",
@@ -1534,7 +1523,6 @@ fn test_parse_inner_join_on_keeps_every_condition() {
         assert_eq!(join(on).join_type, JoinType::Cross, "{on}");
         assert!(join(on).filter.is_some(), "{on}");
     }
-
     let sql = "u.id = o.user_id AND o.total = 50 WHERE u.id = 1";
     let Some(Filter::And(first, _)) = join(sql).filter else {
         panic!("expected both conditions");
@@ -1853,20 +1841,17 @@ fn test_parse_fusion_strategies() {
     if let QueryExpr::Hybrid(hq) = query {
         assert!(matches!(hq.fusion, FusionStrategy::Rerank { .. }));
     }
-
     let query = parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION RRF(30) LIMIT 10")
         .unwrap();
     if let QueryExpr::Hybrid(hq) = query {
         assert!(matches!(hq.fusion, FusionStrategy::RRF { k: 30 }));
     }
-
     let query =
         parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION INTERSECTION LIMIT 10")
             .unwrap();
     if let QueryExpr::Hybrid(hq) = query {
         assert!(matches!(hq.fusion, FusionStrategy::Intersection));
     }
-
     let query =
         parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION UNION(0.3, 0.7) LIMIT 10")
             .unwrap();
@@ -1903,7 +1888,6 @@ fn test_parse_fusion_strategy_identifier_forms() {
         search_then,
         QueryExpr::Hybrid(hq) if matches!(hq.fusion, FusionStrategy::SearchThenFilter)
     ));
-
     let rerank =
         parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION RERANK(0.25) LIMIT 10")
             .unwrap();
@@ -1912,7 +1896,6 @@ fn test_parse_fusion_strategy_identifier_forms() {
         QueryExpr::Hybrid(hq)
             if matches!(hq.fusion, FusionStrategy::Rerank { weight } if (weight - 0.25).abs() < 0.01)
     ));
-
     assert!(
         parse("HYBRID FROM hosts VECTOR SEARCH e SIMILAR TO [0.1] FUSION NOPE LIMIT 10").is_err()
     );
@@ -2193,7 +2176,6 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
         update.assignment_exprs[0].1,
         Expr::BinaryOp { .. } | Expr::FunctionCall { .. }
     ));
-
     let query =
         parse("ASK 'why did login fail?' USING openai MODEL 'gpt-4.1-mini' DEPTH 3 LIMIT 25 MIN_SCORE 0.7 COLLECTION events")
             .unwrap();
@@ -2210,14 +2192,12 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
                 && ask.temperature.is_none()
                 && ask.seed.is_none()
     ));
-
     let query = parse("ASK 'q' TEMPERATURE 0.7 SEED 42").unwrap();
     let QueryExpr::Ask(ask) = query else {
         panic!("Expected AskQuery");
     };
     assert_eq!(ask.temperature, Some(0.7_f32));
     assert_eq!(ask.seed, Some(42_u64));
-
     let query = parse("ASK 'q' SEED 7 USING openai TEMPERATURE 0").unwrap();
     let QueryExpr::Ask(ask) = query else {
         panic!("Expected AskQuery");
@@ -2231,7 +2211,6 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
         panic!("Expected AskQuery");
     };
     assert_eq!(ask.provider.as_deref(), Some("groq,openai"));
-
     let query = parse("ASK $1 USING openai LIMIT 1").unwrap();
     let QueryExpr::Ask(ask) = query else {
         panic!("Expected AskQuery");
@@ -2239,7 +2218,6 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
     assert_eq!(ask.question_param, Some(0));
     assert!(ask.question.is_empty());
     assert_eq!(ask.provider.as_deref(), Some("openai"));
-
     let query = parse("ASK 'q' STRICT OFF").unwrap();
     let QueryExpr::Ask(ask) = query else {
         panic!("Expected AskQuery");
@@ -2267,13 +2245,11 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
         ask.cache,
         crate::ast::AskCacheClause::CacheTtl(ref ttl) if ttl == "5m"
     ));
-
     let query = parse("ASK 'q' NOCACHE").unwrap();
     let QueryExpr::Ask(ask) = query else {
         panic!("Expected AskQuery");
     };
     assert!(matches!(ask.cache, crate::ast::AskCacheClause::NoCache));
-
     let query = parse("ASK 'who owns passport FDD-12313?' PLAN").unwrap();
     let QueryExpr::Ask(ask) = query else {
         panic!("Expected AskQuery");
@@ -2331,7 +2307,6 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
 #[test]
 fn test_parse_dml_literal_value_array_and_object_branches() {
     use reddb_types::types::Value;
-
     let mut parser = Parser::new("[1, 2.5]").unwrap();
     let value = parser.parse_literal_value().unwrap();
     assert!(
@@ -2341,7 +2316,6 @@ fn test_parse_dml_literal_value_array_and_object_branches() {
     let mut parser = Parser::new("[]").unwrap();
     let value = parser.parse_literal_value().unwrap();
     assert!(matches!(value, Value::Array(items) if items.is_empty()));
-
     let mut parser = Parser::new("[PASSWORD('pw')]").unwrap();
     let value = parser.parse_literal_value().unwrap();
     assert!(
@@ -3149,19 +3123,15 @@ fn test_parse_create_table_full() {
         assert!(ct.if_not_exists);
         assert_eq!(ct.default_ttl_ms, None);
         assert_eq!(ct.columns.len(), 4);
-
         assert_eq!(ct.columns[0].name, "id");
         assert_eq!(ct.columns[0].data_type, "INTEGER");
         assert!(ct.columns[0].primary_key);
-
         assert_eq!(ct.columns[1].name, "email");
         assert_eq!(ct.columns[1].data_type, "TEXT");
         assert!(ct.columns[1].not_null);
         assert!(ct.columns[1].unique);
-
         assert_eq!(ct.columns[2].name, "name");
         assert_eq!(ct.columns[2].default, Some("unknown".to_string()));
-
         assert_eq!(ct.columns[3].name, "bio");
         assert_eq!(ct.columns[3].compress, Some(3));
     } else {
@@ -3417,7 +3387,6 @@ fn test_parse_alter_graph_add_analytics() {
 fn test_parse_alter_graph_drop_analytics() {
     use crate::ast::AlterOperation;
     use reddb_types::catalog::AnalyticsOutput;
-
     let query = parse("ALTER GRAPH g DROP ANALYTICS communities").unwrap();
     let QueryExpr::AlterTable(alter) = query else {
         panic!("Expected AlterTableQuery for ALTER GRAPH");
@@ -3434,7 +3403,6 @@ fn test_parse_alter_graph_drop_analytics() {
 fn test_parse_alter_graph_drop_analytics_keyword_output() {
     use crate::ast::AlterOperation;
     use reddb_types::catalog::AnalyticsOutput;
-
     let query = parse("ALTER GRAPH g DROP ANALYTICS components").unwrap();
     let QueryExpr::AlterTable(alter) = query else {
         panic!("Expected AlterTableQuery");
@@ -3748,21 +3716,18 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         alter.operations[2],
         AlterOperation::RenameColumn { .. }
     ));
-
     let query = parse("ALTER TABLE users ENABLE TENANCY ON (metadata.tenant)").unwrap();
     assert!(matches!(
         query,
         QueryExpr::AlterTable(alter)
             if matches!(&alter.operations[0], AlterOperation::EnableTenancy { column } if column == "METADATA.tenant")
     ));
-
     let query = parse("ALTER TABLE users DISABLE TENANCY").unwrap();
     assert!(matches!(
         query,
         QueryExpr::AlterTable(alter)
             if matches!(alter.operations[0], AlterOperation::DisableTenancy)
     ));
-
     let query = parse("ALTER TABLE users ENABLE EVENTS (DELETE) TO audit_log").unwrap();
     let QueryExpr::AlterTable(alter) = query else {
         panic!("Expected AlterTableQuery");
@@ -3782,14 +3747,12 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
         QueryExpr::AlterTable(alter)
             if matches!(alter.operations[0], AlterOperation::DisableEvents)
     ));
-
     let query = parse("ALTER TABLE users SET APPEND_ONLY = false").unwrap();
     assert!(matches!(
         query,
         QueryExpr::AlterTable(alter)
             if matches!(alter.operations[0], AlterOperation::SetAppendOnly(false))
     ));
-
     let query = parse("ALTER TABLE users SET VERSIONED = true").unwrap();
     assert!(matches!(
         query,
@@ -4934,7 +4897,6 @@ fn test_parse_timeseries_duration_downsample_and_hypertable_forms() {
     assert_eq!(hypertable.chunk_interval_ns, 86_400_000_000_000);
     assert_eq!(hypertable.default_ttl_ns, Some(7_200_000_000_000));
     assert_eq!(ts.retention_ms, Some(7 * 86_400_000));
-
     let query = parse("DROP HYPERTABLE IF EXISTS metrics").unwrap();
     assert!(matches!(
         query,
@@ -4966,14 +4928,12 @@ fn test_parse_create_timeseries_with_session_clause() {
     assert_eq!(ts.session_key.as_deref(), Some("user_id"));
     assert_eq!(ts.session_gap_ms, Some(30 * 60_000));
     assert_eq!(ts.retention_ms, Some(7 * 86_400_000));
-
     let query = parse("CREATE TIMESERIES events RETENTION 7 d").unwrap();
     let QueryExpr::CreateTimeSeries(ts) = query else {
         panic!("Expected CreateTimeSeriesQuery");
     };
     assert_eq!(ts.session_key, None);
     assert_eq!(ts.session_gap_ms, None);
-
     let query =
         parse("CREATE TIMESERIES events WITH SESSION_KEY uid SESSION_GAP 15 s RETENTION 1 d")
             .unwrap();
@@ -4983,7 +4943,6 @@ fn test_parse_create_timeseries_with_session_clause() {
     assert_eq!(ts.session_key.as_deref(), Some("uid"));
     assert_eq!(ts.session_gap_ms, Some(15_000));
     assert_eq!(ts.retention_ms, Some(86_400_000));
-
     for sql in [
         "CREATE TIMESERIES events WITH SESSION_KEY SESSION_GAP 30 m",
         "CREATE TIMESERIES events WITH SESSION_KEY user_id",
@@ -4992,7 +4951,6 @@ fn test_parse_create_timeseries_with_session_clause() {
     ] {
         assert!(parse(sql).is_err(), "{sql} should not parse");
     }
-
     for sql in [
         "CREATE TABLE events (id INTEGER) WITH SESSION_KEY user_id SESSION_GAP 30 m",
         "CREATE QUEUE jobs WITH SESSION_KEY user_id SESSION_GAP 30 m",
@@ -5029,37 +4987,31 @@ fn test_parse_queue_mode_ddl() {
         query,
         QueryExpr::CreateQueue(q) if q.name == "fanout_tasks" && q.mode == QueueMode::Fanout
     ));
-
     let query = parse("CREATE QUEUE work_tasks WORK").unwrap();
     assert!(matches!(
         query,
         QueryExpr::CreateQueue(q) if q.name == "work_tasks" && q.mode == QueueMode::Work
     ));
-
     let query = parse("CREATE QUEUE standard_tasks STANDARD").unwrap();
     assert!(matches!(
         query,
         QueryExpr::CreateQueue(q) if q.name == "standard_tasks" && q.mode == QueueMode::Work
     ));
-
     let query = parse("CREATE QUEUE fifo_tasks FIFO").unwrap();
     assert!(matches!(
         query,
         QueryExpr::CreateQueue(q) if q.name == "fifo_tasks" && q.mode == QueueMode::Work
     ));
-
     let query = parse("ALTER QUEUE fanout_tasks SET MODE FANOUT").unwrap();
     assert!(matches!(
         query,
         QueryExpr::AlterQueue(q) if q.name == "fanout_tasks" && q.mode == Some(QueueMode::Fanout)
     ));
-
     let query = parse("ALTER QUEUE standard_tasks SET MODE STANDARD").unwrap();
     assert!(matches!(
         query,
         QueryExpr::AlterQueue(q) if q.name == "standard_tasks" && q.mode == Some(QueueMode::Work)
     ));
-
     let query = parse("ALTER QUEUE fifo_tasks SET MODE FIFO").unwrap();
     assert!(matches!(
         query,
@@ -5120,40 +5072,34 @@ fn test_parse_queue_control_and_group_command_forms() {
         QueryExpr::CreateQueue(q)
             if q.max_attempts == 1 && q.max_size == Some(10)
     ));
-
     let query = parse("QUEUE PEEK tasks 5").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::Peek { queue, count })
             if queue == "tasks" && count == 5
     ));
-
     let query = parse("QUEUE PEEK tasks COUNT 5").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::Peek { queue, count })
             if queue == "tasks" && count == 5
     ));
-
     let query = parse("QUEUE PEEK tasks").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::Peek { queue, count })
             if queue == "tasks" && count == 1
     ));
-
     let query = parse("QUEUE LEN tasks").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::Len { queue }) if queue == "tasks"
     ));
-
     let query = parse("QUEUE PURGE tasks").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::Purge { queue }) if queue == "tasks"
     ));
-
     let query = parse("QUEUE MOVE FROM failed_jobs TO jobs WHERE attempts >= 3 LIMIT 100").unwrap();
     assert!(matches!(
         query,
@@ -5164,7 +5110,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             filter: Some(_),
         }) if source == "failed_jobs" && destination == "jobs" && limit == 100
     ));
-
     let query = parse("QUEUE MOVE FROM failed_jobs TO jobs").unwrap();
     assert!(matches!(
         query,
@@ -5192,14 +5137,12 @@ fn test_parse_queue_control_and_group_command_forms() {
                 && q.filter.is_some()
                 && q.limit == Some(50)
     ));
-
     let query = parse("QUEUE GROUP CREATE tasks workers").unwrap();
     assert!(matches!(
         query,
         QueryExpr::QueueCommand(QueueCommand::GroupCreate { queue, group })
             if queue == "tasks" && group == "workers"
     ));
-
     let query = parse("QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 10").unwrap();
     assert!(matches!(
         query,
@@ -5211,7 +5154,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             wait_ms: None,
         }) if queue == "tasks" && group == "workers" && consumer == "worker1" && count == 10
     ));
-
     let query = parse("QUEUE READ tasks CONSUMER worker1 COUNT 10").unwrap();
     assert!(matches!(
         query,
@@ -5223,7 +5165,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             wait_ms: None,
         }) if queue == "tasks" && consumer == "worker1" && count == 10
     ));
-
     let query = parse("QUEUE ACK tasks GROUP workers 'msg-1'").unwrap();
     assert!(matches!(
         query,
@@ -5234,7 +5175,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             delivery_id: None,
         }) if queue == "tasks" && group == "workers" && message_id == "msg-1"
     ));
-
     let query = parse("QUEUE NACK tasks GROUP workers 'msg-2'").unwrap();
     assert!(matches!(
         query,
@@ -5246,7 +5186,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             delay_ms: None,
         }) if queue == "tasks" && group == "workers" && message_id == "msg-2"
     ));
-
     let query = parse("QUEUE RPUSH tasks 'right' PRIORITY 9").unwrap();
     assert!(matches!(
         query,
@@ -5257,7 +5196,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             ..
         }) if queue == "tasks"
     ));
-
     let query = parse("QUEUE POP tasks COUNT 3").unwrap();
     assert!(matches!(
         query,
@@ -5267,7 +5205,6 @@ fn test_parse_queue_control_and_group_command_forms() {
             count: 3,
         }) if queue == "tasks"
     ));
-
     let query = parse("DROP QUEUE tasks").unwrap();
     assert!(matches!(
         query,
@@ -5299,7 +5236,6 @@ fn test_parse_queue_read_wait_clause() {
             wait_ms: Some(5000),
         }) if queue == "tasks" && group == "workers" && consumer == "worker1"
     ));
-
     let query = parse("QUEUE READ tasks GROUP workers CONSUMER worker1").unwrap();
     assert!(matches!(
         query,
@@ -5311,7 +5247,6 @@ fn test_parse_queue_read_wait_clause() {
             wait_ms: None,
         }) if queue == "tasks" && group == "workers" && consumer == "worker1"
     ));
-
     let query =
         parse("QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 3 WAIT 250ms").unwrap();
     assert!(matches!(
@@ -5381,7 +5316,6 @@ fn test_parse_queue_ack_nack_delivery_id_forms() {
             other => panic!("expected QueueCommand::Ack for {rql:?}, got {other:?}"),
         }
     }
-
     let parsed = parse("QUEUE NACK tasks WITH delivery_id = 'xyz'").unwrap();
     assert!(matches!(
         parsed,
@@ -5393,7 +5327,6 @@ fn test_parse_queue_ack_nack_delivery_id_forms() {
             delay_ms: None,
         }) if queue == "tasks" && group.is_empty() && message_id.is_empty() && did == "xyz",
     ));
-
     assert!(parse("QUEUE ACK tasks").is_err());
     assert!(parse("QUEUE NACK tasks").is_err());
     assert!(parse("QUEUE ACK tasks WITH wrong = 'x'").is_err());
@@ -5632,7 +5565,6 @@ fn test_parse_hll_commands() {
         query,
         QueryExpr::ProbabilisticCommand(crate::ast::ProbabilisticCommand::CreateHll { .. })
     ));
-
     let query = parse("HLL ADD visitors 'user1' 'user2'").unwrap();
     if let QueryExpr::ProbabilisticCommand(crate::ast::ProbabilisticCommand::HllAdd {
         name,
@@ -5694,7 +5626,6 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
         &grant.principals[0],
         GrantPrincipalRef::User { tenant: Some(t), name } if t == "tenant1" && name == "alice"
     ));
-
     let query = parse("REVOKE GRANT OPTION FOR USAGE ON SCHEMA analytics FROM analysts").unwrap();
     let QueryExpr::Revoke(revoke) = query else {
         panic!("Expected Revoke");
@@ -5752,7 +5683,6 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
         &grant.principals[1],
         GrantPrincipalRef::User { tenant: None, name } if name == "bob"
     ));
-
     let query = parse("REVOKE ALL ON public.users, audit.events FROM GROUP analysts").unwrap();
     let QueryExpr::Revoke(revoke) = query else {
         panic!("Expected Revoke");
@@ -5764,7 +5694,6 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
         &revoke.principals[0],
         GrantPrincipalRef::Group(group) if group == "analysts"
     ));
-
     let query = parse("ALTER USER bob ENABLE SET search_path TO 'public'").unwrap();
     let QueryExpr::AlterUser(stmt) = query else {
         panic!("Expected AlterUser");
@@ -5787,7 +5716,6 @@ fn test_parse_iam_policy_forms() {
         QueryExpr::CreateIamPolicy { ref id, ref json }
             if id == "readonly" && json == "{\"Statement\":[]}"
     ));
-
     let query = parse("DROP POLICY 'readonly'").unwrap();
     assert!(matches!(query, QueryExpr::DropIamPolicy { ref id } if id == "readonly"));
 
@@ -5801,7 +5729,6 @@ fn test_parse_iam_policy_forms() {
             && user.tenant.as_deref() == Some("tenant1")
             && user.username == "alice"
     ));
-
     let query = parse("DETACH POLICY 'readonly' FROM GROUP analysts").unwrap();
     assert!(matches!(
         query,
@@ -5810,7 +5737,6 @@ fn test_parse_iam_policy_forms() {
             principal: PolicyPrincipalRef::Group(ref group),
         } if policy_id == "readonly" && group == "analysts"
     ));
-
     let query = parse("SHOW POLICIES FOR GROUP analysts").unwrap();
     assert!(matches!(
         query,
@@ -5818,7 +5744,6 @@ fn test_parse_iam_policy_forms() {
             filter: Some(PolicyPrincipalRef::Group(ref group)),
         } if group == "analysts"
     ));
-
     let query =
         parse("SHOW EFFECTIVE PERMISSIONS FOR tenant1.alice ON table:public.orders").unwrap();
     assert!(matches!(
@@ -5831,7 +5756,6 @@ fn test_parse_iam_policy_forms() {
             && resource.kind == "table"
             && resource.name == "public.orders"
     ));
-
     let query = parse("SIMULATE tenant1.alice ACTION SELECT ON 'table:public.orders'").unwrap();
     assert!(matches!(
         query,
@@ -5845,7 +5769,6 @@ fn test_parse_iam_policy_forms() {
             && resource.kind == "table"
             && resource.name == "public.orders"
     ));
-
     let query = parse("SHOW POLICIES").unwrap();
     assert!(matches!(query, QueryExpr::Table(ref tq) if tq.table == "red.policies"));
 
@@ -5856,7 +5779,6 @@ fn test_parse_iam_policy_forms() {
             filter: Some(PolicyPrincipalRef::User(ref user)),
         } if user.tenant.is_none() && user.username == "alice"
     ));
-
     let query = parse("SHOW EFFECTIVE PERMISSIONS FOR alice").unwrap();
     assert!(matches!(
         query,
@@ -5865,7 +5787,6 @@ fn test_parse_iam_policy_forms() {
             resource: None,
         } if user.tenant.is_none() && user.username == "alice"
     ));
-
     let query = parse("SIMULATE alice ACTION 'iam:PassRole' ON TABLE:public.orders").unwrap();
     assert!(matches!(
         query,
@@ -5940,7 +5861,6 @@ fn test_parse_migration_forms() {
         QueryExpr::CreateMigration(migration)
             if migration.body == "UPDATE t SET a = 'it''s; b', n = 2.0"
     ));
-
     let query = parse("APPLY MIGRATION * FOR TENANT tenant1").unwrap();
     assert!(matches!(
         query,
@@ -5948,7 +5868,6 @@ fn test_parse_migration_forms() {
             if matches!(apply.target, ApplyMigrationTarget::All)
                 && apply.for_tenant.as_deref() == Some("tenant1")
     ));
-
     let query = parse("ROLLBACK MIGRATION m2").unwrap();
     assert!(matches!(query, QueryExpr::RollbackMigration(r) if r.name == "m2"));
 
@@ -5965,7 +5884,6 @@ fn test_parse_migration_forms() {
             if matches!(apply.target, ApplyMigrationTarget::Named(ref name) if name == "m2")
                 && apply.for_tenant.as_deref() == Some("tenant-string")
     ));
-
     let query = parse("CREATE MIGRATION m3 CREATE INDEX idx ON accounts (id)").unwrap();
     assert!(matches!(
         query,
@@ -6007,14 +5925,12 @@ fn test_parse_probabilistic_command_matrix() {
             ..
         }) if name == "visitors"
     ));
-
     let query = parse("HLL COUNT visitors signups").unwrap();
     assert!(matches!(
         query,
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::HllCount { ref names })
             if names == &vec!["visitors".to_string(), "signups".to_string()]
     ));
-
     let query = parse("HLL MERGE all_visitors visitors signups").unwrap();
     assert!(matches!(
         query,
@@ -6024,14 +5940,12 @@ fn test_parse_probabilistic_command_matrix() {
         }) if dest == "all_visitors"
             && sources == &vec!["visitors".to_string(), "signups".to_string()]
     ));
-
     let query = parse("HLL INFO visitors").unwrap();
     assert!(matches!(
         query,
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::HllInfo { ref name })
             if name == "visitors"
     ));
-
     let query = parse("DROP HLL IF EXISTS visitors").unwrap();
     assert!(matches!(
         query,
@@ -6040,7 +5954,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_exists: true,
         }) if name == "visitors"
     ));
-
     let query = parse("CREATE SKETCH IF NOT EXISTS freqs WIDTH 2048 DEPTH 7").unwrap();
     assert!(matches!(
         query,
@@ -6051,7 +5964,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_not_exists: true,
         }) if name == "freqs"
     ));
-
     let query = parse("SKETCH ADD freqs 'red' 3").unwrap();
     assert!(matches!(
         query,
@@ -6061,7 +5973,6 @@ fn test_parse_probabilistic_command_matrix() {
             count: 3,
         }) if name == "freqs" && element == "red"
     ));
-
     let query = parse("SKETCH ADD freqs 'blue'").unwrap();
     assert!(matches!(
         query,
@@ -6071,7 +5982,6 @@ fn test_parse_probabilistic_command_matrix() {
             count: 1,
         }) if name == "freqs" && element == "blue"
     ));
-
     let query = parse("SKETCH COUNT freqs 'red'").unwrap();
     assert!(matches!(
         query,
@@ -6080,7 +5990,6 @@ fn test_parse_probabilistic_command_matrix() {
             ref element,
         }) if name == "freqs" && element == "red"
     ));
-
     let query = parse("SKETCH MERGE total freqs other_freqs").unwrap();
     assert!(matches!(
         query,
@@ -6089,14 +5998,12 @@ fn test_parse_probabilistic_command_matrix() {
             ref sources,
         }) if dest == "total" && sources == &vec!["freqs".to_string(), "other_freqs".to_string()]
     ));
-
     let query = parse("SKETCH INFO freqs").unwrap();
     assert!(matches!(
         query,
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::SketchInfo { ref name })
             if name == "freqs"
     ));
-
     let query = parse("DROP SKETCH IF EXISTS freqs").unwrap();
     assert!(matches!(
         query,
@@ -6105,7 +6012,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_exists: true,
         }) if name == "freqs"
     ));
-
     let query = parse("CREATE FILTER IF NOT EXISTS seen CAPACITY 4096").unwrap();
     assert!(matches!(
         query,
@@ -6115,7 +6021,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_not_exists: true,
         }) if name == "seen"
     ));
-
     let query = parse("FILTER ADD seen 'a'").unwrap();
     assert!(matches!(
         query,
@@ -6124,7 +6029,6 @@ fn test_parse_probabilistic_command_matrix() {
             ref element,
         }) if name == "seen" && element == "a"
     ));
-
     let query = parse("FILTER CHECK seen 'a'").unwrap();
     assert!(matches!(
         query,
@@ -6133,7 +6037,6 @@ fn test_parse_probabilistic_command_matrix() {
             ref element,
         }) if name == "seen" && element == "a"
     ));
-
     let query = parse("FILTER DELETE seen 'a'").unwrap();
     assert!(matches!(
         query,
@@ -6142,21 +6045,18 @@ fn test_parse_probabilistic_command_matrix() {
             ref element,
         }) if name == "seen" && element == "a"
     ));
-
     let query = parse("FILTER COUNT seen").unwrap();
     assert!(matches!(
         query,
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::FilterCount { ref name })
             if name == "seen"
     ));
-
     let query = parse("FILTER INFO seen").unwrap();
     assert!(matches!(
         query,
         QueryExpr::ProbabilisticCommand(ProbabilisticCommand::FilterInfo { ref name })
             if name == "seen"
     ));
-
     let query = parse("DROP FILTER IF EXISTS seen").unwrap();
     assert!(matches!(
         query,
@@ -6165,7 +6065,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_exists: true,
         }) if name == "seen"
     ));
-
     let query = parse("CREATE HLL visitors2").unwrap();
     assert!(matches!(
         query,
@@ -6175,7 +6074,6 @@ fn test_parse_probabilistic_command_matrix() {
             ..
         }) if name == "visitors2"
     ));
-
     let query = parse("CREATE SKETCH freqs2 DEPTH 3 WIDTH 512").unwrap();
     assert!(matches!(
         query,
@@ -6186,7 +6084,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_not_exists: false,
         }) if name == "freqs2"
     ));
-
     let query = parse("CREATE FILTER seen2").unwrap();
     assert!(matches!(
         query,
@@ -6196,7 +6093,6 @@ fn test_parse_probabilistic_command_matrix() {
             if_not_exists: false,
         }) if name == "seen2"
     ));
-
     let query = parse("DROP FILTER seen2").unwrap();
     assert!(matches!(
         query,
@@ -6220,7 +6116,6 @@ fn test_parse_probabilistic_command_matrix() {
 #[test]
 fn test_parse_transaction_control() {
     use crate::ast::TxnControl;
-
     assert!(matches!(
         parse("BEGIN").unwrap(),
         QueryExpr::TransactionControl(TxnControl::Begin(None))
@@ -6237,7 +6132,6 @@ fn test_parse_transaction_control() {
         parse("START TRANSACTION").unwrap(),
         QueryExpr::TransactionControl(TxnControl::Begin(None))
     ));
-
     for s in ["COMMIT", "COMMIT WORK", "COMMIT TRANSACTION"] {
         assert!(
             matches!(
@@ -6247,7 +6141,6 @@ fn test_parse_transaction_control() {
             "failed for {s}"
         );
     }
-
     for s in ["ROLLBACK", "ROLLBACK WORK", "ROLLBACK TRANSACTION"] {
         assert!(
             matches!(
@@ -6257,7 +6150,6 @@ fn test_parse_transaction_control() {
             "failed for {s}"
         );
     }
-
     if let QueryExpr::TransactionControl(TxnControl::Savepoint(name)) =
         parse("SAVEPOINT sp1").unwrap()
     {
@@ -6265,7 +6157,6 @@ fn test_parse_transaction_control() {
     } else {
         panic!("Expected Savepoint");
     }
-
     if let QueryExpr::TransactionControl(TxnControl::ReleaseSavepoint(name)) =
         parse("RELEASE SAVEPOINT sp1").unwrap()
     {
@@ -6280,7 +6171,6 @@ fn test_parse_transaction_control() {
     } else {
         panic!("Expected ReleaseSavepoint");
     }
-
     if let QueryExpr::TransactionControl(TxnControl::RollbackToSavepoint(name)) =
         parse("ROLLBACK TO SAVEPOINT sp1").unwrap()
     {
@@ -6300,14 +6190,12 @@ fn test_parse_transaction_control() {
 #[test]
 fn test_parse_maintenance_commands() {
     use crate::ast::MaintenanceCommand as Mc;
-
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) = parse("VACUUM").unwrap() {
         assert_eq!(target, None);
         assert!(!full);
     } else {
         panic!("Expected Vacuum");
     }
-
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) =
         parse("VACUUM users").unwrap()
     {
@@ -6316,7 +6204,6 @@ fn test_parse_maintenance_commands() {
     } else {
         panic!("Expected Vacuum");
     }
-
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) =
         parse("VACUUM FULL").unwrap()
     {
@@ -6325,7 +6212,6 @@ fn test_parse_maintenance_commands() {
     } else {
         panic!("Expected Vacuum FULL");
     }
-
     if let QueryExpr::MaintenanceCommand(Mc::Vacuum { target, full }) =
         parse("VACUUM FULL users").unwrap()
     {
@@ -6334,13 +6220,11 @@ fn test_parse_maintenance_commands() {
     } else {
         panic!("Expected Vacuum FULL users");
     }
-
     if let QueryExpr::MaintenanceCommand(Mc::Analyze { target }) = parse("ANALYZE").unwrap() {
         assert_eq!(target, None);
     } else {
         panic!("Expected Analyze");
     }
-
     if let QueryExpr::MaintenanceCommand(Mc::Analyze { target }) = parse("ANALYZE users").unwrap() {
         assert_eq!(target, Some("users".to_string()));
     } else {
@@ -6362,7 +6246,6 @@ fn test_parse_schema_and_sequence_ddl() {
     } else {
         panic!("Expected CreateSchema IF NOT EXISTS");
     }
-
     if let QueryExpr::DropSchema(q) = parse("DROP SCHEMA app").unwrap() {
         assert_eq!(q.name, "app");
         assert!(!q.if_exists);
@@ -6377,7 +6260,6 @@ fn test_parse_schema_and_sequence_ddl() {
     } else {
         panic!("Expected DropSchema IF EXISTS CASCADE");
     }
-
     if let QueryExpr::CreateSequence(q) = parse("CREATE SEQUENCE s1").unwrap() {
         assert_eq!(q.name, "s1");
         assert_eq!(q.start, 1);
@@ -6386,7 +6268,6 @@ fn test_parse_schema_and_sequence_ddl() {
     } else {
         panic!("Expected CreateSequence");
     }
-
     if let QueryExpr::CreateSequence(q) =
         parse("CREATE SEQUENCE s1 START WITH 100 INCREMENT BY 5").unwrap()
     {
@@ -6396,7 +6277,6 @@ fn test_parse_schema_and_sequence_ddl() {
     } else {
         panic!("Expected CreateSequence with START/INCREMENT");
     }
-
     if let QueryExpr::CreateSequence(q) = parse("CREATE SEQUENCE s1 INCREMENT 3 START 10").unwrap()
     {
         assert_eq!(q.start, 10);
@@ -6404,13 +6284,11 @@ fn test_parse_schema_and_sequence_ddl() {
     } else {
         panic!("Expected CreateSequence reversed order");
     }
-
     if let QueryExpr::CreateSequence(q) = parse("CREATE SEQUENCE IF NOT EXISTS s1").unwrap() {
         assert!(q.if_not_exists);
     } else {
         panic!("Expected CreateSequence IF NOT EXISTS");
     }
-
     if let QueryExpr::DropSequence(q) = parse("DROP SEQUENCE s1").unwrap() {
         assert_eq!(q.name, "s1");
         assert!(!q.if_exists);
@@ -6434,7 +6312,6 @@ fn test_parse_copy_from_csv() {
     } else {
         panic!("Expected CopyFrom");
     }
-
     if let QueryExpr::CopyFrom(q) =
         parse("COPY users FROM '/tmp/u.csv' DELIMITER ';' HEADER").unwrap()
     {
@@ -6444,7 +6321,6 @@ fn test_parse_copy_from_csv() {
     } else {
         panic!("Expected CopyFrom with short options");
     }
-
     if let QueryExpr::CopyFrom(q) =
         parse("COPY users FROM '/tmp/u.csv' WITH (FORMAT = csv, HEADER = true, DELIMITER = ',')")
             .unwrap()
@@ -6473,7 +6349,6 @@ fn test_parse_view_ddl() {
     } else {
         panic!("Expected CreateView");
     }
-
     if let QueryExpr::CreateView(q) = parse("CREATE OR REPLACE VIEW v AS SELECT id FROM t").unwrap()
     {
         assert!(q.or_replace);
@@ -6481,7 +6356,6 @@ fn test_parse_view_ddl() {
     } else {
         panic!("Expected CreateView OR REPLACE");
     }
-
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM t").unwrap()
     {
@@ -6490,7 +6364,6 @@ fn test_parse_view_ddl() {
     } else {
         panic!("Expected CreateView MATERIALIZED IF NOT EXISTS");
     }
-
     if let QueryExpr::DropView(q) = parse("DROP VIEW v").unwrap() {
         assert_eq!(q.name, "v");
         assert!(!q.materialized);
@@ -6498,14 +6371,12 @@ fn test_parse_view_ddl() {
     } else {
         panic!("Expected DropView");
     }
-
     if let QueryExpr::DropView(q) = parse("DROP MATERIALIZED VIEW IF EXISTS mv").unwrap() {
         assert!(q.materialized);
         assert!(q.if_exists);
     } else {
         panic!("Expected DropView MATERIALIZED IF EXISTS");
     }
-
     if let QueryExpr::RefreshMaterializedView(q) = parse("REFRESH MATERIALIZED VIEW mv").unwrap() {
         assert_eq!(q.name, "mv");
     } else {
@@ -6523,7 +6394,6 @@ fn test_parse_create_materialized_view_refresh_every() {
     } else {
         panic!("Expected CreateView with REFRESH EVERY 5 s");
     }
-
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 250 ms").unwrap()
     {
@@ -6531,7 +6401,6 @@ fn test_parse_create_materialized_view_refresh_every() {
     } else {
         panic!("Expected CreateView with REFRESH EVERY 250 ms");
     }
-
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 2 m").unwrap()
     {
@@ -6539,19 +6408,15 @@ fn test_parse_create_materialized_view_refresh_every() {
     } else {
         panic!("Expected CreateView with REFRESH EVERY 2 m");
     }
-
     let err = parse("CREATE VIEW v AS SELECT id FROM t REFRESH EVERY 5 s");
     assert!(
         err.is_err(),
         "REFRESH EVERY on non-materialized view should error: {err:?}"
     );
-
     let err = parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY");
     assert!(err.is_err(), "missing duration should error: {err:?}");
-
     let err = parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH 5 s");
     assert!(err.is_err(), "REFRESH without EVERY should error: {err:?}");
-
     if let QueryExpr::CreateView(q) =
         parse("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t").unwrap()
     {
@@ -6565,7 +6430,6 @@ fn test_parse_create_materialized_view_refresh_every() {
 #[test]
 fn test_parse_partitioning_ddl() {
     use crate::ast::{AlterOperation, PartitionKind};
-
     if let QueryExpr::CreateTable(t) =
         parse("CREATE TABLE events (id INT, ts INT) PARTITION BY RANGE (ts)").unwrap()
     {
@@ -6576,7 +6440,6 @@ fn test_parse_partitioning_ddl() {
     } else {
         panic!("Expected CreateTable with PARTITION BY RANGE");
     }
-
     if let QueryExpr::CreateTable(t) =
         parse("CREATE TABLE logs (region TEXT) PARTITION BY LIST (region)").unwrap()
     {
@@ -6586,7 +6449,6 @@ fn test_parse_partitioning_ddl() {
     } else {
         panic!("Expected LIST partition");
     }
-
     if let QueryExpr::CreateTable(t) =
         parse("CREATE TABLE shards (uid INT) PARTITION BY HASH (uid)").unwrap()
     {
@@ -6595,7 +6457,6 @@ fn test_parse_partitioning_ddl() {
     } else {
         panic!("Expected HASH partition");
     }
-
     if let QueryExpr::AlterTable(q) =
         parse("ALTER TABLE events ATTACH PARTITION events_2024 FOR VALUES FROM (2024) TO (2025)")
             .unwrap()
@@ -6612,7 +6473,6 @@ fn test_parse_partitioning_ddl() {
     } else {
         panic!("Expected AlterTable");
     }
-
     if let QueryExpr::AlterTable(q) =
         parse("ALTER TABLE events DETACH PARTITION events_2024").unwrap()
     {
@@ -6630,7 +6490,6 @@ fn test_parse_partitioning_ddl() {
 #[test]
 fn test_parse_row_level_security_ddl() {
     use crate::ast::{AlterOperation, PolicyAction};
-
     if let QueryExpr::CreatePolicy(q) =
         parse("CREATE POLICY owner_only ON users USING (owner_id = 1)").unwrap()
     {
@@ -6641,7 +6500,6 @@ fn test_parse_row_level_security_ddl() {
     } else {
         panic!("Expected CreatePolicy");
     }
-
     if let QueryExpr::CreatePolicy(q) =
         parse("CREATE POLICY readonly ON t FOR SELECT TO analytics USING (public = 1)").unwrap()
     {
@@ -6650,7 +6508,6 @@ fn test_parse_row_level_security_ddl() {
     } else {
         panic!("Expected CreatePolicy with action + role");
     }
-
     if let QueryExpr::DropPolicy(q) = parse("DROP POLICY owner_only ON users").unwrap() {
         assert_eq!(q.name, "owner_only");
         assert_eq!(q.table, "users");
@@ -6658,13 +6515,11 @@ fn test_parse_row_level_security_ddl() {
     } else {
         panic!("Expected DropPolicy");
     }
-
     if let QueryExpr::DropPolicy(q) = parse("DROP POLICY IF EXISTS p ON t").unwrap() {
         assert!(q.if_exists);
     } else {
         panic!("Expected DropPolicy IF EXISTS");
     }
-
     if let QueryExpr::AlterTable(q) = parse("ALTER TABLE users ENABLE ROW LEVEL SECURITY").unwrap()
     {
         assert!(matches!(
@@ -6674,7 +6529,6 @@ fn test_parse_row_level_security_ddl() {
     } else {
         panic!("Expected ENABLE ROW LEVEL SECURITY");
     }
-
     if let QueryExpr::AlterTable(q) = parse("ALTER TABLE users DISABLE ROW LEVEL SECURITY").unwrap()
     {
         assert!(matches!(
@@ -6699,7 +6553,6 @@ fn test_parse_fdw_ddl() {
     } else {
         panic!("Expected CreateServer");
     }
-
     if let QueryExpr::CreateServer(q) =
         parse("CREATE SERVER IF NOT EXISTS s2 FOREIGN DATA WRAPPER csv OPTIONS (a 'x', b 'y')")
             .unwrap()
@@ -6709,7 +6562,6 @@ fn test_parse_fdw_ddl() {
     } else {
         panic!("Expected CreateServer IF NOT EXISTS");
     }
-
     if let QueryExpr::DropServer(q) = parse("DROP SERVER mycsv").unwrap() {
         assert_eq!(q.name, "mycsv");
         assert!(!q.if_exists);
@@ -6717,14 +6569,12 @@ fn test_parse_fdw_ddl() {
     } else {
         panic!("Expected DropServer");
     }
-
     if let QueryExpr::DropServer(q) = parse("DROP SERVER IF EXISTS mycsv CASCADE").unwrap() {
         assert!(q.if_exists);
         assert!(q.cascade);
     } else {
         panic!("Expected DropServer IF EXISTS CASCADE");
     }
-
     if let QueryExpr::CreateForeignTable(q) = parse(
         "CREATE FOREIGN TABLE users (id INT, name TEXT) SERVER mycsv OPTIONS (path 'users.csv')",
     )
@@ -6740,7 +6590,6 @@ fn test_parse_fdw_ddl() {
     } else {
         panic!("Expected CreateForeignTable");
     }
-
     if let QueryExpr::DropForeignTable(q) = parse("DROP FOREIGN TABLE IF EXISTS users").unwrap() {
         assert_eq!(q.name, "users");
         assert!(q.if_exists);
@@ -6959,7 +6808,6 @@ fn repeated_values_and_in_lists_share_statement_limits() {
             })
         );
     }
-
     let items = "1+1,".repeat(MAX_EXTRA_IN_TOKENS / 4);
     let predicate = format!("a IN ({items}0)");
     assert_eq!(parse(&format!("SELECT * FROM t WHERE {predicate}")), Ok(()));
@@ -7263,7 +7111,6 @@ fn joins_are_limited_along_one_way_through_the_query() {
         let error = parse_on_large_stack(refused).expect_err(name);
         assert!(error.contains("at most 256 joins"), "{name}: {error}");
     }
-
     let wide = select(200);
     for sql in [
         format!("{wide} UNION ALL {wide} UNION ALL {wide}"),

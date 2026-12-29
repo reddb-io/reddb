@@ -366,7 +366,6 @@ fn inner_join_on_applies_every_condition() {
     assert_eq!(result.result.len(), 1);
     assert_eq!(text_at(&result, 0, "name"), "bob");
     assert_eq!(uint_at(&result, 0, "n"), 2);
-
     let left_after = |statement: &str| {
         rt.execute_query(statement)
             .unwrap_or_else(|error| panic!("{statement}: {error}"));
@@ -741,7 +740,6 @@ fn current_time_bare_builtins_are_single_row_scalars_and_work_in_expressions() {
     assert_eq!(time.len(), 8);
     assert_eq!(time.as_bytes()[2], b':');
     assert_eq!(time.as_bytes()[5], b':');
-
     rt.execute_query("CREATE TABLE time_t (recorded_at TIMESTAMP_MS, name TEXT)")
         .expect("create time_t");
     rt.execute_query("INSERT INTO time_t (recorded_at, name) VALUES (32503680000000, 'future')")
@@ -900,7 +898,6 @@ fn config_reference_compares_stored_value_without_reparsing_sql() {
         .expect("create tokens");
     rt.execute_query("INSERT INTO tokens (id, token) VALUES (1, 'normal_id'), (2, 'other_id')")
         .expect("insert tokens");
-
     rt.execute_query("SET CONFIG my.attack = '1=1 OR 1=1'")
         .expect("store injection-shaped config");
     let blocked = rt
@@ -949,7 +946,6 @@ fn secret_reference_masks_projection_and_updates_vault_value() {
         .expect("create tokens");
     rt.execute_query("INSERT INTO tokens (id, token) VALUES (1, 'normal_id'), (2, 'other_id')")
         .expect("insert tokens");
-
     rt.execute_query("SET SECRET my.attack = '1=1 OR 1=1'")
         .expect("store injection-shaped secret");
     let projected = rt
@@ -995,13 +991,10 @@ fn event_routes_to_outbox_dlq_when_target_queue_full() {
         .expect("create queue");
     rt.execute_query("CREATE TABLE users (id INT, name TEXT) WITH EVENTS TO user_events")
         .expect("create table with events");
-
     rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'Alice')")
         .expect("first insert");
-
     rt.execute_query("INSERT INTO users (id, name) VALUES (2, 'Bob')")
         .expect("second insert");
-
     let dlq_result = rt
         .execute_query("QUEUE LEN user_events_outbox_dlq")
         .expect("DLQ is queryable");
@@ -1022,14 +1015,12 @@ fn target_queue_stays_at_max_size_on_overflow() {
         .expect("create queue");
     rt.execute_query("CREATE TABLE orders (id INT) WITH EVENTS TO orders_events")
         .expect("create table");
-
     rt.execute_query("INSERT INTO orders (id) VALUES (1)")
         .expect("first insert");
     rt.execute_query("INSERT INTO orders (id) VALUES (2)")
         .expect("second insert");
     rt.execute_query("INSERT INTO orders (id) VALUES (3)")
         .expect("third insert");
-
     let q_result = rt
         .execute_query("QUEUE LEN orders_events")
         .expect("queue is queryable");
@@ -1041,7 +1032,6 @@ fn target_queue_stays_at_max_size_on_overflow() {
         q_len, 1,
         "target queue must not exceed max_size; overflow routed to DLQ"
     );
-
     let dlq_result = rt
         .execute_query("QUEUE LEN orders_events_outbox_dlq")
         .expect("DLQ is queryable");
@@ -1059,12 +1049,10 @@ fn dlq_is_auto_created_on_first_overflow() {
         .expect("create queue");
     rt.execute_query("CREATE TABLE logs (msg TEXT) WITH EVENTS TO logs_events")
         .expect("create table");
-
     rt.execute_query("INSERT INTO logs (msg) VALUES ('first')")
         .expect("first insert");
     rt.execute_query("INSERT INTO logs (msg) VALUES ('second')")
         .expect("second insert → DLQ");
-
     let dlq_check = rt.execute_query("QUEUE LEN logs_events_outbox_dlq");
     assert!(
         dlq_check.is_ok(),
@@ -1357,7 +1345,6 @@ fn native_vector_collection_validates_inserts_and_searches_by_metric() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
         .expect("create vector collection");
-
     for (name, x, y) in [
         ("a", 1.0, 0.0),
         ("b", 0.9, 0.1),
@@ -1444,7 +1431,6 @@ fn vector_turbo_collection_searches_with_inner_product_and_cosine() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("CREATE COLLECTION turbo_ip KIND vector.turbo DIM 2 METRIC IP")
         .expect("create vector.turbo collection");
-
     for (name, x, y) in [
         ("wide", 3.0, 3.0),
         ("unit", 1.0, 0.0),
@@ -1512,7 +1498,6 @@ fn vector_turbo_search_matches_scalar_oracle_top_k() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("CREATE COLLECTION turbo_oracle KIND vector.turbo DIM 8 METRIC cosine")
         .expect("create vector.turbo collection");
-
     let mut dataset: Vec<Vec<f32>> = Vec::with_capacity(32);
     for i in 0..32u32 {
         let axis = (i as usize) % 8;
@@ -1532,7 +1517,6 @@ fn vector_turbo_search_matches_scalar_oracle_top_k() {
         ))
         .unwrap_or_else(|err| panic!("insert v{i}: {err:?}"));
     }
-
     let query_vec = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
     let query_lit = query_vec
         .iter()
@@ -1545,7 +1529,6 @@ fn vector_turbo_search_matches_scalar_oracle_top_k() {
         ))
         .expect("turbo search");
     assert_eq!(runtime_result.result.len(), 4);
-
     let mut oracle = TurboQuantIndex::new(8, TURBO_CODEC_SEED);
     for (i, vector) in dataset.iter().enumerate() {
         oracle.insert(EntityId::new((i + 1) as u64), vector.clone());
@@ -1738,7 +1721,6 @@ fn graph_neighborhood_resolves_label_to_node_id() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
         .expect("insert");
-
     let res = rt
         .execute_query("GRAPH NEIGHBORHOOD 'cinderella'")
         .expect("neighborhood by label");
@@ -1768,7 +1750,6 @@ fn graph_neighborhood_edges_in_filters_edge_labels() {
         .expect("eats edge");
     rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('KILLS', 'alice', 'carol')")
         .expect("kills edge");
-
     let res = rt
         .execute_query("GRAPH NEIGHBORHOOD 'alice' EDGES IN ('EATS') DEPTH 1")
         .expect("filtered neighborhood");
@@ -1827,7 +1808,6 @@ fn graph_traverse_unknown_reference_errors() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
         .expect("insert");
-
     rt.execute_query("GRAPH TRAVERSE 'does_not_exist'")
         .expect_err("unknown reference must error");
 }
@@ -1839,7 +1819,6 @@ fn graph_shortest_path_resolves_labels_for_both_endpoints() {
         .expect("insert a");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
         .expect("insert b");
-
     let res = rt
         .execute_query("GRAPH SHORTEST_PATH 'alice' TO 'bob'")
         .expect("shortest path by labels");
@@ -1907,7 +1886,6 @@ fn graph_shortest_path_no_path_is_explicit() {
         .expect("insert alice");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
         .expect("insert bob");
-
     let res = rt
         .execute_query("GRAPH SHORTEST_PATH 'alice' TO 'bob'")
         .expect("shortest path without edge executes");
@@ -1959,10 +1937,8 @@ fn edge_insert_resolves_labels_in_from_to() {
         .expect("insert alice");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
         .expect("insert bob");
-
     rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', 'bob')")
         .expect("edge by label must succeed");
-
     let res = rt
         .execute_query("GRAPH TRAVERSE 'alice'")
         .expect("traverse from alice");
@@ -1999,7 +1975,6 @@ fn graph_traverse_edges_in_filters_every_hop() {
         .expect("bob kills dan");
     rt.execute_query("INSERT INTO tales EDGE (label, from, to) VALUES ('EATS', 'bob', 'eve')")
         .expect("bob eats eve");
-
     let res = rt
         .execute_query("GRAPH TRAVERSE FROM 'alice' EDGES IN ('EATS') DEPTH 2")
         .expect("filtered traverse");
@@ -2107,7 +2082,6 @@ fn match_where_filters_nodes_by_label_property() {
         .expect("insert cinderella");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('prince', 'Prince')")
         .expect("insert prince");
-
     let res = rt
         .execute_query("MATCH (n) WHERE n.label = 'cinderella' RETURN n.name")
         .expect("MATCH executes");
@@ -2207,7 +2181,6 @@ fn match_return_property_projects_actual_values() {
         .expect("insert a");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('b', 'Bob')")
         .expect("insert b");
-
     let res = rt
         .execute_query("MATCH (n) RETURN n.name")
         .expect("MATCH RETURN n.name executes");
@@ -2230,7 +2203,6 @@ fn match_return_whole_node_surfaces_property_bag() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('cinderella', 'Cinderella')")
         .expect("insert");
-
     let res = rt
         .execute_query("MATCH (n) WHERE n.label = 'cinderella' RETURN n")
         .expect("MATCH RETURN n executes");
@@ -2291,7 +2263,6 @@ fn match_unlabeled_edge_returns_all_direct_pairs() {
          ('likes', {alice}, {bob}), ('hates', {alice}, {clara})"
     ))
     .expect("insert graph edges");
-
     let res = rt
         .execute_query("MATCH (a)-[]->(b) WHERE a.name = 'Alice' RETURN b.name")
         .expect("unlabeled MATCH executes");
@@ -2337,7 +2308,6 @@ fn grimms_showcase_match_projects_trait_evidence() {
          ('HAS_TRAIT', {hansel}, {gretel}, 'siblings in the forest')"
     ))
     .expect("insert trait edge");
-
     let res = rt
         .execute_query(
             "MATCH (a)-[r:HAS_TRAIT]->(b) \
@@ -2392,7 +2362,6 @@ fn match_limit_caps_edge_expansion_rows() {
          ('likes', {alice}, {bob}), ('likes', {alice}, {clara})"
     ))
     .expect("insert graph edges");
-
     let res = rt
         .execute_query(
             "MATCH (a)-[:likes]->(b) WHERE a.name = 'Alice' RETURN a.name, b.name LIMIT 1",
@@ -2640,7 +2609,6 @@ fn document_upserts_are_stored_after_earlier_updates() {
         assert_eq!(affected(&runtime, visit), 1);
         assert_eq!(visits(&runtime), expected);
     }
-
     let rename = "UPDATE profiles SET email = 'grace' WHERE email = 'ada'";
     assert_eq!(affected(&runtime, rename), 1);
     assert_eq!(affected(&runtime, visit), 1);
@@ -3944,7 +3912,6 @@ fn conditions_on_added_columns_work_for_every_kind_of_data() {
             }
         }
     }
-
     let found = run("SELECT content FROM content_vectors WHERE content = 'a'");
     assert_eq!(found.result.records.len(), 1);
     assert_eq!(
@@ -4157,7 +4124,6 @@ fn a_write_that_compares_with_null_changes_nothing() {
         .execute_query("DELETE FROM stock WHERE n <> NULL")
         .expect_err("NULL in the text");
     assert!(error.to_string().contains("use IS NULL or IS NOT NULL"));
-
     for sql in [
         "DELETE FROM stock WHERE n > $1",
         "DELETE FROM stock WHERE n NOT IN (10, $1)",
@@ -4168,7 +4134,6 @@ fn a_write_that_compares_with_null_changes_nothing() {
         assert_eq!(result.affected_rows, 0, "{sql}");
         assert_eq!(rows(), before, "{sql}");
     }
-
     let result = rt
         .execute_query_with_params("DELETE FROM stock WHERE n <> $1", &[Value::Integer(10)])
         .expect("delete with a value");
@@ -4375,7 +4340,6 @@ fn a_column_compares_by_the_meaning_of_its_type() {
         }
         let hit = format!("SELECT id FROM {t} WHERE hit = 3 ORDER BY id");
         assert_eq!(ids(&run(&rt, &hit)), [0, 1], "{kind}: ON CONFLICT WHERE");
-
         let text = Value::text(middle.trim_matches('\''));
         for (condition, expected) in [("v < $1", vec![0, 1]), ("NOT (v < $1)", vec![2, 3, 4])] {
             let result = rt
@@ -4391,7 +4355,6 @@ fn a_column_compares_by_the_meaning_of_its_type() {
             .unwrap_or_else(|error| panic!("{kind} DELETE with $1: {error}"));
         assert_eq!(result.affected_rows, 2, "{kind}: DELETE with $1");
     }
-
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join("types.rdb");
     let boot =
@@ -5029,7 +4992,6 @@ fn the_other_types_compare_with_the_text_of_their_values() {
                 let equal = format!("SELECT id FROM {t} WHERE v = '{other}'");
                 assert_eq!(ids(&equal, &[]), Vec::<i64>::new(), "{kind} {index}");
             }
-
             if matches!(*kind, "PAGEREF" | "JSON") || kind.starts_with("CRON") {
                 let alone = format!(
                     "SELECT o.id AS id FROM {t} o LEFT JOIN {t}_names n ON o.v = n.w \
@@ -5038,7 +5000,6 @@ fn the_other_types_compare_with_the_text_of_their_values() {
                 let expected: &[i64] = if kind.starts_with("CRON(") { &[] } else { &[2] };
                 assert_eq!(ids(&alone, &[]), expected, "{kind} {index}, LEFT JOIN");
             }
-
             run(
                 &format!("CREATE POLICY p_{t} ON {t} USING (v <> '{first}')"),
                 &[],
@@ -5149,7 +5110,6 @@ fn an_enum_compares_with_the_names_of_its_values() {
     run("INSERT INTO states (id, status) VALUES (9, 'paid') \
          ON CONFLICT (status) DO UPDATE SET id = 9 WHERE states.status <> 'paid'");
     assert_eq!(ids("SELECT id FROM states ORDER BY id"), [1, 2, 3]);
-
     for condition in [
         "status <> 'late'",
         "status = 1",
@@ -5185,7 +5145,6 @@ fn an_enum_compares_with_the_names_of_its_values() {
         ids("SELECT * FROM all_orders WHERE status <> 'paid'"),
         [1, 3]
     );
-
     let named_alike = "WITH orders AS (SELECT id, CAST(id AS TEXT) AS status FROM orders)";
     for sql in [
         "SELECT id FROM orders WHERE status = '2'",
@@ -5289,7 +5248,6 @@ fn a_partner_of_another_type_is_found() {
             }
         }
     }
-
     run("CREATE TABLE a (id INT, v INT)");
     run("CREATE TABLE b (id INT, v DECIMAL)");
     run("INSERT INTO a (id, v) VALUES (1, 7), (2, 8), (3, NULL)");
@@ -6217,7 +6175,6 @@ fn joined_writes_read_the_fields_of_documents() {
     assert_eq!(deleted.affected_rows, 1);
     assert_eq!(int_at(&deleted, 0, "id"), 1);
     assert_eq!(display_at(&deleted, 0, "name"), "'a'");
-
     for sql in [
         "CREATE TABLE plain (n INT)",
         "INSERT INTO plain (n) VALUES (5)",

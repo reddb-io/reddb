@@ -278,17 +278,14 @@ impl HardwareGovernor {
     pub fn pagegive_stats_snapshot(&self) -> reddb_file::PageGiveStatsSnapshot {
         reddb_file::pagegive_stats_snapshot()
     }
-
     #[inline]
     pub fn mode(&self) -> HardwareGreedMode {
         HardwareGreedMode::from_u8(self.mode_code.load(Ordering::Relaxed))
     }
-
     #[inline]
     pub fn should_shed_background(&self) -> bool {
         self.shed_background.load(Ordering::Relaxed)
     }
-
     #[inline]
     pub fn pressure_trim_requested(&self) -> bool {
         self.pressure_trim.load(Ordering::Relaxed)
@@ -361,7 +358,6 @@ impl HardwareGovernor {
         } else {
             0.0
         };
-
         let (cpu_util_ratio, cpu_throttled_ratio) = match (inner.prev_cpu_tick, sample.cgroup_cpu) {
             (Some(prev), Some(curr)) if elapsed_secs > 0.01 => {
                 let d_usage_s = curr.usage_usec.saturating_sub(prev.usage_usec) as f64 / 1e6;
@@ -497,7 +493,6 @@ impl HardwareGovernor {
             .store(posture.shed_background_maintenance, Ordering::Relaxed);
         self.pressure_trim
             .store(posture.pressure_trim_requested, Ordering::Relaxed);
-
         if transitioned {
             let (dirty_ceiling, kick_window) = write_governor_params_for_mode(
                 next_mode,
@@ -507,7 +502,6 @@ impl HardwareGovernor {
             );
             reddb_file::global_write_governor().reconfigure(dirty_ceiling, kick_window);
         }
-
         if mem_psi_full >= 5.0 || mem_util >= 0.95 {
             let _ = global_oom_rescue().release_reserve();
         } else if next_mode != HardwareGreedMode::Yielding
@@ -924,7 +918,6 @@ mod tests {
     fn solo_uncontended_host_promotes_to_greedy_after_hysteresis_and_flags_underutilization() {
         let gov = test_governor(3.0, 4, DeployProfile::Embedded);
         assert_eq!(gov.mode(), HardwareGreedMode::Balanced);
-
         let p1 = gov.evaluate_sample(calm_sample(1_000_000, 0), 0.10, 2.0);
         assert_eq!(p1.mode, HardwareGreedMode::Balanced);
         let p2 = gov.evaluate_sample(calm_sample(1_900_000, 0), 0.10, 2.0);
@@ -949,7 +942,6 @@ mod tests {
             gov.evaluate_sample(calm_sample(i * 4_000_000, 0), 0.40, 2.0);
         }
         assert_eq!(gov.mode(), HardwareGreedMode::Greedy);
-
         let contended = HostPressureSample {
             cpu_psi: Some(PsiMetric {
                 some_avg10: 28.0,
@@ -986,7 +978,6 @@ mod tests {
             gov.snapshot().bottleneck_hint,
             BottleneckHint::MemoryPressure
         );
-
         for _ in 0..2 {
             let r = gov.evaluate_sample(calm_sample(18_000_000, 0), 0.40, 2.0);
             assert_eq!(r.mode, HardwareGreedMode::Yielding);
@@ -1069,7 +1060,6 @@ mod tests {
         assert!(grd_k > bal_k);
         assert_eq!(yld_c, 32 * MIB);
         assert_eq!(yld_k, MIB);
-
         let (sd_c, sd_k) = write_governor_params_for_mode(
             HardwareGreedMode::Balanced,
             512 * MIB,

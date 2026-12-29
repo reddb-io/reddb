@@ -126,7 +126,6 @@ fn execute_kv_query(
                     }
                 }
             }
-
             use crate::storage::unified::entity::{EntityKind, RowData, UnifiedEntity};
             use std::collections::HashMap;
 

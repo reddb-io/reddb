@@ -188,7 +188,6 @@ pub fn verify_insert(
             SignedWriteError::UnknownSigner { pubkey: pubkey_arr }
         });
     }
-
     let vk = VerifyingKey::from_bytes(&pubkey_arr)
         .map_err(|_| SignedWriteError::MalformedSignerPubkey)?;
     let signature = Signature::from_bytes(&sig_arr);

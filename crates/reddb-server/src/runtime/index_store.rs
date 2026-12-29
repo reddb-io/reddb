@@ -401,7 +401,6 @@ impl CompositeKey {
             Self::Many(keys.into_boxed_slice())
         }
     }
-
     #[inline]
     fn from_prefix_and_tail(prefix: &[CanonicalKey], tail: CanonicalKey) -> Self {
         if prefix.len() == 1 {
@@ -413,12 +412,10 @@ impl CompositeKey {
             Self::from_vec(key)
         }
     }
-
     #[inline]
     fn after_prefix(prefix: &[CanonicalKey]) -> Self {
         Self::AfterPrefix(prefix.to_vec().into_boxed_slice())
     }
-
     #[inline]
     fn after_prefix_and_tail(prefix: &[CanonicalKey], tail: CanonicalKey) -> Self {
         let mut key = Vec::with_capacity(prefix.len() + 1);
@@ -426,7 +423,6 @@ impl CompositeKey {
         key.push(tail);
         Self::AfterPrefix(key.into_boxed_slice())
     }
-
     #[inline]
     fn from_slice(keys: &[CanonicalKey]) -> Self {
         if keys.len() == 2 {
@@ -435,7 +431,6 @@ impl CompositeKey {
             Self::Many(keys.to_vec().into_boxed_slice())
         }
     }
-
     #[inline]
     fn as_slice(&self) -> &[CanonicalKey] {
         match self {
@@ -443,7 +438,6 @@ impl CompositeKey {
             Self::Many(slice) | Self::AfterPrefix(slice) => slice,
         }
     }
-
     #[inline]
     fn cmp_keys(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
@@ -465,12 +459,10 @@ impl CompositeKey {
             (a, b) => a.as_slice().cmp(b.as_slice()),
         }
     }
-
     #[inline]
     fn iter(&self) -> std::slice::Iter<'_, CanonicalKey> {
         self.as_slice().iter()
     }
-
     #[inline]
     fn len(&self) -> usize {
         self.as_slice().len()
@@ -579,7 +571,6 @@ impl SortedCompositeIndex {
             unindexed_rows: 0,
         }
     }
-
     #[inline]
     fn record_key_families(&mut self, key: &CompositeKey) {
         let slice = key.as_slice();
@@ -1105,7 +1096,6 @@ impl SortedCompositeIndex {
             Some(stored) => stored == target_family,
         }
     }
-
     #[inline]
     fn effective_skip_jump_limit(total_entries: usize, max_prefix_jumps: usize) -> usize {
         if total_entries >= 64 {
@@ -1114,7 +1104,6 @@ impl SortedCompositeIndex {
             max_prefix_jumps
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn skip_scan(
         &self,
@@ -1139,7 +1128,6 @@ impl SortedCompositeIndex {
         if limit == 0 {
             return Some((Vec::new(), SkipScanStats::default()));
         }
-
         let target_family = match (seek_bounds.0, seek_bounds.1) {
             (Bound::Included(lo), Bound::Included(hi)) => {
                 if lo.family() != hi.family() {
@@ -1243,7 +1231,6 @@ impl SortedCompositeIndex {
                 if target_lo > target_hi {
                     return Some((out, stats));
                 }
-
                 let (skip_lo, skip_hi) = match skip_bounds {
                     None => (0u64, u64::MAX),
                     Some((lo_b, hi_b)) => {
@@ -1303,7 +1290,6 @@ impl SortedCompositeIndex {
                     if stats.prefix_jumps > jump_cap {
                         return None;
                     }
-
                     for (_, ids) in map.range((cur_a, target_lo)..=(cur_a, target_hi)) {
                         stats.keys_visited += 1;
                         for &id in ids.iter() {
@@ -1320,7 +1306,6 @@ impl SortedCompositeIndex {
                             }
                         }
                     }
-
                     match cur_a.checked_add(1) {
                         Some(after) if after <= skip_hi => next_a = after,
                         _ => break,
@@ -1370,7 +1355,6 @@ impl SortedCompositeIndex {
                         }
                     }
                 };
-
                 if let (
                     Bound::Included(lo) | Bound::Excluded(lo),
                     Bound::Included(hi) | Bound::Excluded(hi),
@@ -1398,7 +1382,6 @@ impl SortedCompositeIndex {
                     if stats.prefix_jumps > jump_cap {
                         return None;
                     }
-
                     let inner_lower = match seek_bounds.0 {
                         Bound::Included(lo) => Bound::Included(CompositeKey::from_prefix_and_tail(
                             &cur_prefix,
@@ -1453,7 +1436,6 @@ impl SortedCompositeIndex {
                             }
                         }
                     }
-
                     prefix_lower = Bound::Excluded(CompositeKey::after_prefix(&cur_prefix));
                     if let Bound::Excluded(ref hi) | Bound::Included(ref hi) = prefix_upper {
                         if let Bound::Excluded(ref lo) = prefix_lower {
@@ -1802,7 +1784,6 @@ impl SortedIndexManager {
         out.sort();
         out
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn composite_skip_scan_lookup(
         &self,
@@ -1871,7 +1852,6 @@ impl SortedIndexManager {
         let idx = guard.get(&(collection.to_string(), columns.to_vec()))?;
         Some(idx.prefix_range(prefix, low, high, limit))
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn composite_prefix_range_window(
         &self,
@@ -2265,7 +2245,6 @@ impl SortedIndexManager {
             false
         }
     }
-
     #[inline]
     pub(crate) fn insert_into_index(
         index: &mut SortedColumnIndex,
@@ -2276,7 +2255,6 @@ impl SortedIndexManager {
             index.insert(key, entity_id);
         }
     }
-
     #[inline]
     pub(crate) fn delete_from_index(
         index: &mut SortedColumnIndex,
@@ -2628,12 +2606,10 @@ impl CollectionMutationState {
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::SeqCst) != 0
     }
-
     #[inline]
     pub(crate) fn has_pending_inserts(&self) -> bool {
         self.inserting.count.load(Ordering::Acquire) != 0
     }
-
     #[inline]
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
@@ -2735,7 +2711,6 @@ impl IndexStore {
         self.document_collections_count
             .store(docs.len(), Ordering::Release);
     }
-
     #[inline]
     pub(crate) fn is_document_collection(&self, collection: &str) -> bool {
         if self.document_collections_count.load(Ordering::Acquire) == 0 {
@@ -3816,7 +3791,6 @@ impl IndexStore {
                         unique: false,
                     })
                     .map_err(|e| e.to_string())?;
-
                 let mut count = 0;
                 for (entity_id, fields) in entities {
                     let key = if unique {
@@ -4343,7 +4317,6 @@ impl IndexStore {
             }
         }
         let registry = self.registry.read();
-
         let relevant: Vec<&RegisteredIndex> = registry
             .values()
             .filter(|idx| idx.collection == collection)
@@ -4367,7 +4340,6 @@ impl IndexStore {
                     is_document,
                 );
             }
-
             if let Some(pocket) = idx.composite_key_pocket() {
                 self.hash
                     .with_index_mut(collection, &pocket, |hash_index| {
@@ -4549,7 +4521,6 @@ impl IndexStore {
                 .collect();
             return self.index_entity_insert_batch(collection, &materialized);
         }
-
         let needs_named_fallback = |idx: &RegisteredIndex| -> bool {
             if matches!(idx.method, IndexMethodKind::BTree)
                 && !idx.unique
@@ -5186,7 +5157,6 @@ impl IndexStore {
             if idx.collection != collection || self.index_is_paged(idx) {
                 continue;
             }
-
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
@@ -5198,7 +5168,6 @@ impl IndexStore {
                     is_document,
                 );
             }
-
             if let Some(pocket) = idx.composite_key_pocket() {
                 if let Some(key) =
                     hash_index_key_for_entity(&idx.columns, fields, is_document, entity_id)
@@ -5319,7 +5288,6 @@ impl IndexStore {
             if idx.collection != collection || self.index_is_paged(idx) {
                 continue;
             }
-
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
@@ -5332,7 +5300,6 @@ impl IndexStore {
                     is_document,
                 );
             }
-
             if let Some(pocket) = idx.composite_key_pocket() {
                 if let Some(key) =
                     hash_index_key_for_entity(&idx.columns, fields, is_document, entity_id)
@@ -5400,7 +5367,6 @@ impl IndexStore {
                 .or_insert_with(|| (collection.to_string(), old_fields.to_vec()));
             self.moved_key_count.store(held.len(), Ordering::Release);
         }
-
         self.paged_btree_overlay_insert(collection, new_id, new_fields)?;
         self.paged_btree_overlay_delete(collection, old_id, old_fields)?;
         if !new_fields.is_empty() {
@@ -5449,7 +5415,6 @@ impl IndexStore {
                     is_document,
                 );
             }
-
             if let Some(pocket) = idx.composite_key_pocket() {
                 let old_key =
                     hash_index_key_for_entity(&idx.columns, old_fields, is_document, old_id);
@@ -5844,7 +5809,6 @@ impl IndexStore {
         if indexed_cols.is_empty() {
             return Ok(());
         }
-
         let composite_pockets: Vec<(RegisteredIndex, String)> = self
             .registry
             .read()
@@ -5873,7 +5837,6 @@ impl IndexStore {
                     .map_err(|err| err.to_string())?;
             }
         }
-
         let damage = crate::application::entity::row_damage_vector(old_fields, new_fields);
 
         for (col, old_value, new_value) in &damage.changed {
@@ -5895,7 +5858,6 @@ impl IndexStore {
             }
             self.insert_column_entries(collection, entity_id, &[(col.clone(), new_value.clone())])?;
         }
-
         for col in &indexed_cols {
             if old_fields.iter().any(|(f, _)| f == col) || new_fields.iter().any(|(f, _)| f == col)
             {
@@ -6666,7 +6628,6 @@ mod tests {
             store.hash_lookup("rows", "ab", &key(&old)).expect("lookup"),
             vec![id]
         );
-
         store
             .index_entity_update("rows", id, &old, &new)
             .expect("update");
@@ -7054,7 +7015,6 @@ mod tests {
             }
             other => panic!("expected UnsignedInteger cell, got {other:?}"),
         }
-
         let fine = h3_cell_value(&paris, 12).unwrap();
         assert_ne!(
             fine, cell,
@@ -7337,7 +7297,6 @@ mod tests {
             ids(&store.hash_lookup("users", "idx_email", b"a@b.com").unwrap()),
             vec![7]
         );
-
         store
             .index_entity_delete("users", id, &[key.clone()])
             .unwrap();
@@ -7381,7 +7340,6 @@ mod tests {
         store
             .index_entity_update("users", id, &[old.clone()], &[new.clone()])
             .unwrap();
-
         assert!(store
             .hash_lookup("users", "idx_email", b"old@x.com")
             .unwrap()
@@ -7422,7 +7380,6 @@ mod tests {
         let new = vec![("email".to_string(), Value::text("fresh@x.com".to_string()))];
 
         store.index_entity_update("users", id, &old, &new).unwrap();
-
         assert_eq!(
             ids(&store
                 .hash_lookup("users", "idx_email", b"fresh@x.com")
@@ -7463,7 +7420,6 @@ mod tests {
 
         let insert = vec![("email".to_string(), Value::text("a@b.com".to_string()))];
         store.index_entity_insert("users", id, &insert).unwrap();
-
         let old = vec![
             ("email".to_string(), Value::text("a@b.com".to_string())),
             ("age".to_string(), Value::Integer(30)),
@@ -7473,7 +7429,6 @@ mod tests {
             ("age".to_string(), Value::Integer(31)),
         ];
         store.index_entity_update("users", id, &old, &new).unwrap();
-
         assert_eq!(
             ids(&store.hash_lookup("users", "idx_email", b"a@b.com").unwrap()),
             vec![23]
@@ -7552,7 +7507,6 @@ mod checkpoint_gate_tests {
         .unwrap();
         assert!(!admitted, "a statement was still inside");
         assert!(waited >= SHORT);
-
         let other = Arc::clone(&gate);
         let waited = thread::spawn(move || {
             let began = Instant::now();
@@ -7604,7 +7558,6 @@ mod checkpoint_gate_tests {
         });
         asked_rx.recv().unwrap();
         thread::sleep(Duration::from_millis(30));
-
         let began = Instant::now();
         let nested = gate.admit_mutation(LONG);
         assert!(began.elapsed() < Duration::from_secs(1));
@@ -7681,7 +7634,6 @@ mod skip_scan_tests {
             }
         }
         assert_eq!(idx.len(), 20_000);
-
         let k1337 = value_to_sorted_key(&Value::Integer(1337)).unwrap();
         let (ids, stats) = idx
             .skip_scan(
@@ -7701,7 +7653,6 @@ mod skip_scan_tests {
             "expected O(D * log N) keys visited, got {}",
             stats.keys_visited
         );
-
         let k100 = value_to_sorted_key(&Value::Integer(100)).unwrap();
         let k102 = value_to_sorted_key(&Value::Integer(102)).unwrap();
         let (ids, stats) = idx
@@ -7718,7 +7669,6 @@ mod skip_scan_tests {
         assert_eq!(stats.prefix_jumps, 8);
         assert_eq!(stats.matched_ids, 24);
         assert!(stats.keys_visited < 64);
-
         let r2 = value_to_sorted_key(&Value::Integer(2)).unwrap();
         let r4 = value_to_sorted_key(&Value::Integer(4)).unwrap();
         let (ids, stats) = idx
@@ -7788,7 +7738,6 @@ mod skip_scan_tests {
                 }
             }
         }
-
         let k50 = value_to_sorted_key(&Value::Integer(50)).unwrap();
         let (mut ids, stats) = idx
             .skip_scan(
@@ -7804,7 +7753,6 @@ mod skip_scan_tests {
         expected_ts50.sort_unstable();
         assert_eq!(ids, expected_ts50);
         assert_eq!(stats.prefix_jumps, 9);
-
         let k_acme = value_to_sorted_key(&Value::text("acme")).unwrap();
         let k10 = value_to_sorted_key(&Value::Integer(10)).unwrap();
         let k11 = value_to_sorted_key(&Value::Integer(11)).unwrap();
@@ -7822,7 +7770,6 @@ mod skip_scan_tests {
         expected_acme_range.sort_unstable();
         assert_eq!(ids, expected_acme_range);
         assert_eq!(stats.prefix_jumps, 3);
-
         let k3 = value_to_sorted_key(&Value::Integer(3)).unwrap();
         let (mut ids, stats) = idx
             .skip_scan(

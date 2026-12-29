@@ -100,14 +100,12 @@ fn run_inotify(
             return false;
         }
     };
-
     let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO;
     let wd = unsafe { libc::inotify_add_watch(fd, dir_cstr.as_ptr(), mask) };
     if wd < 0 {
         unsafe { libc::close(fd) };
         return false;
     }
-
     let mut buf = vec![0u8; 4096];
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
@@ -173,7 +171,6 @@ fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) -> Vec<String>
             return Vec::new();
         }
     };
-
     let parsed: JsonValue = match crate::serde_json::from_str(&raw) {
         Ok(v) => v,
         Err(err) => {
@@ -313,7 +310,6 @@ mod tests {
             };
             assert!(new_value_is_read, "{name}");
         }
-
         let mut expected = STORED_FOR_NEXT_START.to_vec();
         expected.sort_unstable();
         restart.sort_unstable();

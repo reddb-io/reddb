@@ -23,7 +23,6 @@ pub fn topological_sort(
 
     let mut in_degree: HashMap<&str, usize> =
         migrations.iter().map(|s| (s.as_str(), 0usize)).collect();
-
     let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
 
     for (migration, dep) in edges {
@@ -36,13 +35,11 @@ pub fn topological_sort(
             .or_default()
             .push(migration.as_str());
     }
-
     let mut queue: VecDeque<&str> = in_degree
         .iter()
         .filter(|(_, &deg)| deg == 0)
         .map(|(&name, _)| name)
         .collect();
-
     let mut queue_vec: Vec<&str> = queue.drain(..).collect();
     queue_vec.sort();
     queue.extend(queue_vec);
@@ -83,7 +80,6 @@ pub fn would_create_cycle(existing_edges: &[(String, String)], from: &str, to: &
     for (m, dep) in existing_edges {
         adj.entry(m.as_str()).or_default().push(dep.as_str());
     }
-
     let mut visited: HashSet<&str> = HashSet::new();
     let mut stack = vec![to];
     while let Some(node) = stack.pop() {

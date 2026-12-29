@@ -57,7 +57,6 @@ impl HyperLogLog {
     pub fn count(&self) -> u64 {
         let m = self.registers.len() as f64;
         let alpha = 0.7213 / (1.0 + 1.079 / m);
-
         let mut sum = 0.0f64;
         let mut zeros = 0u32;
         for &reg in &self.registers {
@@ -66,12 +65,10 @@ impl HyperLogLog {
         }
 
         let raw_estimate = alpha * m * m / sum;
-
         if raw_estimate <= 2.5 * m && zeros > 0 {
             let lc = m * (m / zeros as f64).ln();
             return lc as u64;
         }
-
         let two_pow_64 = 2.0f64.powi(64);
         if raw_estimate > two_pow_64 / 30.0 {
             let corrected = -two_pow_64 * (1.0 - raw_estimate / two_pow_64).ln();
@@ -249,7 +246,6 @@ mod tests {
 
         hll1.merge(&hll2);
         let merged_count = hll1.count();
-
         assert!(merged_count > count1);
         assert!(merged_count > count2);
         let error = (merged_count as f64 - 1000.0).abs() / 1000.0;
@@ -347,7 +343,6 @@ mod tests {
             assert!(via_slice.merge_registers(c.as_bytes()));
             assert_eq!(via_slice.as_bytes(), raw.as_bytes());
             assert_eq!(via_slice.count(), raw.count());
-
             let mut sparse_raw = HyperLogLog::with_precision(p).expect("sparse raw");
             let mut sparse_a = HyperLogLog::with_precision(p).expect("sparse a");
             let mut sparse_b = HyperLogLog::with_precision(p).expect("sparse b");
@@ -367,7 +362,6 @@ mod tests {
                 "sparse precision {p}"
             );
         }
-
         let mut p10 = HyperLogLog::with_precision(10).expect("p10");
         p10.add_u64_decimal(12345);
         let before = p10.as_bytes().to_vec();

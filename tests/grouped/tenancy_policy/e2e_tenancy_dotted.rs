@@ -22,13 +22,11 @@ fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
 #[test]
 fn dotted_tenant_path_filters_reads() {
     let rt = open_runtime();
-
     exec(
         &rt,
         "CREATE TABLE events (id INT, event_kind TEXT, meta TEXT) \
          TENANT BY (meta.tenant)",
     );
-
     exec(
         &rt,
         "INSERT INTO events (id, event_kind, meta) VALUES \
@@ -38,14 +36,12 @@ fn dotted_tenant_path_filters_reads() {
     );
 
     set_current_connection_id(201);
-
     set_current_tenant("acme".to_string());
     assert_eq!(
         row_count(&rt, "SELECT * FROM events"),
         2,
         "acme should see 2 rows via metadata.tenant path"
     );
-
     set_current_tenant("globex".to_string());
     assert_eq!(
         row_count(&rt, "SELECT * FROM events"),
@@ -59,7 +55,6 @@ fn dotted_tenant_path_filters_reads() {
 #[test]
 fn dotted_tenant_auto_fills_missing_root() {
     let rt = open_runtime();
-
     exec(
         &rt,
         "CREATE TABLE logs (id INT, msg TEXT, headers TEXT) \
@@ -68,11 +63,8 @@ fn dotted_tenant_auto_fills_missing_root() {
 
     set_current_connection_id(301);
     set_current_tenant("acme".to_string());
-
     exec(&rt, "INSERT INTO logs (id, msg) VALUES (1, 'started')");
-
     assert_eq!(row_count(&rt, "SELECT * FROM logs"), 1);
-
     set_current_tenant("globex".to_string());
     assert_eq!(row_count(&rt, "SELECT * FROM logs"), 0);
 
@@ -82,7 +74,6 @@ fn dotted_tenant_auto_fills_missing_root() {
 #[test]
 fn dotted_tenant_merges_existing_root_json() {
     let rt = open_runtime();
-
     exec(
         &rt,
         "CREATE TABLE audit (id INT, headers TEXT) TENANT BY (headers.tenant)",
@@ -90,14 +81,11 @@ fn dotted_tenant_merges_existing_root_json() {
 
     set_current_connection_id(401);
     set_current_tenant("acme".to_string());
-
     exec(
         &rt,
         "INSERT INTO audit (id, headers) VALUES (1, '{\"trace_id\": \"abc123\"}')",
     );
-
     assert_eq!(row_count(&rt, "SELECT * FROM audit"), 1);
-
     set_current_tenant("globex".to_string());
     assert_eq!(row_count(&rt, "SELECT * FROM audit"), 0);
 

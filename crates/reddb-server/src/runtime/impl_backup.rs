@@ -137,7 +137,6 @@ impl RedDBRuntime {
                         .map(|_| ())
                 }
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
-
                 let prev_segment_hash = self.config_string("timeline.last_segment_hash", "");
                 let prev_hash_arg = if prev_segment_hash.is_empty() {
                     None
@@ -219,7 +218,6 @@ impl RedDBRuntime {
                         "id": head.timeline_id
                     }),
                 );
-
                 if let Err(err) = crate::storage::wal::publish_unified_manifest_for_prefix(
                     backend.as_ref(),
                     &snapshot_prefix,
@@ -231,7 +229,6 @@ impl RedDBRuntime {
                         "unified MANIFEST.json refresh failed; per-artifact sidecars unaffected"
                     );
                 }
-
                 match self.commit_policy() {
                     crate::replication::CommitPolicy::AckN(n) if n > 0 => {
                         let timeout = self.inner.commit_settings.ack_timeout;
@@ -261,7 +258,6 @@ impl RedDBRuntime {
                     }
                     _ => {}
                 }
-
                 if self.config_bool("backup.include_blob_cache", false) {
                     let blob_cache_prefix = self.config_string(
                         "backup.blob_cache_prefix",

@@ -204,7 +204,6 @@ impl RedDBRuntime {
             )));
         }
         self.refuse_name_of_a_view(&query.name)?;
-
         let mut contract = collection_contract_from_create_table(query)?;
         if let Some(table) = &mut contract.table_def {
             for column in &mut table.columns {
@@ -854,7 +853,6 @@ impl RedDBRuntime {
         }
         let actual = polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot())?;
         polymorphic_resolver::ensure_model_match(CollectionModel::TABLE, actual)?;
-
         let final_count = store
             .get_collection(&query.name)
             .map(|manager| count_rows(&manager))
@@ -1245,7 +1243,6 @@ impl RedDBRuntime {
         }
 
         let store = self.inner.db.snapshot().store();
-
         let manager = store
             .get_collection(&query.name)
             .ok_or_else(|| RedDBError::NotFound(format!("table '{}' not found", query.name)))?;
@@ -1398,7 +1395,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let fields_added: Vec<String> = query
             .operations
             .iter()
@@ -2044,7 +2040,6 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .collection_contract(&query.target.name);
-
         let current_keys: Vec<_> = current_contract
             .iter()
             .flat_map(|c| &c.table_def)
@@ -2160,7 +2155,6 @@ impl RedDBRuntime {
             .collection_topology_lock(&query.table);
         let _topology_guard = topology_lock.write();
         let store = self.inner.db.snapshot().store();
-
         let manager = store
             .get_collection(&query.table)
             .ok_or_else(|| RedDBError::NotFound(format!("table '{}' not found", query.table)))?;
@@ -2247,7 +2241,6 @@ impl RedDBRuntime {
                 super::index_store::IndexMethodKind::H3 { resolution }
             }
         };
-
         let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &query.table);
         let is_document = self
             .db()
@@ -2787,7 +2780,6 @@ impl RedDBRuntime {
             .collection_topology_lock(&query.table);
         let _topology_guard = topology_lock.write();
         let store = self.inner.db.snapshot().store();
-
         if store.get_collection(&query.table).is_none() {
             if query.if_exists {
                 return Ok(RuntimeQueryResult::ok_message(
@@ -2801,7 +2793,6 @@ impl RedDBRuntime {
                 query.table
             )));
         }
-
         self.inner.index_store.drop_index(&query.name, &query.table);
         self.persist_runtime_index_drop(&query.table, &query.name)?;
         self.invalidate_plan_cache();
@@ -2959,7 +2950,6 @@ impl RedDBRuntime {
                 })
             });
         }
-
         if self.current_xid().is_some() {
             return Err(RedDBError::InvalidOperation(format!(
                 "{}, or use DELETE FROM {}",
@@ -2967,7 +2957,6 @@ impl RedDBRuntime {
                 query.name
             )));
         }
-
         let affected = if actual == CollectionModel::METRICS {
             self.with_locks_of(&query.name, || {
                 self.vcs_reject_destructive_ddl(&query.name)?;
@@ -3053,7 +3042,6 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         self.vcs_reject_destructive_ddl(name)?;
         self.refuse_referenced_table_ddl(name)?;
-
         let final_count = store
             .get_collection(name)
             .map(|manager| count_rows(&manager))
@@ -4114,7 +4102,6 @@ mod tests {
             error.to_string().contains("share the same (id) key"),
             "{error}"
         );
-
         runtime
             .execute_query("CREATE UNIQUE INDEX idx_clean_id ON clean (id)")
             .expect("no duplicates");
@@ -4751,11 +4738,9 @@ mod tests {
             "INSERT INTO users (id, name) VALUES (1, 'alice'), (2, 'bob'), (3, 'carol')",
         )
         .unwrap();
-
         rt.execute_query("QUEUE POP users_events COUNT 10").unwrap();
 
         rt.execute_query("TRUNCATE TABLE users").unwrap();
-
         let events = queue_payloads(&rt, "users_events");
         assert_eq!(
             events.len(),
@@ -4804,11 +4789,9 @@ mod tests {
             .unwrap();
         rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'alice'), (2, 'bob')")
             .unwrap();
-
         rt.execute_query("QUEUE POP users_events COUNT 10").unwrap();
 
         rt.execute_query("DROP TABLE users").unwrap();
-
         let events = queue_payloads(&rt, "users_events");
         assert_eq!(
             events.len(),
@@ -4836,7 +4819,6 @@ mod tests {
             .get("event_id")
             .and_then(crate::json::Value::as_str)
             .is_some_and(|s| !s.is_empty()));
-
         let err = rt.execute_query("SELECT id FROM users").unwrap_err();
         assert!(
             format!("{err}").contains("users"),
@@ -4868,7 +4850,6 @@ mod tests {
         rt.execute_query("UPDATE items SET val = 'b' WHERE id = 1")
             .unwrap();
         rt.execute_query("DELETE FROM items WHERE id = 1").unwrap();
-
         let events = queue_payloads(&rt, "items_events");
         assert_eq!(
             events.len(),
@@ -4893,7 +4874,6 @@ mod tests {
             "CREATE TABLE users (id INT, status TEXT) WITH EVENTS WHERE status = 'active' TO users_events",
         )
         .unwrap();
-
         rt.execute_query("INSERT INTO users (id, status) VALUES (1, 'active')")
             .unwrap();
         rt.execute_query("INSERT INTO users (id, status) VALUES (2, 'inactive')")
@@ -4925,7 +4905,6 @@ mod tests {
             "CREATE TABLE items (id INT, status TEXT) WITH EVENTS (INSERT, UPDATE) WHERE status = 'active' TO items_events",
         )
         .unwrap();
-
         rt.execute_query("INSERT INTO items (id, status) VALUES (1, 'active')")
             .unwrap();
         rt.execute_query("INSERT INTO items (id, status) VALUES (2, 'inactive')")
@@ -4933,7 +4912,6 @@ mod tests {
         rt.execute_query("UPDATE items SET status = 'inactive' WHERE id = 1")
             .unwrap();
         rt.execute_query("DELETE FROM items WHERE id = 2").unwrap();
-
         let events = queue_payloads(&rt, "items_events");
         assert_eq!(
             events.len(),
@@ -4958,13 +4936,10 @@ mod tests {
             "CREATE TABLE users (id INT, status TEXT) WITH EVENTS (DELETE) WHERE status = 'active' TO users_events",
         )
         .unwrap();
-
         rt.execute_query("INSERT INTO users (id, status) VALUES (1, 'active'), (2, 'inactive')")
             .unwrap();
-
         rt.execute_query("DELETE FROM users WHERE id = 1").unwrap();
         rt.execute_query("DELETE FROM users WHERE id = 2").unwrap();
-
         let events = queue_payloads(&rt, "users_events");
         assert_eq!(
             events.len(),
@@ -5519,36 +5494,30 @@ mod tests {
             reddb_rql::ast::QueryExpr::CreateTable(t)
                 if t.schema_mode == Some(crate::catalog::SchemaMode::Strict)
         ));
-
         let err = rt
             .execute_query(
                 "INSERT INTO orders (id, sku, amount, extra) VALUES (1, 'A', 10, 'nope')",
             )
             .expect_err("strict table must reject undeclared INSERT column");
         assert!(err.to_string().contains("strict"), "{err}");
-
         rt.execute_query("INSERT INTO orders (id, sku, amount) VALUES (1, 'A', 10)")
             .expect("insert 1");
         rt.execute_query("INSERT INTO orders (id, sku, amount) VALUES (2, 'B', 20), (3, 'C', 30)")
             .expect("batch insert");
-
         let err = rt
             .execute_query("UPDATE orders SET extra = 'nope' WHERE id = 1")
             .expect_err("strict table must reject undeclared UPDATE column");
         assert!(err.to_string().contains("strict"), "{err}");
-
         let err = rt
             .execute_query("CREATE INDEX idx_orders_extra ON orders (extra)")
             .expect_err("strict table must reject undeclared index column");
         assert!(err.to_string().contains("strict"), "{err}");
         rt.execute_query("CREATE INDEX idx_orders_sku ON orders (sku)")
             .expect("declared index succeeds");
-
         let err = rt
             .execute_query("SELECT id FROM orders WHERE missing + 1 > 1")
             .expect_err("unknown column must fail");
         assert!(err.to_string().contains("unknown column"), "{err}");
-
         rt.execute_query("ALTER TABLE orders SET FLEXIBLE = true")
             .expect("alter to flexible");
         assert_eq!(
@@ -5568,7 +5537,6 @@ mod tests {
             .expect("query custom field index");
         assert_eq!(rush.result.records.len(), 1);
         assert_eq!(rush.result.records[0].get("id"), Some(&Value::Integer(4)));
-
         rt.execute_query("ALTER TABLE orders SET STRICT = true")
             .expect("alter back to strict");
         assert_eq!(
@@ -5627,7 +5595,6 @@ mod tests {
                 rt.db().collection_contract("products").unwrap().schema_mode,
                 crate::catalog::SchemaMode::SemiStructured
             );
-
             assert!(rt
                 .execute_query("INSERT INTO products (id, price, qty) VALUES (99, 10, 1)")
                 .is_err());
@@ -5636,7 +5603,6 @@ mod tests {
                     "INSERT INTO products (id, sku, price, qty, color) VALUES (99, 'BAD', 0, 1, 'red')"
                 )
                 .is_err());
-
             rt.execute_query(
                 "INSERT INTO products (id, sku, price, qty) VALUES (1, 'BULB-BASE', 10, 2)",
             )
@@ -5646,20 +5612,17 @@ mod tests {
                     "INSERT INTO products (id, sku, price, qty, color) VALUES (1, 'DUP', 10, 2, 'red')"
                 )
                 .is_err());
-
             rt.execute_query(
                 "INSERT INTO products (id, sku, price, qty, color, wattage) \
                  VALUES (2, 'BULB-LED', 25, 4, 'warm-white', 12)",
             )
             .expect("insert row 2");
-
             rt.execute_query(
                 "INSERT INTO products (id, sku, price, qty, color, wattage) VALUES \
                  (3, 'BULB-PRO', 30, 3, 'daylight', 18), \
                  (4, 'BULB-MINI', 5, 6, 'warm-white', 5)",
             )
             .expect("batch insert rows 3-4");
-
             let star = rt
                 .execute_query("SELECT * FROM products WHERE id = 2")
                 .expect("select * flexible with virtual");
@@ -5680,7 +5643,6 @@ mod tests {
                 star.result.records[0].get("double_total"),
                 Some(&Value::Integer(200))
             );
-
             assert_eq!(
                 int_ids(
                     &rt,
@@ -5695,7 +5657,6 @@ mod tests {
                 typo_err.to_string().contains("unknown column"),
                 "{typo_err}"
             );
-
             rt.execute_query("UPDATE products SET warranty_years = 3 WHERE id = 1")
                 .expect("update custom field on row 1");
             rt.execute_query("UPDATE products SET qty = 5 WHERE id = 2")
@@ -5719,7 +5680,6 @@ mod tests {
                 updated2.result.records[0].get("wattage"),
                 Some(&Value::Integer(12))
             );
-
             rt.execute_query("CREATE INDEX idx_products_color ON products (color) USING HASH")
                 .expect("create hash index on custom field");
             rt.execute_query("CREATE INDEX idx_products_wattage ON products (wattage) USING BTREE")
@@ -5745,7 +5705,6 @@ mod tests {
                 int_ids(&rt, "SELECT id FROM products WHERE total >= 90 ORDER BY id"),
                 vec![2, 3]
             );
-
             let universal = rt
                 .execute_query("SELECT * WHERE warranty_years = 3")
                 .expect("universal custom field query");
@@ -5757,7 +5716,6 @@ mod tests {
 
             rt.checkpoint().expect("checkpoint flexible db");
         }
-
         {
             let reopened = RedDBRuntime::with_options(options).expect("cold reopen");
             assert_eq!(
@@ -5891,7 +5849,6 @@ mod tests {
                         "{phase} lit result.columns missing custom fields: {:?}",
                         lit.result.columns
                     );
-
                     let param = rt
                         .execute_query_with_params(
                             "SELECT * FROM flex_products WHERE id = $1",
@@ -5909,7 +5866,6 @@ mod tests {
                         Some(&Value::Integer(12)),
                         "{phase} param wattage"
                     );
-
                     let in_res = rt
                         .execute_query("SELECT * FROM flex_products WHERE id IN (1, 2)")
                         .unwrap_or_else(|e| panic!("{phase} in select *: {e}"));
@@ -5930,7 +5886,6 @@ mod tests {
                         Some(&Value::Integer(12)),
                         "{phase} in wattage"
                     );
-
                     let range = rt
                         .execute_query_with_params(
                             "SELECT * FROM flex_products WHERE sku = $1 AND id BETWEEN $2 AND $3 ORDER BY id LIMIT 5",
@@ -5943,7 +5898,6 @@ mod tests {
                         Some(&Value::text("warm-white")),
                         "{phase} range color"
                     );
-
                     let explicit = rt
                         .execute_query(
                             "SELECT color, wattage, total FROM flex_products WHERE id = 2",
@@ -5980,7 +5934,6 @@ mod tests {
                 rt.checkpoint().expect("checkpoint flex_products");
                 assert_queries(&rt, &format!("paged={paged} post-checkpoint"));
             }
-
             let reopened = RedDBRuntime::with_options(options).expect("cold reopen");
             let lit = reopened
                 .execute_query("SELECT * FROM flex_products WHERE id = 2")
@@ -6144,7 +6097,6 @@ mod tests {
                 "{table} must have zero resident rows after checkpoint"
             );
         }
-
         runtime
             .execute_query("CREATE INDEX idx_orders_status ON orders (status) USING BITMAP")
             .expect("create bitmap index");
@@ -6168,7 +6120,6 @@ mod tests {
             16,
             "expected 15 cold + 1 live 'closed' rows via bitmap index"
         );
-
         runtime
             .apply_replicated_create_index(&crate::replication::logical::ReplicatedIndexSpec {
                 name: "idx_rep_orders_status".to_string(),
@@ -6206,7 +6157,6 @@ mod tests {
             let rt = RedDBRuntime::with_options(make_opts()).expect("open");
             rt.execute_query("CREATE COLLECTION docs KIND document")
                 .expect("create document collection");
-
             for batch in 0..20 {
                 let mut items = Vec::with_capacity(100);
                 for j in 0..100 {
@@ -6227,7 +6177,6 @@ mod tests {
                 r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":"doc-float-10","score":10.0,"meta":{"tier":"tier-float"}})"#,
             )
             .expect("insert float doc");
-
             rt.checkpoint().expect("checkpoint docs");
             let store = rt.db().store();
             let mgr = store.get_collection("docs").expect("docs manager");
@@ -6236,14 +6185,12 @@ mod tests {
                 mgr.backing_root_page().unwrap_or(0) > 0,
                 "docs backing root must be published"
             );
-
             rt.execute_query("CREATE INDEX idx_docs_doc_id ON docs (doc_id) USING HASH")
                 .expect("create hash index");
             rt.execute_query("CREATE INDEX idx_docs_score ON docs (score) USING BTREE")
                 .expect("create btree index");
             rt.execute_query("CREATE INDEX idx_docs_tier ON docs (meta.tier) USING HASH")
                 .expect("create dotted hash index");
-
             for idx_name in ["idx_docs_doc_id", "idx_docs_score", "idx_docs_tier"] {
                 assert_eq!(
                     store
@@ -6253,7 +6200,6 @@ mod tests {
                     "secondary index '{idx_name}' must be published immediately by CREATE INDEX"
                 );
             }
-
             let eq = rt
                 .execute_query("SELECT * FROM docs WHERE doc_id = 'doc-000420'")
                 .expect("select doc_id");
@@ -6267,7 +6213,6 @@ mod tests {
                 .hash_lookup("docs", "idx_docs_doc_id", b"doc-000420")
                 .expect("hash lookup");
             assert_eq!(hash_ids.len(), 1);
-
             let range_filter = reddb_rql::ast::Filter::Compare {
                 field: reddb_rql::ast::FieldRef::column("docs", "score"),
                 op: reddb_rql::ast::CompareOp::Lt,
@@ -6283,12 +6228,10 @@ mod tests {
                 .execute_query("SELECT * FROM docs WHERE score < 10")
                 .expect("select score < 10");
             assert_eq!(range_res.result.records.len(), 20);
-
             let tier_res = rt
                 .execute_query("SELECT * FROM docs WHERE meta.tier = 'tier-7'")
                 .expect("select meta.tier");
             assert_eq!(tier_res.result.records.len(), 10);
-
             let index_lookups = std::sync::Arc::new(AtomicUsize::new(0));
             let full_scans = std::sync::Arc::new(AtomicUsize::new(0));
             let il_c = std::sync::Arc::clone(&index_lookups);
@@ -6328,7 +6271,6 @@ mod tests {
             assert_eq!(miss_upd.affected_rows, 0);
             assert_eq!(index_lookups.load(Ordering::Relaxed), 2);
             assert_eq!(full_scans.load(Ordering::Relaxed), 0);
-
             let cross_upd = rt
                 .execute_query("UPDATE docs SET score = 1001 WHERE score = 10")
                 .expect("update cross numeric");
@@ -6339,7 +6281,6 @@ mod tests {
             assert_eq!(index_lookups.load(Ordering::Relaxed), 3);
             assert_eq!(full_scans.load(Ordering::Relaxed), 0);
             rt.index_store_ref().set_mutation_test_hook(None);
-
             let after_upd = rt
                 .execute_query("SELECT * FROM docs WHERE doc_id = 'doc-000420'")
                 .expect("select updated doc");
@@ -6353,7 +6294,6 @@ mod tests {
                 .expect("select new score");
             assert_eq!(by_new_score.result.records.len(), 3);
         }
-
         let reopened = RedDBRuntime::with_options(make_opts()).expect("reopen");
         let store = reopened.db().store();
         for idx_name in ["idx_docs_doc_id", "idx_docs_score", "idx_docs_tier"] {
@@ -6446,7 +6386,6 @@ mod tests {
         {
             let primary = open_primary();
             let replica = open_replica();
-
             primary
                 .execute_query("CREATE TABLE b93_tbl (id INT PRIMARY KEY, amount INT, tag TEXT)")
                 .expect("create table");
@@ -6492,7 +6431,6 @@ mod tests {
                         .any(|idx| idx.name == idx_name),
                     "{idx_name}: replica must see created index"
                 );
-
                 let before_tx = primary.primary_logical_head_lsn();
                 set_current_connection_id(93_001);
                 primary.execute_query("BEGIN").expect("begin");
@@ -6509,7 +6447,6 @@ mod tests {
                     .list_indices(coll)
                     .iter()
                     .any(|idx| idx.name == idx_name));
-
                 let before_drop = primary.primary_logical_head_lsn();
                 primary
                     .execute_query(&format!("DROP INDEX {idx_name} ON {coll}"))
@@ -6531,7 +6468,6 @@ mod tests {
             primary.checkpoint().expect("primary checkpoint");
             replica.checkpoint().expect("replica checkpoint");
         }
-
         let primary_reopened = open_primary();
         let replica_reopened = open_replica();
         for (coll, idx_name) in [
@@ -6594,12 +6530,10 @@ mod tests {
                 )
                 .unwrap();
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
-
             primary
                 .execute_query("CREATE INDEX idx_x ON b93_rec USING HASH (amount)")
                 .unwrap();
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
-
             primary
                 .execute_query("DROP INDEX idx_x ON b93_rec")
                 .unwrap();
@@ -6622,7 +6556,6 @@ mod tests {
                 );
                 assert_eq!(idx.columns, vec!["doc_id".to_string()]);
             }
-
             replica
                 .apply_replicated_create_index(&crate::replication::logical::ReplicatedIndexSpec {
                     name: "idx_x".to_string(),
@@ -6641,7 +6574,6 @@ mod tests {
                 .expect("replaced idx_x");
             assert_eq!(replaced.method, super::index_store::IndexMethodKind::Hash);
             assert_eq!(replaced.columns, vec!["amount".to_string()]);
-
             replica
                 .apply_replicated_create_index(&crate::replication::logical::ReplicatedIndexSpec {
                     name: "idx_x".to_string(),
@@ -6656,7 +6588,6 @@ mod tests {
             primary.checkpoint().expect("primary checkpoint");
             replica.checkpoint().expect("replica checkpoint");
         }
-
         for (label, rt) in [("primary", open_primary()), ("replica", open_replica())] {
             let idx = rt
                 .index_store_ref()
@@ -6701,7 +6632,6 @@ mod tests {
         {
             let primary = open_primary();
             let replica = open_replica();
-
             primary
                 .execute_query(
                     "CREATE TABLE b93b_tbl (id INT PRIMARY KEY, amount INT, status TEXT)",
@@ -6720,7 +6650,6 @@ mod tests {
                 .unwrap();
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
             let head_before = primary.primary_logical_head_lsn();
-
             for (idx, sql) in [
                 "CREATE INDEX idx_t_hash ON b93b_tbl USING HASH (amount)",
                 "CREATE UNIQUE INDEX idx_t_uniq_hash ON b93b_tbl USING HASH (amount)",
@@ -6750,7 +6679,6 @@ mod tests {
                 );
                 assert_eq!(primary.primary_logical_head_lsn(), head_before);
             }
-
             set_current_connection_id(93_250);
             primary.execute_query("BEGIN").unwrap();
             primary.execute_query("SAVEPOINT sp1").unwrap();
@@ -6766,7 +6694,6 @@ mod tests {
             primary.execute_query("COMMIT").unwrap();
             clear_current_connection_id();
             assert_eq!(primary.primary_logical_head_lsn(), head_before);
-
             primary
                 .execute_query("INSERT INTO b93b_tbl (id, amount, status) VALUES (37, 10, 'dup')")
                 .expect("duplicate amount=10 INSERT into TABLE must succeed after aborted CREATE UNIQUE INDEX");
@@ -6776,7 +6703,6 @@ mod tests {
                 )
                 .expect("duplicate amount=10 INSERT into DOCUMENT must succeed after aborted CREATE UNIQUE INDEX");
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
-
             primary
                 .execute_query("CREATE INDEX idx_t_live ON b93b_tbl USING HASH (amount)")
                 .expect("autocommit table CREATE INDEX");
@@ -6784,7 +6710,6 @@ mod tests {
                 .execute_query("CREATE INDEX idx_d_live ON b93b_doc USING BTREE (amount)")
                 .expect("autocommit document CREATE INDEX");
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
-
             let head_after_live = primary.primary_logical_head_lsn();
             set_current_connection_id(93_260);
             primary.execute_query("BEGIN").unwrap();
@@ -6802,7 +6727,6 @@ mod tests {
             primary.checkpoint().expect("primary checkpoint");
             replica.checkpoint().expect("replica checkpoint");
         }
-
         for (label, rt) in [("primary", open_primary()), ("replica", open_replica())] {
             let tbl_rows = rt
                 .execute_query("SELECT id FROM b93b_tbl WHERE amount = 10")

@@ -143,7 +143,6 @@ impl SimulationContext {
             ..Self::new(seed)
         }
     }
-
     #[must_use]
     pub fn with_fault_class(mut self, class: FaultClass, ppm: u64) -> Self {
         self.fault_ppm[class.index()] = ppm.min(PPM_DENOMINATOR);

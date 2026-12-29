@@ -890,7 +890,6 @@ fn structural_hot_path_report() {
             std::hint::black_box(&buf);
         })
     );
-
     let page_literal = measure_wal_pagewrite_encode();
     eprintln!(
         "wal-pagewrite-encode(literal),{},{:.1},#2013 after: payload borrowed (0-alloc, ratcheted)",

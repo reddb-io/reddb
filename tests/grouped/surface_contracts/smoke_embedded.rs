@@ -128,7 +128,6 @@ fn smoke_vector_insert_and_search() {
             })
             .unwrap();
     }
-
     let results = query.search_similar_input(SearchSimilarInput {
         collection: "embeddings".into(),
         vector: vec![1.0, 0.0, 0.0],
@@ -267,7 +266,6 @@ fn smoke_artifact_state_machine() {
 fn smoke_kv_crud() {
     let rt = rt();
     let uc = EntityUseCases::new(rt.runtime());
-
     let out = uc.create_kv(CreateKvInput {
         collection: "config".into(),
         key: "app.name".into(),
@@ -275,7 +273,6 @@ fn smoke_kv_crud() {
         metadata: vec![],
     });
     assert!(out.is_ok(), "create_kv should succeed: {:?}", out.err());
-
     let val = uc.get_kv("config", "app.name");
     assert!(val.is_ok(), "get_kv should succeed: {:?}", val.err());
     let val = val.unwrap();
@@ -285,7 +282,6 @@ fn smoke_kv_crud() {
         matches!(value, Value::Text(ref s) if &**s == "RedDB"),
         "value should be RedDB"
     );
-
     let deleted = uc.delete_kv("config", "app.name");
     assert!(
         deleted.is_ok(),
@@ -293,7 +289,6 @@ fn smoke_kv_crud() {
         deleted.err()
     );
     assert!(deleted.unwrap(), "should have deleted something");
-
     let val = uc.get_kv("config", "app.name").unwrap();
     assert!(val.is_none(), "key should be gone after delete");
 }
@@ -320,7 +315,6 @@ fn smoke_document_crud() {
         "create_document should succeed: {:?}",
         out.err()
     );
-
     let result = rt.runtime().execute(ExecuteQueryInput {
         query: "SELECT * FROM profiles".into(),
     });
@@ -336,7 +330,6 @@ fn smoke_vector_hnsw_search() {
     let rt = rt();
     let entity = EntityUseCases::new(rt.runtime());
     let query = rt.runtime();
-
     for i in 0..120 {
         let angle = (i as f32) * std::f32::consts::PI * 2.0 / 120.0;
         entity
@@ -350,7 +343,6 @@ fn smoke_vector_hnsw_search() {
             })
             .unwrap();
     }
-
     let results = query.search_similar_input(SearchSimilarInput {
         collection: "hnsw_test".into(),
         vector: vec![1.0, 0.0, 0.0],

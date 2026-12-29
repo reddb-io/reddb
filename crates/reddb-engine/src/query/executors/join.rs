@@ -75,16 +75,13 @@ pub fn choose_strategy(stats: &JoinStats, condition: &JoinCondition) -> JoinStra
     if matches!(condition, JoinCondition::None) {
         return JoinStrategy::NestedLoop;
     }
-
     if stats.left_sorted && stats.right_sorted {
         return JoinStrategy::Merge;
     }
-
     let total = stats.left_cardinality * stats.right_cardinality;
     if total < 1000 {
         return JoinStrategy::NestedLoop;
     }
-
     if matches!(condition, JoinCondition::Eq(_, _) | JoinCondition::And(_)) {
         return JoinStrategy::Hash;
     }
@@ -171,14 +168,12 @@ pub fn hash_join(
     if left_keys.is_empty() {
         return nested_loop_join(left, right, condition, join_type);
     }
-
     let (build_side, probe_side, build_keys, probe_keys, is_left_build) =
         if left.len() <= right.len() {
             (&left, &right, &left_keys, &right_keys, true)
         } else {
             (&right, &left, &right_keys, &left_keys, false)
         };
-
     #[allow(clippy::type_complexity)]
     let mut hash_table: HashMap<u64, Vec<(HashKey, Vec<&Binding>)>> = HashMap::new();
     let hash_state = RandomState::new();
@@ -193,7 +188,6 @@ pub fn hash_join(
             None => bucket.push((extract_key(binding, build_keys), vec![binding])),
         }
     }
-
     let mut results = Vec::new();
     let mut matched_build: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
@@ -211,7 +205,6 @@ pub fn hash_join(
         if let Some(build_bindings) = matches {
             for &build_binding in build_bindings {
                 had_match = true;
-
                 if matches!(join_type, JoinType::FullOuter) {
                     let original_idx = build_side
                         .iter()
@@ -220,7 +213,6 @@ pub fn hash_join(
                         matched_build.insert(idx);
                     }
                 }
-
                 let merged = if is_left_build {
                     merge_bindings(build_binding, probe_binding)
                 } else {
@@ -229,7 +221,6 @@ pub fn hash_join(
                 results.push(merged);
             }
         }
-
         if !had_match {
             match join_type {
                 JoinType::Left if !is_left_build => {
@@ -245,7 +236,6 @@ pub fn hash_join(
             }
         }
     }
-
     if matches!(join_type, JoinType::FullOuter) {
         for (idx, binding) in build_side.iter().enumerate() {
             if !matched_build.contains(&idx) {
@@ -253,7 +243,6 @@ pub fn hash_join(
             }
         }
     }
-
     match (join_type, is_left_build) {
         (JoinType::Left, true) => {
             let mut all_left_matched: std::collections::HashSet<usize> =
@@ -328,12 +317,10 @@ pub fn nested_loop_join(
                 results.push(merged);
             }
         }
-
         if !found_match && matches!(join_type, JoinType::Left | JoinType::FullOuter) {
             results.push(left_binding.clone());
         }
     }
-
     if matches!(join_type, JoinType::Right | JoinType::FullOuter) {
         for (right_idx, right_binding) in right.iter().enumerate() {
             if !right_matched[right_idx] {
@@ -372,7 +359,6 @@ pub fn merge_join(
     if left_keys.is_empty() || right_keys.is_empty() {
         return nested_loop_join(left, right, condition, join_type);
     }
-
     let mut left_sorted = left;
     let mut right_sorted = right;
 
@@ -408,7 +394,6 @@ pub fn merge_join(
             }
             std::cmp::Ordering::Equal => {
                 let match_start_right = right_idx;
-
                 while right_idx < right_sorted.len() {
                     let current_right_key = extract_key(&right_sorted[right_idx], &right_keys);
                     if compare_keys(&left_key, &current_right_key) != std::cmp::Ordering::Equal {
@@ -422,14 +407,12 @@ pub fn merge_join(
                     results.push(merged);
                     right_idx += 1;
                 }
-
                 left_idx += 1;
                 while left_idx < left_sorted.len() {
                     let current_left_key = extract_key(&left_sorted[left_idx], &left_keys);
                     if compare_keys(&current_left_key, &left_key) != std::cmp::Ordering::Equal {
                         break;
                     }
-
                     for right_row in right_sorted.iter().take(right_idx).skip(match_start_right) {
                         left_matched[left_idx] = true;
                         let merged = merge_bindings(&left_sorted[left_idx], right_row);
@@ -437,7 +420,6 @@ pub fn merge_join(
                     }
                     left_idx += 1;
                 }
-
                 right_idx = match_start_right;
                 if left_idx >= left_sorted.len() || {
                     let next_left_key = extract_key(
@@ -458,7 +440,6 @@ pub fn merge_join(
             }
         }
     }
-
     while left_idx < left_sorted.len() {
         if matches!(join_type, JoinType::Left | JoinType::FullOuter) && !left_matched[left_idx] {
             results.push(left_sorted[left_idx].clone());
@@ -675,7 +656,6 @@ mod tests {
             choose_strategy(&stats, &JoinCondition::Eq(Var::new("a"), Var::new("b"))),
             JoinStrategy::NestedLoop
         );
-
         let stats = JoinStats {
             left_cardinality: 10000,
             right_cardinality: 10000,
@@ -687,7 +667,6 @@ mod tests {
             choose_strategy(&stats, &JoinCondition::Eq(Var::new("a"), Var::new("b"))),
             JoinStrategy::Hash
         );
-
         let stats = JoinStats {
             left_cardinality: 1000,
             right_cardinality: 1000,
@@ -788,7 +767,6 @@ mod tests {
         ];
         let keys = [Var::new("k")];
         let condition = JoinCondition::Eq(Var::new("k"), Var::new("k"));
-
         for (l, r) in [
             (left.clone(), right.clone()),
             (right.clone(), left.clone()),

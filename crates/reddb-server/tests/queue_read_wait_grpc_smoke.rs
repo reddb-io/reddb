@@ -107,7 +107,6 @@ async fn grpc_enqueue_during_wait_delivers_message_to_waiter() {
 
     exec_ok(&mut waiter, "CREATE QUEUE qgrpc_wake").await;
     exec_ok(&mut waiter, "QUEUE GROUP CREATE qgrpc_wake workers").await;
-
     let registry = h.runtime.queue_wait_registry();
     let producer_task = tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -182,7 +181,6 @@ async fn grpc_wait_cancellation_returns_explicit_error_not_empty_timeout() {
 
     exec_ok(&mut client, "CREATE QUEUE qgrpc_cancel").await;
     exec_ok(&mut client, "QUEUE GROUP CREATE qgrpc_cancel workers").await;
-
     let registry = h.runtime.queue_wait_registry();
     let canceler = tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -207,6 +205,5 @@ async fn grpc_wait_cancellation_returns_explicit_error_not_empty_timeout() {
         msg.contains("WAIT cancelled") || msg.contains("shutting down"),
         "cancellation error should be explicit over gRPC, status={err:?}"
     );
-
     h.runtime.queue_wait_registry().reset_cancelled();
 }

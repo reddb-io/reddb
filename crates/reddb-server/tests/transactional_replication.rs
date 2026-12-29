@@ -1042,7 +1042,6 @@ fn queue_messages_are_delivered_and_acknowledged_while_projection_fails() {
     let saved = directory.path().join("saved.spool");
     std::fs::rename(&spool, &saved).expect("retain original spool");
     std::fs::create_dir(&spool).expect("make spool append fail");
-
     let delivered = run(read).result.records;
     assert_eq!(delivered.len(), 2);
     let mut acknowledged = Vec::new();
@@ -1208,13 +1207,11 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
             "INSERT INTO bulk_items (id, note) VALUES {values}"
         ))
         .expect("50-row autocommit insert should succeed");
-
     primary
         .primary_replication()
         .expect("primary replication")
         .sync_durable_projections()
         .expect("sync durable projections");
-
     primary
         .execute_query("INSERT INTO bulk_items (id, note) VALUES (51, 'row-51')")
         .expect("single-row follow-up insert should succeed");
@@ -1243,7 +1240,6 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
     let records = logical_records(&primary);
     let lsns: Vec<u64> = records.iter().map(|r| r.lsn).collect();
     assert_eq!(lsns, (schema + 1..=schema + 51).collect::<Vec<_>>());
-
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
     let started = reopened.primary_logical_head_lsn();
@@ -1288,7 +1284,6 @@ fn outbox_backed_projection_amortizes_syncs_and_recovers_cleanly() {
         durable_lsn <= current_lsn,
         "durable_projection_lsn ({durable_lsn}) must never exceed current_lsn ({current_lsn})"
     );
-
     primary.flush().expect("flush should sync projections");
     let (after_cur, after_dur, _, records_total) = repl.projection_stats();
     assert_eq!(after_dur, after_cur);
@@ -1296,7 +1291,6 @@ fn outbox_backed_projection_amortizes_syncs_and_recovers_cleanly() {
         records_total >= 20,
         "expected projection_records_total >= 20, got {records_total}"
     );
-
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
     assert_eq!(logical_records(&reopened).len(), 20);
@@ -1327,13 +1321,11 @@ fn async_projection_worker_io_failure_latches_and_recovers_in_order() {
     let saved = directory.path().join("saved.spool");
     std::fs::rename(&spool, &saved).expect("retain original spool");
     std::fs::create_dir(&spool).expect("make spool append fail");
-
     let _ = primary.execute_query("INSERT INTO async_rows (id) VALUES (1)");
     let sync_err = repl
         .sync_durable_projections()
         .expect_err("background projection I/O failure must surface");
     assert!(!sync_err.to_string().is_empty());
-
     std::fs::remove_dir(&spool).expect("remove injected failure");
     std::fs::rename(&saved, &spool).expect("restore original spool");
     primary
@@ -1368,7 +1360,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
     primary
         .execute_query("CREATE KV kv_b48")
         .expect("create kv catalog");
-
     for i in 0..10usize {
         primary
             .execute_query(&format!("KV PUT kv_b48.k{i} = 'seed-{i}' EXPIRE 600s"))
@@ -1391,7 +1382,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
     primary
         .execute_query("KV CAS kv_b48.guard EXPECT 'keep-me' SET 'swapped'")
         .expect("kv cas");
-
     primary
         .execute_query("SET CONFIG durability.mode = 'strict'")
         .expect("set strict");
@@ -1407,7 +1397,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
             .get("value"),
         Some(&Value::text("strict-ok"))
     );
-
     let mut outbox_rows = 0usize;
     if let Some(manager) = primary.db().store().get_collection("red.config") {
         let _ = manager.try_for_each_entity(
@@ -1428,7 +1417,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
         outbox_rows <= 2,
         "already-published KV outbox rows must be retired atomically, found {outbox_rows}"
     );
-
     primary.flush().expect("flush projections");
     let records = logical_records(&primary);
     let tx_count = records
@@ -1448,7 +1436,6 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
         tx_count >= 40,
         "expected >= 40 compact KV replacement Transaction records, got {tx_count}"
     );
-
     let head_before_drop = primary.primary_logical_head_lsn();
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
@@ -1575,7 +1562,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
             }
         }
     }
-
     for (lease_mode, is_volatile, preseed_groups) in [
         ("DURABLE", false, false),
         ("VOLATILE", true, false),
@@ -1607,7 +1593,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         let mut replica_cfg = ReplicationConfig::replica(endpoint).with_term(1);
         replica_cfg.poll_interval_ms = 20;
         let replica_opts = replica_base_opts.clone().with_replication(replica_cfg);
-
         let p_seed = primary.clone();
         let seed_lsn = tokio::task::spawn_blocking(move || {
             p_seed
@@ -1640,7 +1625,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         .await
         .expect("join open replica");
         wait_replica_lsn(&replica, seed_lsn, &format!("{lease_mode}:seed")).await;
-
         let p_ops = primary.clone();
         let (mid_p0, mid_p1, after_ack_lsn) = tokio::task::spawn_blocking(move || {
             if !preseed_groups {
@@ -1697,7 +1681,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
                 .and_then(|v| v.as_text())
                 .expect("p1 id")
                 .to_string();
-
             let lsn_before_ack = p_ops.primary_logical_head_lsn();
             p_ops
                 .execute_query(&format!("QUEUE ACK events GROUP grp '{mid_p1}'"))
@@ -1707,7 +1690,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
                 lsn_after_ack > lsn_before_ack,
                 "{lease_mode}: FANOUT out-of-order ACK must advance primary logical head"
             );
-
             p_ops
                 .execute_query("INSERT INTO beacon (id) VALUES (2)")
                 .expect("witness write");
@@ -1717,7 +1699,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         .expect("join primary ops");
 
         wait_replica_lsn(&replica, after_ack_lsn, &format!("{lease_mode}:after_ack")).await;
-
         let r_check = replica.clone();
         let mid_p0_chk = mid_p0.clone();
         let mid_p1_chk = mid_p1.clone();
@@ -1757,7 +1738,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         })
         .await
         .expect("join primary flush");
-
         service.abort();
         drop(replica);
         drop(primary);
@@ -1805,7 +1785,6 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
         })
         .await
         .expect("join cold reopen parity check");
-
         let p_path2 = primary_path.clone();
         let r_path2 = replica_path.clone();
         let primary2 = tokio::task::spawn_blocking(move || {
@@ -1984,7 +1963,6 @@ async fn a_large_row_reaches_the_replica_and_one_that_cannot_be_sent_is_refused(
     .await
     .expect("join insert")
     .expect("insert a small row after it");
-
     for sql in [
         "INSERT INTO files (id, body) VALUES (3, $1)",
         "UPDATE files SET body = $1 WHERE id = 2",
@@ -2114,7 +2092,6 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
             lsn_before_txn,
             "{lease_mode}: rejected FANOUT txn ops must not advance primary logical head"
         );
-
         let mut leaked_rows = 0usize;
         if let Some(manager) = primary.db().store().get_collection("red.queue.meta") {
             let _ = manager.try_for_each_entity(
@@ -2136,7 +2113,6 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
             leaked_rows, 0,
             "{lease_mode}: rejected FANOUT ACK/SEEK must leave zero queue_acked_lc/watermark rows"
         );
-
         primary.flush().expect("flush");
         drop(primary);
         let reopened = RedDBRuntime::with_options(

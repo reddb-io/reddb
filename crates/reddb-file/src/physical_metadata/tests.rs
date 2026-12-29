@@ -191,7 +191,6 @@ fn physical_metadata_document_root_envelope_round_trips() {
     );
     assert_eq!(decoded.snapshots_json.len(), 1);
     assert_eq!(decoded, document);
-
     let whole: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(
         encode_physical_metadata_document_root_json(&document, true).unwrap(),
@@ -525,7 +524,6 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
         decode_physical_collection_contract_json(&json).expect("decode ai policy"),
         contract
     );
-
     let bare = PhysicalCollectionContract {
         graph_contract: None,
         ai_policy: Some(PhysicalAiPolicy {

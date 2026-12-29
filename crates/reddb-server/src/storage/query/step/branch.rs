@@ -391,13 +391,11 @@ impl Step for RepeatStep {
 
     fn process_traverser(&self, mut traverser: Traverser) -> StepResult {
         traverser.init_loop(&self.loop_name);
-
         if let Some(times) = self.times {
             if traverser.loop_count(&self.loop_name) >= times {
                 return StepResult::emit_one(traverser);
             }
         }
-
         traverser.incr_loop(&self.loop_name);
         StepResult::emit_one(traverser)
     }

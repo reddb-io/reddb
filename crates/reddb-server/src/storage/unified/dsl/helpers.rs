@@ -22,7 +22,6 @@ pub fn get_entity_field(entity: &UnifiedEntity, field: &str) -> Option<Value> {
         "updated_at" => return Some(Value::Integer(entity.updated_at as i64)),
         _ => {}
     }
-
     match &entity.data {
         EntityData::Node(node) => node.get(field).cloned(),
         EntityData::Edge(edge) => edge.get(field).cloned(),
@@ -107,7 +106,6 @@ pub fn calculate_entity_similarity(
     slot: &Option<String>,
 ) -> f32 {
     let mut best_similarity = 0.0f32;
-
     for emb in entity.embeddings() {
         if let Some(ref slot_name) = slot {
             if &emb.name != slot_name {
@@ -117,7 +115,6 @@ pub fn calculate_entity_similarity(
         let sim = cosine_similarity(query, &emb.vector);
         best_similarity = best_similarity.max(sim);
     }
-
     if let EntityData::Vector(ref vec_data) = entity.data {
         let sim = cosine_similarity(query, &vec_data.dense);
         best_similarity = best_similarity.max(sim);
@@ -205,7 +202,6 @@ pub fn is_similar_word(word: &str, term: &str) -> bool {
 
 pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
     let mut parts = Vec::new();
-
     match &entity.kind {
         EntityKind::GraphNode(ref node) => {
             parts.push(node.label.clone());
@@ -228,7 +224,6 @@ pub fn extract_searchable_text(entity: &UnifiedEntity) -> String {
             parts.push(queue.clone());
         }
     }
-
     match &entity.data {
         EntityData::Node(node) => {
             for (k, v) in &node.properties {

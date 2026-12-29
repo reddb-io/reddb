@@ -150,7 +150,6 @@ impl CronSchedule {
         if end_ms <= start_ms || !self.possible_date {
             return Ok(None);
         }
-
         let mut segment_start = start;
         for transition in self.zone.following(start) {
             let boundary = transition.timestamp();

@@ -9,34 +9,23 @@ use reddb_types::Value;
 thread_local! {
     static VISITOR_INSERT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static BYPASS_RESULT_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-
     static CURRENT_CONN_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-
     static CURRENT_AUTH_IDENTITY: std::cell::RefCell<Option<(String, crate::auth::Role)>> =
         const { std::cell::RefCell::new(None) };
-
     static CURRENT_AUTH_PRINCIPAL: std::cell::RefCell<Option<crate::auth::UserId>> =
         const { std::cell::RefCell::new(None) };
-
     static CURRENT_SNAPSHOT: std::cell::RefCell<Option<SnapshotContext>> =
         const { std::cell::RefCell::new(None) };
-
     static HAS_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-
     static CURRENT_TENANT_ID: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
-
     static CURRENT_CONFIG_RESOLVER: std::cell::RefCell<Option<ConfigResolver>> =
         const { std::cell::RefCell::new(None) };
-
     static CURRENT_SECRET_RESOLVER: std::cell::RefCell<Option<SecretResolver>> =
         const { std::cell::RefCell::new(None) };
-
     static CURRENT_KV_RESOLVER: std::cell::RefCell<Option<KvResolver>> =
         const { std::cell::RefCell::new(None) };
-
     static SESSION_READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-
     static SQL_INSERT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -177,7 +166,6 @@ pub fn clear_current_auth_identity() {
 
 thread_local! {
     static ANONYMOUS_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-
     static REQUEST_PEER: std::cell::Cell<RequestPeer> =
         const { std::cell::Cell::new(RequestPeer::Inherit) };
 }
@@ -847,7 +835,6 @@ mod tests {
     #[test]
     fn config_snapshot_does_not_copy_superseded_values() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
-
         let observe = |payload_bytes| {
             let values: Vec<_> = (1..=64)
                 .rev()
@@ -1035,7 +1022,6 @@ mod tests {
 
 fn latest_config_snapshot(db: &RedDB) -> RedDBResult<HashMap<String, Value>> {
     let mut latest: HashMap<String, (u64, Arc<Value>)> = HashMap::new();
-
     if let Some(manager) = db.store().get_collection("red.config") {
         super::function_budget::try_scan(
             |visit| manager.try_for_each_entity(usize::MAX, visit),

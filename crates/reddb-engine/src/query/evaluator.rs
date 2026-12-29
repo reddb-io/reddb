@@ -337,7 +337,6 @@ fn eval_binary(
         }
         return Ok(Value::Null);
     }
-
     if matches!(
         op,
         BinOp::Eq
@@ -365,7 +364,6 @@ fn eval_binary(
     if let Some(result) = whole_number_arith(op, &l, &r) {
         return result;
     }
-
     if op == BinOp::Concat {
         prepare_concat_operand(&mut l);
         prepare_concat_operand(&mut r);
@@ -980,7 +978,6 @@ fn eval_function(
         return result.map_err(EvalError::InvalidRoundingArgument);
     }
     let arg_types: Vec<DataType> = arg_values.iter().map(|v| v.data_type()).collect();
-
     if arg_values.iter().any(Value::is_null)
         && FUNCTION_CATALOG
             .iter()
@@ -1000,7 +997,6 @@ fn eval_function(
                 args: arg_types.clone(),
             }
         })?;
-
     let mut coerced: Vec<Value> = Vec::with_capacity(arg_values.len());
     for (idx, value) in arg_values.into_iter().enumerate() {
         let src = arg_types[idx];
@@ -1011,7 +1007,6 @@ fn eval_function(
             _ => coerced.push(value),
         }
     }
-
     if !entry.variadic && coerced.iter().any(|v| v.is_null()) {
         return Ok(Value::Null);
     }

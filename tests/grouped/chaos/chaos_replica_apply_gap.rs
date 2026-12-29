@@ -21,7 +21,6 @@ fn replica_applier_returns_gap_when_record_skips_lsn() {
     let path = temp_path("apply-gap");
     let db = RedDB::open(&path).unwrap();
     let applier = LogicalChangeApplier::new(0);
-
     assert_eq!(
         applier
             .apply(&db, &record(1, b"a"), ApplyMode::Replica)
@@ -29,7 +28,6 @@ fn replica_applier_returns_gap_when_record_skips_lsn() {
         ApplyOutcome::Applied,
     );
     assert_eq!(applier.last_applied_lsn(), 1);
-
     let err = applier
         .apply(&db, &record(5, b"e"), ApplyMode::Replica)
         .expect_err("gap must fail closed");
@@ -40,7 +38,6 @@ fn replica_applier_returns_gap_when_record_skips_lsn() {
         }
         other => panic!("expected Gap, got {other:?}"),
     }
-
     assert_eq!(
         applier.last_applied_lsn(),
         1,

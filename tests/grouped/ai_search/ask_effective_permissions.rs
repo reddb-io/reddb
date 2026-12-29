@@ -400,7 +400,6 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
     for forbidden in ["A_PREVIOUS", "B_CURRENT", "C_CURRENT", "audit_archive"] {
         assert!(calls[start..].iter().all(|body| !body.contains(forbidden)));
     }
-
     exec(&rt, "DROP POLICY own_reports ON reports");
     let start = stub.chat_bodies().len();
     let (status, empty) = post(

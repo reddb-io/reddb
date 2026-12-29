@@ -177,17 +177,14 @@ fn concurrent_versioned_document_patch_conflicts_on_second_commit() {
     vcs(&rt).set_versioned("vdoc_wc", true).unwrap();
     let rid = insert_doc(&rt, "vdoc_wc", 1);
     commit(&rt, 60003, "seed");
-
     set_current_connection_id(60004);
     rt.execute_query("BEGIN").expect("T1 begin");
     set_current_connection_id(60005);
     rt.execute_query("BEGIN").expect("T2 begin");
-
     set_current_connection_id(60004);
     patch_doc_a(&rt, "vdoc_wc", rid, 2);
     set_current_connection_id(60005);
     patch_doc_a(&rt, "vdoc_wc", rid, 3);
-
     set_current_connection_id(60004);
     rt.execute_query("COMMIT").expect("T1 commit");
     set_current_connection_id(60005);
@@ -195,7 +192,6 @@ fn concurrent_versioned_document_patch_conflicts_on_second_commit() {
         .execute_query("COMMIT")
         .expect_err("T2 commit must conflict");
     assert_conflict(&err);
-
     set_current_connection_id(60006);
     assert_eq!(
         live_a(&rt, "vdoc_wc", rid),

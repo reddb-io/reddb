@@ -156,7 +156,6 @@ fn bare_filter_and_projection_resolve_through_the_body() {
     insert(&rt, "docs", r#"{"name":"alice","score":30}"#);
     insert(&rt, "docs", r#"{"name":"bob","score":10}"#);
     insert(&rt, "docs", r#"{"name":"carol","score":50}"#);
-
     assert_eq!(
         texts(&rt, "SELECT name FROM docs WHERE score = 30", "name"),
         vec!["alice"],
@@ -165,14 +164,12 @@ fn bare_filter_and_projection_resolve_through_the_body() {
         texts(&rt, "SELECT name FROM docs WHERE score = 999", "name").is_empty(),
         "a non-matching predicate returns nothing"
     );
-
     let rows = rt
         .execute_query("SELECT name, score FROM docs WHERE name = 'carol'")
         .expect("project");
     assert_eq!(rows.result.records.len(), 1);
     assert_eq!(as_text(rows.result.records[0].get("name")), "carol");
     assert_eq!(as_int(rows.result.records[0].get("score")), 50);
-
     let star = rt
         .execute_query("SELECT * FROM docs WHERE name = 'alice'")
         .expect("star");
@@ -198,7 +195,6 @@ fn range_and_order_by_route_through_the_ordered_index() {
         rt.index_store_ref().sorted.has_index("docs", "score"),
         "the ordered index is registered on the document field"
     );
-
     assert_eq!(
         texts(
             &rt,
@@ -219,7 +215,6 @@ fn range_and_order_by_route_through_the_ordered_index() {
         texts(&rt, "SELECT name FROM docs ORDER BY score DESC", "name"),
         vec!["carol", "alice", "dave", "bob"],
     );
-
     assert!(
         !stored_columns(&rt, "docs").contains("score"),
         "indexed field must still live only in the body"
@@ -236,12 +231,10 @@ fn update_keeps_single_source_and_refreshes_index() {
 
     rt.execute_query("UPDATE docs SET score = 80 WHERE name = 'alice'")
         .expect("update");
-
     assert!(
         !stored_columns(&rt, "docs").contains("score"),
         "update must not re-materialise the promoted column"
     );
-
     assert_eq!(
         texts(
             &rt,
@@ -254,7 +247,6 @@ fn update_keeps_single_source_and_refreshes_index() {
         texts(&rt, "SELECT name FROM docs WHERE score = 30", "name").is_empty(),
         "the stale index key must be removed on update"
     );
-
     let rows = rt
         .execute_query("SELECT score FROM docs WHERE name = 'alice'")
         .expect("read");
@@ -295,7 +287,6 @@ fn versioned_document_as_of_projects_the_historical_body() {
     rt.execute_query("UPDATE vdocs SET score = 2 WHERE name = 'alice'")
         .expect("update");
     let _p2 = commit(&rt, conn, "p2");
-
     let live = rt
         .execute_query("SELECT score FROM vdocs WHERE name = 'alice'")
         .expect("live");
@@ -304,7 +295,6 @@ fn versioned_document_as_of_projects_the_historical_body() {
         2,
         "live is newest"
     );
-
     let historical = rt
         .execute_query(&format!(
             "SELECT score FROM vdocs AS OF COMMIT '{p1}' WHERE name = 'alice'"
@@ -320,7 +310,6 @@ fn versioned_document_as_of_projects_the_historical_body() {
         1,
         "AS OF P1 must project the historical body value"
     );
-
     assert!(
         !stored_columns(&rt, "vdocs").contains("score"),
         "versioned writes must not materialise promoted columns"

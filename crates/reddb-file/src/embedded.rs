@@ -1478,7 +1478,6 @@ fn compact_snapshot_file(
     }) {
         open = mirror_superblock_to_existing_snapshot(file, path, &open, None)?;
     }
-
     let aligned_snap = align_up(snapshot.len() as u64, SNAPSHOT_ALIGNMENT)?;
     let target_end = align_up(
         open.manifest
@@ -1577,7 +1576,6 @@ fn checkpoint_file_with_options(
     let manifest_bytes = encode_manifest(manifest);
     let manifest_checksum = trailer_checksum(&manifest_bytes);
     manifest.checksum = manifest_checksum;
-
     let snapshot_end = snapshot_offset + snapshot.len() as u64;
     if file.file_len()? < snapshot_end {
         file.set_len(snapshot_end)?;
@@ -1588,7 +1586,6 @@ fn checkpoint_file_with_options(
     crash_inject("snapshot_after_image_write");
     file.sync_data()?;
     crash_inject("snapshot_after_image_sync");
-
     let next_manifest_offset = inactive_manifest_offset(open.selected_superblock)?;
     write_at(file, next_manifest_offset, &manifest_bytes)?;
     crash_inject("snapshot_after_manifest_write");
@@ -1620,7 +1617,6 @@ fn checkpoint_file_with_options(
     write_at(file, superblock_offset(next_copy_index)?, &superblock_bytes)?;
     crash_inject("snapshot_after_superblock_write");
     file.sync_all()?;
-
     let retained_end = snapshot_end
         .max(open.manifest.snapshot_offset + open.manifest.snapshot_bytes)
         .max(open.manifest.wal_region_offset + wal_region_bytes);
@@ -1717,7 +1713,6 @@ fn append_file(
     debug_assert_eq!(encoded.len() as u64, encoded_len);
     let next_live_bytes = wal_scan.valid_bytes + encoded_len;
     let next_boundary = wal_boundary_after_live_bytes(&open, next_live_bytes)?;
-
     write_circular_wal_bytes(file, &open, &encoded)?;
     crash_inject("wal_after_frame_write");
     file.sync_data()?;

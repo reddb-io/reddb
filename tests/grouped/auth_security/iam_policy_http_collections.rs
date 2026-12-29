@@ -227,7 +227,6 @@ fn assert_public_policy_deny(body: &str, action: &str, collection: &str) -> Valu
 fn no_policy_installed_legacy_behavior_preserved() {
     let h = spawn("legacy");
     create_collection(&h.addr, &h.token, "legacy_coll");
-
     let (status, body) = http(
         &h.addr,
         "GET",
@@ -243,7 +242,6 @@ fn allow_policy_grants_scan_and_metadata() {
     let h = spawn("allow_read");
     create_collection(&h.addr, &h.token, "orders");
     install_collection_policy(&h.store, "p_read_orders", "allow", &["select"], "orders");
-
     let (status, body) = http(
         &h.addr,
         "GET",
@@ -252,7 +250,6 @@ fn allow_policy_grants_scan_and_metadata() {
         None,
     );
     assert_eq!(status, 200, "scan allowed; body={body}");
-
     let (status, body) = http(
         &h.addr,
         "GET",
@@ -320,7 +317,6 @@ fn unknown_token_returns_401_when_iam_active() {
     let h = spawn("unknown_token");
     create_collection(&h.addr, &h.token, "orders2");
     install_collection_policy(&h.store, "p_orders2_read", "allow", &["select"], "orders2");
-
     let (status, _) = http(
         &h.addr,
         "GET",

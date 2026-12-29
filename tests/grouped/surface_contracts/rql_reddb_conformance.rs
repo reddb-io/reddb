@@ -64,13 +64,11 @@ impl DB for EngineDb {
         if result.statement_type != "select" {
             return Ok(DBOutput::StatementComplete(result.affected_rows));
         }
-
         let present: Vec<&str> = KEEP
             .iter()
             .copied()
             .filter(|k| result.result.columns.iter().any(|c| c == k))
             .collect();
-
         if present.is_empty() {
             return Ok(DBOutput::StatementComplete(
                 result.result.records.len() as u64

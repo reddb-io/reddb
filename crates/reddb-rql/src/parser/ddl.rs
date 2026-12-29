@@ -221,7 +221,6 @@ impl<'a> Parser<'a> {
     ) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-
         if self.check(&Token::Document) {
             return Err(ParseError::document_create_table(self.position()));
         }
@@ -254,7 +253,6 @@ impl<'a> Parser<'a> {
         let mut description = None;
         let mut durability: Option<String> = None;
         let mut schema_mode: Option<reddb_types::catalog::SchemaMode> = None;
-
         if as_select.is_none() {
             if self.consume_ident_ci("FLEXIBLE")? {
                 self.assign_schema_mode(
@@ -375,7 +373,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         let partition_by = if self.consume(&Token::Partition)? {
             self.expect(Token::By)?;
             let kind = if self.consume(&Token::Range)? {
@@ -398,7 +395,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         loop {
             if !append_only && self.consume_ident_ci("APPEND")? {
                 if !self.consume_ident_ci("ONLY")? {
@@ -1344,7 +1340,6 @@ impl<'a> Parser<'a> {
             }
             self.expect(Token::RParen)?;
         }
-
         let mut target_queue = None;
         let mut redact_fields = Vec::new();
         let mut where_filter = None;
@@ -1367,7 +1362,6 @@ impl<'a> Parser<'a> {
             }
         }
         let target_queue = target_queue.unwrap_or_else(|| format!("{source}_events"));
-
         let all_tenants = if self.consume(&Token::On)? {
             self.expect(Token::All)?;
             if !self.consume_ident_ci("TENANTS")? {
@@ -1381,7 +1375,6 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-
         if self.consume_ident_ci("REQUIRES")? {
             self.consume_ident_ci("CAPABILITY")?;
             self.advance()?;
@@ -1449,7 +1442,6 @@ impl<'a> Parser<'a> {
             decimal_precision: sql_type.decimal_precision(),
             masking: None,
         };
-
         let mut explicit_not_null = false;
         let mut explicit_null = false;
         loop {
@@ -1564,7 +1556,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         let is_serial = matches!(
             sql_type.base_name().as_str(),
             "SMALLSERIAL" | "SERIAL2" | "SERIAL" | "SERIAL4" | "BIGSERIAL" | "SERIAL8"
@@ -2517,7 +2508,6 @@ mod tests {
         assert_eq!(moderate.degraded_mode, ModerateDegradedMode::Open);
         assert_eq!(moderate.reject_action, ModerateRejectAction::Redact);
         assert!(moderate.hard_delete_on_reject);
-
         for (sql, needle) in [
             (
                 "t (id INT, body TEXT) WITH (MODERATE (fields = ('body'), provider = 'o', model = 'm', bogus = 1))",
@@ -2576,7 +2566,6 @@ mod tests {
                 .expect_err("ai policy error");
             assert!(format!("{err}").contains(needle), "got: {err}");
         }
-
         let QueryExpr::CreateTable(table) = parser(
             "t (id INT, photo TEXT) WITH (VISION (image_field = 'photo', \
                output_kinds = ('caption'), provider = 'o', model = 'm'))",
@@ -2614,7 +2603,6 @@ mod tests {
         assert_eq!(moderate.degraded_mode, ModerateDegradedMode::Open);
         assert_eq!(moderate.reject_action, ModerateRejectAction::Reject);
         assert!(!moderate.hard_delete_on_reject);
-
         let QueryExpr::CreateTable(plain) = parser("plain (id INT)")
             .parse_create_table_body()
             .expect("create table body")
@@ -2633,7 +2621,6 @@ mod tests {
             err.to_string().contains("EMBED policy requires provider"),
             "{err}"
         );
-
         let err = parser(
             "t (id INT) WITH (VISION (image_field = 'p', outputs = ('caption'), provider = 'openai', model = 'm', bogus = 1))",
         )
@@ -2643,7 +2630,6 @@ mod tests {
             err.to_string().contains("unsupported VISION policy option"),
             "{err}"
         );
-
         let err = parser(
             "t (id INT) WITH (MODERATE (fields = ('body'), provider = 'openai', model = 'm', degraded = maybe))",
         )
@@ -2654,7 +2640,6 @@ mod tests {
                 .contains("unsupported MODERATE degraded mode"),
             "{err}"
         );
-
         let err = parser(
             "t (id INT) WITH (EMBED (fields = ('a'), provider = 'openai', model = 'm'), EMBED (fields = ('b'), provider = 'openai', model = 'm'))",
         )
@@ -2942,11 +2927,9 @@ mod tests {
         assert_eq!(table.columns[9].data_type, "TIMESTAMP WITH TIME ZONE(6)");
         assert!(table.columns[9].default_current_timestamp);
         assert!(table.columns[10].default_current_timestamp);
-
         assert!(crate::parser::parse("CREATE TABLE bad (a TEXT NOT NULL NULL)").is_err());
         assert!(crate::parser::parse("CREATE TABLE bad (a TEXT NULL NOT NULL)").is_err());
         assert!(crate::parser::parse("CREATE TABLE bad (id BIGSERIAL NULL)").is_err());
-
         let QueryExpr::CreateIndex(idx) = reddb_rql_parse(
             "CREATE INDEX posts_created_idx ON laravel_posts USING btree (created_at DESC NULLS LAST, id ASC)",
         ) else {
@@ -2958,7 +2941,6 @@ mod tests {
             "CREATE INDEX dup ON laravel_posts USING btree (id) USING hash"
         )
         .is_err());
-
         let QueryExpr::AlterTable(alter) = reddb_rql_parse(
             "ALTER TABLE laravel_posts ALTER COLUMN subtitle SET NOT NULL, ALTER bio DROP NOT NULL, ALTER COLUMN score SET DEFAULT -2.5, ALTER score DROP DEFAULT",
         ) else {
@@ -2981,7 +2963,6 @@ mod tests {
             &alter.operations[3],
             AlterOperation::DropColumnDefault { column } if column == "score"
         ));
-
         assert!(crate::parser::parse(
             "SELECT CAST(title AS VARCHAR(255)), score::double precision, published_at::timestamp(0) without time zone FROM laravel_posts"
         )
@@ -3043,7 +3024,6 @@ mod tests {
         assert_eq!(combined_trailing.schema_mode, Some(SchemaMode::Strict));
         assert!(combined_trailing.append_only);
         assert_eq!(combined_trailing.tenant_by.as_deref(), Some("org"));
-
         assert!(crate::parser::parse(
             "CREATE TABLE t (id INT) WITH (strict = true, flexible = true)"
         )
@@ -3054,7 +3034,6 @@ mod tests {
         assert!(
             crate::parser::parse("CREATE TABLE t (id INT) WITH (schema_mode = 'bogus')").is_err()
         );
-
         let QueryExpr::AlterTable(alter) = crate::parser::parse(
             "ALTER TABLE t SET FLEXIBLE = true, SET STRICT = true, SET FLEXIBLE = false, SET SCHEMA_MODE = 'dynamic', SET SCHEMA_MODE = semi_structured",
         )
@@ -3152,12 +3131,10 @@ mod tests {
                 suffix: 2,
             })
         );
-
         assert!(crate::parser::parse(
             "CREATE TABLE bad (email TEXT MASKED WITH EMAIL MASKED WITH HASH)"
         )
         .is_err());
-
         let QueryExpr::AlterTable(alter) = crate::parser::parse(
             "ALTER TABLE users \
              ALTER COLUMN email ADD MASKED WITH (FUNCTION = 'email()'), \

@@ -147,7 +147,6 @@ fn a_write_does_not_copy_a_masked_column() {
     );
     let copies = stored(&runtime, &["copies"]).join("\n");
     assert!(copies.contains(MASKED) && !copies.contains(RAW), "{copies}");
-
     ok(
         &runtime,
         ADMIN,
@@ -224,7 +223,6 @@ fn a_write_does_not_choose_rows_by_a_masked_column() {
         );
         assert_eq!(stored(&runtime, &tables), before, "{statement}");
     }
-
     for condition in [
         "people.email = 'alice@example.com'",
         "people.email = 'nobody'",
@@ -238,7 +236,6 @@ fn a_write_does_not_choose_rows_by_a_masked_column() {
             assert_eq!(stored(&runtime, &tables), before, "{statement}");
         }
     }
-
     let affected = |user: User, statement: &str| {
         as_user(user.0, user.1, || runtime.execute_query(statement))
             .unwrap_or_else(|error| panic!("{} {statement}: {error}", user.0))
@@ -712,7 +709,6 @@ fn a_view_does_not_show_a_masked_column() {
     };
     assert!(finds_view(ADMIN), "the view holds the word");
     assert!(!finds_view(READER) && !finds_view(WRITER));
-
     ok(
         &runtime,
         ADMIN,
@@ -725,7 +721,6 @@ fn a_view_does_not_show_a_masked_column() {
         "ALTER TABLE copies ALTER COLUMN note DROP MASKED",
     );
     ok(&runtime, READER, "SELECT * FROM v_copied");
-
     for statement in [
         "DROP TABLE people",
         "DROP DOCUMENT docs",
@@ -1065,7 +1060,6 @@ fn a_mask_on_a_virtual_column_holds() {
     ] {
         assert!(rows.contains(shown), "{shown}: {rows}");
     }
-
     for condition in [
         "low = 'id-alice@example.com'",
         "NOT (low <> 'id-alice@example.com')",
@@ -1089,7 +1083,6 @@ fn a_mask_on_a_virtual_column_holds() {
     let joined = "SELECT cards.size FROM cards JOIN names ON names.word = cards.low";
     assert!(ok(&runtime, ADMIN, joined).contains("size=2"));
     assert!(!ok(&runtime, WRITER, joined).contains("size=2"));
-
     for (name, columns) in [
         ("low", "n, low"),
         ("gone", "n, gone"),
@@ -1110,7 +1103,6 @@ fn a_mask_on_a_virtual_column_holds() {
             refused(&runtime, WRITER, &statement, "needs UNMASK");
         }
     }
-
     for statement in [
         "UPDATE cards SET note = low",
         "UPDATE cards SET note = 'x' WHERE low LIKE 'id-a%'",
@@ -1125,7 +1117,6 @@ fn a_mask_on_a_virtual_column_holds() {
         refused(&runtime, WRITER, statement, "needs UNMASK");
     }
     assert!(ok(&runtime, ADMIN, "SELECT low FROM copies").contains("kept"));
-
     for statement in [
         "INSERT INTO copies (n, low) VALUES (2, 'no card')",
         "CREATE POLICY carded ON copies USING (n IN (SELECT n FROM cards WHERE EXISTS (SELECT 1 FROM names WHERE names.word = cards.low)))",

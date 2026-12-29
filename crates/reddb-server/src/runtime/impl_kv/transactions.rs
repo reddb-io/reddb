@@ -91,7 +91,6 @@ impl KvAtomicOps<'_> {
             writes.push(write);
             return Ok(entry);
         }
-
         crate::storage::UnifiedStore::begin_deferred_store_wal_capture();
         let stored = self.runtime.store_vault_write(&mut write);
         let actions = crate::storage::UnifiedStore::take_deferred_store_wal_capture();
@@ -230,7 +229,6 @@ impl RedDBRuntime {
                 "serialization conflict: serializable vault transaction".into(),
             ));
         }
-
         crate::storage::UnifiedStore::begin_deferred_store_wal_capture();
         let result = (|| {
             for (index, mut write) in writes.into_iter().enumerate() {

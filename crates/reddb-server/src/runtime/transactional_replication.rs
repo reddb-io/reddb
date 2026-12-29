@@ -1136,7 +1136,6 @@ impl RedDBRuntime {
         self.capture_publication(&mut record);
         self.enqueue_staged_single_primary_record(cdc_lsn, record, row_action.into_iter().collect())
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_autocommit_primary_keyed_outbox_with_actions(
         &self,
@@ -1175,7 +1174,6 @@ impl RedDBRuntime {
             ownership_epoch: None,
         };
         self.capture_publication(&mut insert_record);
-
         let record = if let Some(previous) = replaced_id {
             let deletion = ChangeRecord {
                 term,
@@ -1397,7 +1395,6 @@ impl RedDBRuntime {
         }
         let last_cdc_lsn = *cdc_lsns.last().expect("non-empty batch");
         self.invalidate_result_cache_for_table(collection);
-
         let mut pub_probe = ChangeRecord {
             term,
             lsn: 0,
@@ -3069,7 +3066,6 @@ mod receipt_tests {
             written.unwrap();
             assert_eq!(primary.current_logical_lsn(), base, "published too early");
             assert_eq!(wait_for, base + 2, "a replica must have the own record");
-
             let crashed = directory.path().join("crashed");
             b406_copy(&files, &crashed);
             let restarted = b406_open_primary(&crashed.join("fence.rdb"));
@@ -3736,7 +3732,6 @@ mod receipt_tests {
         let decoded_rec = ChangeRecord::decode(&decoded[0].bytes).expect("decode RCB1 record");
         assert_eq!(decoded_rec.lsn, 42);
         assert_eq!(decoded_rec.entity_bytes, rec.entity_bytes);
-
         let legacy_json_bytes = rec.encode();
         let legacy_json =
             crate::serde_json::to_string(&vec![
@@ -3782,7 +3777,6 @@ mod receipt_tests {
             });
             count
         };
-
         {
             let rt = open();
             rt.execute_query("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
@@ -3793,7 +3787,6 @@ mod receipt_tests {
             }
             assert!(outbox_count(&rt) >= 1);
         }
-
         {
             let rt = open();
             assert!(
@@ -3842,7 +3835,6 @@ mod receipt_tests {
             "expected <= 1 .rdb WAL fsync per Primary single-row INSERT (got {delta} fsyncs for {rows} inserts)"
         );
         assert!(rt.primary_logical_head_lsn() >= 1 + rows as u64);
-
         drop(store);
         drop(rt);
         let reopened = RedDBRuntime::with_options(
@@ -3922,14 +3914,12 @@ mod receipt_tests {
             assert_eq!(decoded.lsn, *lsn);
             assert_eq!(decoded.collection, "accounts");
         }
-
         let lsn_before_dup = primary.current_logical_lsn();
         let dup_err = rt.execute_query(
             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (200, 't-00', 1, 'ok'), (2, 't-02', 2, 'dup')",
         );
         assert!(dup_err.is_err(), "duplicate PK batch must fail");
         assert_eq!(primary.current_logical_lsn(), lsn_before_dup);
-
         drop(store);
         drop(rt);
         let reopened = RedDBRuntime::with_options(
@@ -3988,7 +3978,6 @@ mod receipt_tests {
                 "prune gate must release on drop"
             );
         }
-
         let stop_ack = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_ack_bg = std::sync::Arc::clone(&stop_ack);
         let primary_ack = std::sync::Arc::clone(&primary);
@@ -4504,7 +4493,6 @@ mod receipt_tests {
                 &[],
                 "seed replica",
             );
-
             primary.execute_query("BEGIN").unwrap();
             primary
                 .execute_query("KV INCR sample.counter BY 3")
@@ -4543,7 +4531,6 @@ mod receipt_tests {
                 &[],
                 "after single tx incr replica",
             );
-
             primary.execute_query("BEGIN").unwrap();
             primary
                 .execute_query("KV INCR sample.counter BY 3")
@@ -4594,7 +4581,6 @@ mod receipt_tests {
                 "after double tx incr replica post-checkpoint",
             );
         }
-
         let primary_cold = b91_open_primary(&primary_path);
         let replica_cold = b91_open_replica(&replica_path);
         b91_assert_kv_state_parity(
@@ -4628,7 +4614,6 @@ mod receipt_tests {
             primary.execute_query("KV PUT sample.b = 100").unwrap();
             primary.execute_query("KV PUT sample.c = 'orig'").unwrap();
             let (mut cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
-
             primary.execute_query("BEGIN").unwrap();
             primary.execute_query("KV PUT sample.a = 'v2'").unwrap();
             primary.execute_query("KV DECR sample.b BY 25").unwrap();
@@ -4657,7 +4642,6 @@ mod receipt_tests {
             replica.checkpoint().unwrap();
             cursor
         };
-
         {
             let primary = b91_open_primary(&primary_path);
             let replica = b91_open_replica(&replica_path);
@@ -4731,7 +4715,6 @@ mod receipt_tests {
                 .execute_query("KV PUT sample.item = 'init'")
                 .unwrap();
             let (mut cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
-
             primary.execute_query("BEGIN").unwrap();
             primary
                 .execute_query("KV PUT sample.item = 'keep'")
@@ -4758,7 +4741,6 @@ mod receipt_tests {
                 &[],
                 "savepoint sp1 replica",
             );
-
             primary.execute_query("BEGIN").unwrap();
             primary.execute_query("SAVEPOINT sp2").unwrap();
             primary
@@ -4778,7 +4760,6 @@ mod receipt_tests {
                 &[],
                 "savepoint sp2 replica",
             );
-
             let head_before_rb = primary.primary_replication().unwrap().current_logical_lsn();
             primary.execute_query("BEGIN").unwrap();
             primary
@@ -4805,7 +4786,6 @@ mod receipt_tests {
                 &[],
                 "after full rollback replica",
             );
-
             primary.execute_query("CREATE KV vkv").unwrap();
             primary
                 .execute_query("ALTER TABLE vkv SET VERSIONED = true")
@@ -4834,7 +4814,6 @@ mod receipt_tests {
                     .all(|r| r.operation != ChangeOperation::Delete),
                 "VERSIONED = true KV overwrite must NOT emit predecessor Delete records"
             );
-
             let head_before_vdel = primary.primary_replication().unwrap().current_logical_lsn();
             primary.execute_query("KV DELETE vkv.vk").unwrap();
             assert_eq!(
@@ -4849,7 +4828,6 @@ mod receipt_tests {
                 None | Some(reddb_types::Value::Null)
             ));
         }
-
         let primary_cold = b91_open_primary(&primary_path);
         let replica_cold = b91_open_replica(&replica_path);
         b91_assert_kv_state_parity(
@@ -4915,7 +4893,6 @@ mod receipt_tests {
                 })
                 .expect("KV DELETE must return causal commit bookmark");
             assert_eq!(bookmark_lsn, head_after);
-
             primary.execute_query("KV PUT sample.w1 = 'one'").unwrap();
             primary.execute_query("KV PUT sample.w2 = 'two'").unwrap();
             let (_, applied) = b91_apply_spool_to_replica(&primary, &replica, cursor);
@@ -4953,7 +4930,6 @@ mod receipt_tests {
                 "replica post-checkpoint after delete",
             );
         }
-
         let primary_cold = b91_open_primary(&primary_path);
         let replica_cold = b91_open_replica(&replica_path);
         let expected = [
@@ -4998,7 +4974,6 @@ mod receipt_tests {
                 .execute_query("KV PUT sample.t3 = 'v3' TAGS [other]")
                 .unwrap();
             let (cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
-
             let head_before = primary.primary_replication().unwrap().current_logical_lsn();
             primary
                 .db()
@@ -5023,7 +4998,6 @@ mod receipt_tests {
                 &[],
                 "primary restored after failed KV DELETE",
             );
-
             primary
                 .db()
                 .store()
@@ -5050,7 +5024,6 @@ mod receipt_tests {
                 &[],
                 "primary restored after failed INVALIDATE TAGS",
             );
-
             primary
                 .execute_query("INVALIDATE TAGS [grp] FROM sample")
                 .unwrap();
@@ -5092,7 +5065,6 @@ mod receipt_tests {
             primary.checkpoint().unwrap();
             replica.checkpoint().unwrap();
         }
-
         let primary_cold = b91_open_primary(&primary_path);
         let replica_cold = b91_open_replica(&replica_path);
         b91_assert_kv_state_parity(

@@ -206,7 +206,6 @@ impl ColumnCollector {
             Some(v) => {
                 let hash = Self::hash_value(v);
                 self.distinct.insert(hash);
-
                 if let Some(f) = v.as_f64() {
                     self.min_value = Some(match self.min_value {
                         Some(min) => min.min(f),
@@ -316,10 +315,8 @@ mod tests {
         let stats = ColumnStats::new("age".to_string())
             .with_ndv(100)
             .with_range(0.0, 100.0);
-
         let sel = stats.range_selectivity(Some(0.0), Some(50.0));
         assert!((sel - 0.5).abs() < 0.001);
-
         let sel = stats.range_selectivity(Some(25.0), Some(50.0));
         assert!((sel - 0.25).abs() < 0.001);
     }
@@ -350,7 +347,6 @@ mod tests {
     fn test_stats_collector() {
         let mut collector = StatsCollector::new();
         collector.add_column("value");
-
         for i in 0..100 {
             collector.observe_row(100);
             if i % 10 == 0 {
@@ -390,14 +386,12 @@ mod tests {
     fn test_observed_value_hashing() {
         let mut collector = StatsCollector::new();
         collector.add_column("mixed");
-
         collector.observe_value("mixed", Some(&ObservedValue::Int(42)));
         collector.observe_value("mixed", Some(&ObservedValue::String("42".to_string())));
         collector.observe_value("mixed", Some(&ObservedValue::Float(42.0)));
 
         let stats = collector.build("test".to_string());
         let col = stats.get_column("mixed").unwrap();
-
         assert_eq!(col.ndv, 3);
     }
 }

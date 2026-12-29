@@ -58,7 +58,6 @@ fn restore_fails_closed_on_missing_middle_segment() {
         prev = m.sha256.clone();
         metas.push(m);
     }
-
     let seg2_path = std::path::Path::new(&metas[1].key);
     let seg2_sidecar = wal_segment_manifest_key(&metas[1].key);
     let _ = std::fs::remove_file(seg2_path);

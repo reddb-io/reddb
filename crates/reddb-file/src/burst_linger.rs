@@ -100,7 +100,6 @@ impl BurstLingerPredictor {
         let burst_until = self.active_burst_until_ns.load(Ordering::Relaxed);
         let burst_active = burst_until != 0 && now_ns <= burst_until;
         let writers_fp = self.ewma_writers_x256.load(Ordering::Relaxed);
-
         if pending_statements <= 1 && (!burst_active || writers_fp <= BURST_WRITER_THRESHOLD_FP) {
             return LingerDecision::immediate();
         }
@@ -242,7 +241,6 @@ mod tests {
         let decision = predictor.decide(now, 1, 256, 128, 1024 * 1024, Duration::from_micros(200));
         assert_eq!(decision.max_linger, Duration::ZERO);
         assert_eq!(decision.target_statements, 1);
-
         for i in 0..8 {
             let t = now + Duration::from_micros(400 * (i + 1));
             predictor.record_flush(1, 0, Duration::from_micros(350), t);
@@ -270,7 +268,6 @@ mod tests {
         assert!(d_nvme.target_statements >= 4);
         assert_eq!(d_nvme.target_bytes, DEFAULT_SECTOR_TARGET_BYTES);
         assert_eq!(d_nvme.max_linger, Duration::ZERO);
-
         let slow = BurstLingerPredictor::new();
         slow.record_flush(1, 7, Duration::from_micros(1_200), start);
         let d1 = slow.decide(
@@ -284,7 +281,6 @@ mod tests {
         assert!(d1.target_statements >= 4);
         assert_eq!(d1.target_bytes, DEFAULT_SECTOR_TARGET_BYTES);
         assert_eq!(d1.max_linger, Duration::from_micros(400));
-
         let d_sector = slow.decide(
             start + Duration::from_micros(60),
             2,
@@ -294,7 +290,6 @@ mod tests {
             Duration::from_micros(1_000),
         );
         assert_eq!(d_sector.max_linger, Duration::ZERO);
-
         let d_stmts = slow.decide(
             start + Duration::from_micros(60),
             d1.target_statements,
@@ -311,7 +306,6 @@ mod tests {
         let predictor = BurstLingerPredictor::new();
         let t0 = Instant::now();
         predictor.record_flush(8, 0, Duration::from_micros(1_500), t0);
-
         let during_burst = predictor.decide(
             t0 + Duration::from_micros(100),
             1,
@@ -321,7 +315,6 @@ mod tests {
             Duration::from_micros(1_000),
         );
         assert!(during_burst.max_linger > Duration::ZERO);
-
         let after_idle = predictor.decide(
             t0 + Duration::from_millis(20),
             1,
@@ -331,7 +324,6 @@ mod tests {
             Duration::from_micros(1_000),
         );
         assert_eq!(after_idle.max_linger, Duration::ZERO);
-
         predictor.record_flush(8, 0, Duration::from_micros(1_500), t0);
         let mut t = t0;
         for _ in 0..4 {
@@ -357,7 +349,6 @@ mod tests {
             Duration::from_micros(1_500),
         );
         assert_eq!(microsd.max_linger, Duration::from_micros(1_500));
-
         let disabled = predictor.decide(
             t0 + Duration::from_micros(100),
             1,

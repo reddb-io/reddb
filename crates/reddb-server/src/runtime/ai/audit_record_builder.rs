@@ -77,7 +77,6 @@ pub fn build(state: &CallState<'_>, settings: Settings) -> BTreeMap<&'static str
     if settings.include_answer {
         row.insert("answer", json!(state.answer));
     }
-
     if let Some(intent) = state.intent {
         row.insert("intent", json!(intent));
     }

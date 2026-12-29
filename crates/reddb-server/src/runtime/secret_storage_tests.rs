@@ -258,7 +258,6 @@ fn no_statement_leaves_a_secret_in_plain_text() {
                 }
             }
         }
-
         runtime
             .execute_query("INSERT INTO control (id, v) VALUES (1, 'zqcontroltext')")
             .expect("control row");
@@ -579,7 +578,6 @@ fn storage_refuses_a_password_that_is_not_hashed() {
                 }
             }
             assert_eq!(matches(&runtime, table, "id >= 0"), 0, "{table}");
-
             runtime
                 .execute_query(&format!(
                     "INSERT INTO {table} (id, n, pw) VALUES (1, 1, PASSWORD('right'))"

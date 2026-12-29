@@ -22,7 +22,6 @@ fn show_value(rt: &RedDBRuntime, key: &str) -> Option<String> {
 #[test]
 fn tier_a_critical_keys_are_self_healed_on_boot() {
     let rt = open_runtime();
-
     assert!(show_value(&rt, "durability.mode").unwrap().contains("sync"));
     assert!(show_value(&rt, "concurrency.locking.enabled")
         .unwrap()
@@ -129,13 +128,11 @@ fn storage_deploy_profile_selection_reseeds_default_profile_on_reopen() {
 #[test]
 fn tier_b_optional_keys_stay_silent_until_user_sets_them() {
     let rt = open_runtime();
-
     let pre = show_value(&rt, "concurrency.locking.deadlock_timeout_ms");
     assert!(
         pre.as_deref() == Some("Null") || pre.is_none(),
         "Tier B key leaked a default into red.config: {pre:?}"
     );
-
     rt.execute_query("SET CONFIG concurrency.locking.deadlock_timeout_ms = 7500")
         .unwrap();
     assert!(show_value(&rt, "concurrency.locking.deadlock_timeout_ms")
@@ -146,7 +143,6 @@ fn tier_b_optional_keys_stay_silent_until_user_sets_them() {
 #[test]
 fn env_override_wins_over_persisted_value_via_readers() {
     use reddb::runtime::config_overlay::env_name_for;
-
     let rt = open_runtime();
     rt.execute_query("SET CONFIG concurrency.locking.deadlock_timeout_ms = 1234")
         .unwrap();
@@ -166,7 +162,6 @@ fn env_override_wins_over_persisted_value_via_readers() {
 #[test]
 fn config_file_overlay_seeds_missing_keys() {
     use std::io::Write;
-
     let tmp_dir = support::temp_data_dir("e2e-config-overlay");
     let tmp = tmp_dir.join("overlay.json");
     {
@@ -200,7 +195,6 @@ fn config_file_overlay_seeds_missing_keys() {
         show_mode.contains("sync"),
         "expected matrix default: {show_mode}"
     );
-
     let show_rows = show_value(&rt, "storage.bulk_insert.max_buffered_rows");
     assert!(
         show_rows
@@ -241,7 +235,6 @@ fn a_configuration_file_does_not_change_an_existing_database() {
         .filter(|(key, _)| !key.contains("\"system."))
         .collect()
     };
-
     let rt = open();
     let before = settings(&rt);
     assert!(before.len() > 50, "{before:?}");
@@ -271,7 +264,6 @@ fn a_configuration_file_does_not_change_an_existing_database() {
 #[test]
 fn durability_sync_alias_maps_to_wal_durable_grouped() {
     use reddb::api::DurabilityMode;
-
     assert_eq!(
         DurabilityMode::from_str("sync"),
         Some(DurabilityMode::WalDurableGrouped)
@@ -303,18 +295,15 @@ fn lock_manager_deadlock_timeout_reads_env_override() {
 #[test]
 fn heal_is_idempotent_across_reboots() {
     use reddb::runtime::config_matrix::{default_for, tier_for, Tier, MATRIX};
-
     for entry in MATRIX {
         assert_eq!(tier_for(entry.key), Some(entry.tier));
         assert!(default_for(entry.key).is_some());
     }
-
     let rt = open_runtime();
     let snap = show_value(&rt, "durability.mode").unwrap();
     drop(rt);
     let rt2 = open_runtime();
     let second = show_value(&rt2, "durability.mode").unwrap();
     assert_eq!(snap, second);
-
     let _ = Tier::Critical;
 }

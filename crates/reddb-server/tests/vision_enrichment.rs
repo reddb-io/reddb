@@ -74,7 +74,6 @@ fn vision_detections_are_written_filterable_and_pending_excluded() {
         "INSERT INTO photos (id, photo) VALUES (1, '{uri}')"
     ))
     .expect("insert row");
-
     assert_eq!(
         row_count(
             &rt,
@@ -83,7 +82,6 @@ fn vision_detections_are_written_filterable_and_pending_excluded() {
         0,
         "row must be excluded from vision queries while pending"
     );
-
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
         max_attempts: 1,
         ..EnrichmentConfig::default()
@@ -100,7 +98,6 @@ fn vision_detections_are_written_filterable_and_pending_excluded() {
         0,
         "vision work must complete after the tick"
     );
-
     assert_eq!(
         row_count(
             &rt,
@@ -125,7 +122,6 @@ fn vision_detections_are_written_filterable_and_pending_excluded() {
         0,
         "row must NOT match a component that was not detected"
     );
-
     let again = consumer.tick(&rt, 2_000).expect("second tick");
     assert_eq!(
         again.ingested, 0,
@@ -160,7 +156,6 @@ fn vision_image_embedding_is_queryable_via_vector_search() {
         "INSERT INTO frames (id, photo) VALUES (1, '{uri}')"
     ))
     .expect("insert row");
-
     assert_eq!(
         row_count(
             &rt,
@@ -169,7 +164,6 @@ fn vision_image_embedding_is_queryable_via_vector_search() {
         0,
         "no image embedding exists while the row is pending"
     );
-
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
         max_attempts: 1,
         ..EnrichmentConfig::default()
@@ -180,7 +174,6 @@ fn vision_image_embedding_is_queryable_via_vector_search() {
         "vision enrichment must attach: {:?}",
         consumer.dead_letters()
     );
-
     let hits = row_count(
         &rt,
         "VECTOR SEARCH frames SIMILAR TO [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25] LIMIT 5",
@@ -204,14 +197,12 @@ fn vision_fetch_failure_retries_then_dead_letters() {
          provider = 'local', model = 'mock-vision'))",
     )
     .expect("create shots with vision policy");
-
     rt.execute_query(
         "INSERT INTO shots (id, photo) VALUES (1, 'file:///nonexistent/reddb-vision-missing.png')",
     )
     .expect("insert row");
 
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
-
     let s0 = consumer.tick(&rt, 0).expect("tick 0");
     assert_eq!(s0.ingested, 1);
     assert_eq!(s0.attached, 0, "fetch must fail, nothing attached");
@@ -222,7 +213,6 @@ fn vision_fetch_failure_retries_then_dead_letters() {
         "failed work stays pending across the retry budget"
     );
     assert!(consumer.dead_letters().is_empty());
-
     let _ = consumer.tick(&rt, 1_000).expect("tick 1");
     let s2 = consumer.tick(&rt, 10_000).expect("tick 2");
     assert_eq!(s2.dead_lettered, 1, "exhausting retries dead-letters");
@@ -232,7 +222,6 @@ fn vision_fetch_failure_retries_then_dead_letters() {
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].collection, "shots");
     assert_eq!(dead[0].kind, EnrichmentKind::Vision);
-
     assert_eq!(consumer.redrive(), 1);
     assert_eq!(consumer.pending_len(), 1);
     assert!(consumer.dead_letters().is_empty());

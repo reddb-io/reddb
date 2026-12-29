@@ -18,7 +18,6 @@ fn rust_files(root: &Path, files: &mut Vec<PathBuf>) {
 fn engine_layers_do_not_import_presentation() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut violations = Vec::new();
-
     const ROOT_ENGINE_MODULES: &[&str] = &[
         "document_body.rs",
         "document_migration.rs",

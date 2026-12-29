@@ -335,14 +335,11 @@ mod tests {
 
         index.link("host:192.168.1.1", 1, 100);
         index.link("service:ssh", 2, 200);
-
         let tref = index.get_row_for_node("host:192.168.1.1").unwrap();
         assert_eq!(tref.table_id, 1);
         assert_eq!(tref.row_id, 100);
-
         let node_id = index.get_node_for_row(2, 200).unwrap();
         assert_eq!(node_id, "service:ssh");
-
         assert!(index.get_row_for_node("unknown").is_none());
         assert!(index.get_node_for_row(99, 999).is_none());
     }
@@ -354,7 +351,6 @@ mod tests {
         index.link("node1", 1, 10);
         assert!(index.is_node_linked("node1"));
         assert!(index.is_row_linked(1, 10));
-
         let tref = index.unlink_node("node1").unwrap();
         assert_eq!(tref.table_id, 1);
         assert_eq!(tref.row_id, 10);
@@ -415,7 +411,6 @@ mod tests {
 
         let index = Arc::new(GraphTableIndex::new());
         let mut handles = vec![];
-
         for i in 0..10 {
             let idx = Arc::clone(&index);
             handles.push(thread::spawn(move || {
@@ -424,7 +419,6 @@ mod tests {
                 }
             }));
         }
-
         for _ in 0..5 {
             let idx = Arc::clone(&index);
             handles.push(thread::spawn(move || {

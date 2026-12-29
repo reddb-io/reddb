@@ -90,13 +90,11 @@ fn versioned_kv_as_of_returns_prior_version() {
 
     rt.execute_query("KV PUT vkv.'config:host' = 'v2'").unwrap();
     let _p2 = commit(&rt, 1, "put v2");
-
     assert_eq!(
         live_value(&rt, "vkv", "config:host"),
         Some("v2".to_string()),
         "live read must see latest version"
     );
-
     assert_eq!(
         as_of_value(&rt, "vkv", "config:host", &p1),
         Some("v1".to_string()),
@@ -116,7 +114,6 @@ fn versioned_kv_delete_tombstones_and_keeps_history() {
     let deleted = rt.execute_query("KV DELETE vkv2.'flag:beta'").unwrap();
     assert_eq!(deleted.affected_rows, 1, "delete reports the key existed");
     let _p2 = commit(&rt, 1, "delete");
-
     assert_eq!(
         live_value(&rt, "vkv2", "flag:beta"),
         None,
@@ -129,7 +126,6 @@ fn versioned_kv_delete_tombstones_and_keeps_history() {
         Some(&Value::Null),
         "KV GET of a deleted key must carry a Null value"
     );
-
     assert_eq!(
         as_of_value(&rt, "vkv2", "flag:beta", &p1),
         Some("v1".to_string()),
@@ -144,7 +140,6 @@ fn non_versioned_kv_keeps_last_writer_wins() {
     assert!(!vcs(&rt).is_versioned("nvkv").unwrap());
 
     rt.execute_query("KV PUT nvkv.'k' = 'v2'").unwrap();
-
     let all = rt
         .execute_query("SELECT key, value FROM nvkv WHERE key = 'k'")
         .unwrap();
@@ -157,7 +152,6 @@ fn non_versioned_kv_keeps_last_writer_wins() {
         Some(Value::Text(value)) => assert_eq!(&**value, "v2"),
         other => panic!("expected v2, got {other:?}"),
     }
-
     let deleted = rt.execute_query("KV DELETE nvkv.'k'").unwrap();
     assert_eq!(deleted.affected_rows, 1);
     let after = rt

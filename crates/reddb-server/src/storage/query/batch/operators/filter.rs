@@ -139,27 +139,22 @@ impl SelectionVector {
             total_rows: mask.len(),
         }
     }
-
     #[inline]
     pub fn as_slice(&self) -> &[u32] {
         &self.indices
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.indices.len()
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.indices.is_empty()
     }
-
     #[inline]
     pub fn total_rows(&self) -> usize {
         self.total_rows
     }
-
     #[inline]
     pub fn selectivity(&self) -> f64 {
         if self.total_rows == 0 {
@@ -607,7 +602,6 @@ mod tests {
             },
         ]);
         assert_eq!(pred.referenced_columns(), vec![1]);
-
         let remapped = pred.remap_columns(&[None, Some(0)]).expect("remap ok");
         let sub_schema = Arc::new(b.schema.with_subset(&[1]));
         let sub_batch = ColumnBatch::new(sub_schema, vec![b.columns[1].clone()]);

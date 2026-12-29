@@ -348,7 +348,6 @@ impl RedDBServer {
         };
 
         let is_health_request = uses_health_capacity(&request);
-
         let limiter = if is_health_request {
             &self.health_limiter
         } else {
@@ -427,7 +426,6 @@ impl RedDBServer {
             || request.path.starts_with("/admin/")
             || request.path.starts_with("/v1/_admin/");
         let is_login_request = super::handlers_auth::is_password_login_path(&request.path);
-
         let mut pre_auth_permit: Option<PreAuthPermit> = None;
         let mut txn_permit: Option<TransactionPermit> = None;
         if is_admin_bypass_request {
@@ -1460,7 +1458,6 @@ mod tests {
             seen.load(Ordering::Relaxed)
         });
         listening.recv().unwrap();
-
         let (filled, queued) = mpsc::channel();
         let (resume, paused) = mpsc::channel::<()>();
         runtime.spawn(async move {
@@ -2210,7 +2207,6 @@ mod tests {
                 .body(Body::empty())
                 .unwrap()
         };
-
         let resp = server
             .handle_edge_request(query_req(), HttpTransport::Http)
             .await;
@@ -2244,7 +2240,6 @@ mod tests {
                 .active,
             0
         );
-
         server.runtime.configure_transaction_admission(1, 0, 2);
         let held_tenant = server
             .execution_admission
@@ -2306,7 +2301,6 @@ mod tests {
             parse_prom_u64(&sat_metrics_text, "reddb_admission_txn_rejected_total") >= 1,
             "saturated POST /query must increment reddb_admission_txn_rejected_total"
         );
-
         let before_admitted = server
             .execution_admission
             .transaction_gate()

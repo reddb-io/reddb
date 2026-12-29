@@ -146,7 +146,6 @@ impl<'a> JoinHaving<'a> {
                 ))
             }
         };
-
         let slot = self.references.len().to_string();
         self.references.push(reference);
         Ok(Expr::col(FieldRef::column("", &slot)))

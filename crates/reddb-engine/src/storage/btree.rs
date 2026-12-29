@@ -548,7 +548,6 @@ impl<P: PageStore> BTreeCursor<P> {
         if self.leaf_page_id == 0 {
             return Ok(None);
         }
-
         if self.scan_ring.is_none() {
             enum BorrowedNextStep {
                 FoundInline {
@@ -679,7 +678,6 @@ impl<P: PageStore> BTreeCursor<P> {
             ));
         }
         let cell_count = page.cell_count() as usize;
-
         if !self.prefetched_next && self.position >= cell_count / 2 && cell_count > 0 {
             let next_leaf = read_next_leaf(&page);
             if next_leaf != 0 {
@@ -687,14 +685,12 @@ impl<P: PageStore> BTreeCursor<P> {
             }
             self.prefetched_next = true;
         }
-
         if self.position < cell_count {
             let (key, stored) = read_leaf_cell_borrowed(&page, self.position)?;
             let value = decode_leaf_value(self.pager.as_ref(), &page, stored, limit_bytes)?;
             self.position += 1;
             return Ok(Some((key.to_vec(), value)));
         }
-
         if self.scan_ring.is_none() {
             self.scan_ring = Some(RingBufferContext::bulk_read());
         }
@@ -1146,7 +1142,6 @@ enum SearchResult {
 
 fn search_leaf(page: &Page, key: &[u8]) -> BTreeResult<SearchResult> {
     let cell_count = page.cell_count() as usize;
-
     let mut low = 0;
     let mut high = cell_count;
 
@@ -1179,7 +1174,6 @@ fn find_child(page: &Page, key: &[u8]) -> BTreeResult<u32> {
     if low < page.cell_count() as usize {
         return Ok(read_interior_cell_borrowed(page, low)?.1);
     }
-
     Ok(page.right_child())
 }
 
@@ -1575,10 +1569,8 @@ fn insert_into_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<()
         }
     }
     let insert_pos = low;
-
     let cell_offset =
         append_leaf_cell(page, key, value, leaf_slot_offset_for(cell_count + 1), None)?;
-
     {
         let shift_from = leaf_slot_offset_for(insert_pos);
         let shift_to = shift_from + 2;
@@ -1589,7 +1581,6 @@ fn insert_into_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<()
         }
     }
     leaf_write_slot(page, insert_pos, cell_offset as u16)?;
-
     page.set_cell_count((cell_count + 1) as u16);
     page.set_free_start((LEAF_SLOT_ARRAY_OFFSET + (cell_count + 1) * 2) as u16);
     Ok(())
@@ -1864,7 +1855,6 @@ fn insert_into_interior(
         }
     }
     let insert_pos = low;
-
     if insert_pos < cell_count {
         let old_offset = interior_read_slot(page, insert_pos)?;
         let data = page.as_bytes();
@@ -1875,7 +1865,6 @@ fn insert_into_interior(
     } else {
         page.set_right_child(right_child);
     }
-
     let cell_size = 2 + key.len() + 4;
     let slot_end_after = INTERIOR_DATA_OFFSET + (cell_count + 1) * 2;
     let cells_start = interior_cells_start(page);
@@ -1891,7 +1880,6 @@ fn insert_into_interior(
             .copy_from_slice(&left_child.to_le_bytes());
     }
     page.set_free_end(cell_offset as u16);
-
     {
         let shift_from = interior_slot_offset_for(insert_pos);
         let shift_to = shift_from + 2;

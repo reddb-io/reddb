@@ -194,7 +194,6 @@ fn a_hypertable_stays_a_hypertable() {
         assert_eq!(spec.chunk_interval_ns, own.chunk_interval_ns);
         assert_eq!(spec.default_ttl_ns, own.default_ttl_ns);
     }
-
     run(&rt, "DROP TABLE plain");
     run(&rt, "CREATE TABLE plain (id INT)");
     assert_eq!(script(&rt, "plain"), "CREATE TABLE plain (id INT);");

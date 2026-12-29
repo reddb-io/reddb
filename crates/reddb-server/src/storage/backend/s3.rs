@@ -297,7 +297,6 @@ impl S3Backend {
         let credentials = self.temporary_credentials(secs)?;
         let (timestamp, datestamp) = format_iso8601(secs);
         let body_hash = body_hash.to_string();
-
         let host = self
             .config
             .endpoint
@@ -308,7 +307,6 @@ impl S3Backend {
         headers.insert("host".into(), host.into());
         headers.insert("x-amz-content-sha256".into(), body_hash.clone());
         headers.insert("x-amz-date".into(), timestamp.clone());
-
         if method == "PUT" {
             headers.insert("content-type".into(), "application/octet-stream".into());
         }
@@ -848,7 +846,6 @@ fn sign_s3v4(
     datestamp: &str,
 ) -> String {
     let service = "s3";
-
     let canonical_uri = format!(
         "/{}{}",
         uri_encode(&config.bucket, false),
@@ -858,7 +855,6 @@ fn sign_s3v4(
             format!("/{}", uri_encode_path(object_key))
         }
     );
-
     let mut canonical_headers = String::new();
     let mut signed_header_names: Vec<&str> = Vec::new();
     for (k, v) in headers {
@@ -875,7 +871,6 @@ fn sign_s3v4(
         "{}\n{}\n{}\n{}\n{}\n{}",
         method, canonical_uri, canonical_querystring, canonical_headers, signed_headers, body_hash
     );
-
     let credential_scope = format!("{datestamp}/{}/{service}/aws4_request", config.region);
 
     let string_to_sign = format!(
@@ -884,7 +879,6 @@ fn sign_s3v4(
         credential_scope,
         sha256_hex(canonical_request.as_bytes()),
     );
-
     let k_date = hmac_sha256(
         format!("AWS4{}", config.secret_key).as_bytes(),
         datestamp.as_bytes(),
@@ -892,7 +886,6 @@ fn sign_s3v4(
     let k_region = hmac_sha256(&k_date, config.region.as_bytes());
     let k_service = hmac_sha256(&k_region, service.as_bytes());
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
-
     let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
 
     format!(
@@ -984,7 +977,6 @@ fn format_iso8601(epoch_secs: u64) -> (String, String) {
     let hours = day_secs / 3600;
     let minutes = (day_secs % 3600) / 60;
     let seconds = day_secs % 60;
-
     let (year, month, day) = civil_from_days(days as i64);
 
     let timestamp = format!(
@@ -1258,12 +1250,10 @@ mod tests {
             "20130524T000000Z",
             "20130524",
         );
-
         assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"));
         assert!(auth.contains("20130524/us-east-1/s3/aws4_request"));
         assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
         assert!(auth.contains("Signature="));
-
         let sig = auth.split("Signature=").nth(1).unwrap();
         assert_eq!(sig.len(), 64);
         assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
@@ -1419,7 +1409,6 @@ mod tests {
         assert_eq!(std::fs::read(&target).expect("target"), b"live database");
         assert!(matches!(backend.download("data.rdb", &target), Ok(true)));
         assert_eq!(std::fs::read(&target).expect("target"), b"restored bytes");
-
         let unreachable = S3Backend::new(S3Config::generic("http://127.0.0.1:9", "b", "k", "s"));
         assert!(unreachable.download("data.rdb", &target).is_err());
         assert_eq!(std::fs::read(&target).expect("target"), b"restored bytes");

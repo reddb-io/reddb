@@ -269,11 +269,9 @@ mod tests {
         ));
         assert!(!stream.is_enabled());
         assert!(!stream.has_rules());
-
         stream.enable_infrastructure();
         assert!(stream.is_enabled());
         assert!(!stream.has_rules());
-
         let saw_rule = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::with_capacity(8);
@@ -305,7 +303,6 @@ mod tests {
         for r in readers {
             r.join().expect("reader thread");
         }
-
         let pre = QueryAuditStream::new(
             store,
             QueryAuditConfig::enabled_with_rules(vec![QueryAuditRule::new().action("select")]),

@@ -43,7 +43,6 @@ impl RedDBRuntime {
             .hypertables()
             .get(table)
             .filter(|_| contract.declared_model == CollectionModel::TABLE);
-
         let is_table = hypertable.is_none()
             && !matches!(
                 contract.declared_model,
@@ -149,7 +148,6 @@ impl RedDBRuntime {
             );
             return Ok(definition);
         }
-
         if self.is_rls_enabled(table) && self.inner.rls_requires_policy.read().contains(table) {
             statements.push(format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
         }

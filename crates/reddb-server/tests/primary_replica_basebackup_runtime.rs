@@ -201,7 +201,6 @@ fn late_replica_replays_only_writes_after_the_backup_and_reopens() {
         .expect("make backup")
         .expect("backup manifest");
     let plan = primary.primary_replica_file_plan().expect("file plan");
-
     for sql in [
         "INSERT INTO recovery_items (id, label) VALUES (3, 'third')",
         "INSERT INTO recovery_items (id, label) VALUES (2, 'second')",

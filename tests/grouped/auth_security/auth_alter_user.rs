@@ -98,7 +98,6 @@ fn valid_until_blocks_login_after_deadline() {
     });
     store.create_user("alice", "secret", Role::Read).unwrap();
     let id = UserId::platform("alice");
-
     let attrs = UserAttributes {
         valid_until: Some(1),
         ..Default::default()
@@ -123,7 +122,6 @@ fn valid_until_in_future_allows_login() {
     });
     store.create_user("alice", "secret", Role::Read).unwrap();
     let id = UserId::platform("alice");
-
     let far_future: u128 = 1_000_000_000_000_000;
     let attrs = UserAttributes {
         valid_until: Some(far_future),
@@ -145,13 +143,11 @@ fn connection_limit_blocks_login_past_quota() {
     }));
     store.create_user("alice", "secret", Role::Read).unwrap();
     let id = UserId::platform("alice");
-
     let attrs = UserAttributes {
         connection_limit: Some(1),
         ..Default::default()
     };
     store.set_user_attributes(&id, attrs).unwrap();
-
     let first = store
         .authenticate_with_attrs(None, "alice", "secret")
         .expect("first login should succeed");
@@ -163,7 +159,6 @@ fn connection_limit_blocks_login_past_quota() {
         s.contains("CONNECTION LIMIT"),
         "expected CONNECTION LIMIT error, got {s}"
     );
-
     store.revoke_session(&first.token).unwrap();
     let _second = store
         .authenticate_with_attrs(None, "alice", "secret")
@@ -265,7 +260,6 @@ fn set_user_enabled_disables_login() {
     });
     store.create_user("alice", "secret", Role::Read).unwrap();
     let id = UserId::platform("alice");
-
     store.set_user_enabled(&id, false).unwrap();
     let err = store
         .authenticate_with_attrs(None, "alice", "secret")
@@ -276,7 +270,6 @@ fn set_user_enabled_disables_login() {
             || s.to_ascii_lowercase().contains("credentials"),
         "expected invalid-credentials error, got {s}"
     );
-
     store.set_user_enabled(&id, true).unwrap();
     let session = store
         .authenticate_with_attrs(None, "alice", "secret")

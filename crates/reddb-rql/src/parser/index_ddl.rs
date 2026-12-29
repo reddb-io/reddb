@@ -17,13 +17,11 @@ impl<'a> Parser<'a> {
         self.expect(Token::On)?;
 
         let table = self.parse_collection_name()?;
-
         let method_before = if self.consume(&Token::Using)? {
             Some(self.parse_index_method()?)
         } else {
             None
         };
-
         self.expect(Token::LParen)?;
         let mut columns = Vec::new();
         let mut keyword_columns = Vec::new();
@@ -51,7 +49,6 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
-
         let method_after = if self.consume(&Token::Using)? {
             Some(self.parse_index_method()?)
         } else {
@@ -367,7 +364,6 @@ mod tests {
     fn parse_create_index_using_h3_explicit_resolution() {
         let query = parse_create_index("CREATE INDEX idx_loc ON places (loc) USING H3 (12)");
         assert_eq!(query.method, IndexMethod::H3 { resolution: 12 });
-
         let query = parse_create_index("CREATE INDEX idx_loc ON places (loc) USING h3 (0)");
         assert_eq!(query.method, IndexMethod::H3 { resolution: 0 });
     }

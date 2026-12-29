@@ -295,7 +295,6 @@ impl<'a> Parser<'a> {
 
     fn parse_kv_put(&mut self, model: CollectionModel) -> Result<QueryExpr, ParseError> {
         let (collection, key) = self.parse_kv_key(model)?;
-
         if !self.consume(&Token::Eq)? {
             return Err(ParseError::expected(
                 vec!["="],
@@ -628,7 +627,6 @@ impl<'a> Parser<'a> {
 
     fn parse_kv_cas(&mut self, model: CollectionModel) -> Result<QueryExpr, ParseError> {
         let (collection, key) = self.parse_kv_key(model)?;
-
         if !self.consume_ident_ci("EXPECT")? {
             return Err(ParseError::expected(
                 vec!["EXPECT"],
@@ -642,7 +640,6 @@ impl<'a> Parser<'a> {
         } else {
             Some(self.parse_value()?)
         };
-
         if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
             return Err(ParseError::expected(
                 vec!["SET"],
@@ -651,7 +648,6 @@ impl<'a> Parser<'a> {
             ));
         }
         let new_value = self.parse_value()?;
-
         let mut ttl_ms: Option<u64> = None;
         if self.consume_ident_ci("EXPIRE")? {
             let n = self.parse_float()?;

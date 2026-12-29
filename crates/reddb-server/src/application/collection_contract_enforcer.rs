@@ -405,7 +405,6 @@ mod write_adapter {
             if rules.is_empty() {
                 return Ok(());
             }
-
             if self.runtime.vcs_is_versioned(self.collection)? {
                 for row in rows.iter() {
                     enforce_row_uniqueness(
@@ -918,7 +917,6 @@ mod write_adapter {
                         }
                         continue;
                     }
-
                     signatures.clear();
                     key_buf.clear();
                     let mut skip_rule = false;

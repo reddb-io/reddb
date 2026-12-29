@@ -212,7 +212,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
         let mut total_wait_ms = 0u64;
         let mut prompt_tokens_total = 0u64;
         let mut total_tokens_total = 0u64;
-
         let mut chunked_texts: Vec<String> = Vec::with_capacity(texts.len());
         for t in &texts {
             let chunks = crate::runtime::ai::text_chunker::chunk(t, self.max_tokens);
@@ -222,13 +221,10 @@ impl<S: SubBatchSender> AiBatchClient<S> {
             let chosen = crate::runtime::ai::text_chunker::apply_mode(chunks, self.chunk_mode);
             chunked_texts.push(chosen.into_iter().next().unwrap_or_default());
         }
-
         let mut result: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
-
         let mut unique_text_index: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         let mut unique_texts_to_embed: Vec<String> = Vec::new();
-
         let mut pos_to_unique: Vec<Option<usize>> = vec![None; texts.len()];
 
         for (i, text) in chunked_texts.iter().enumerate() {
@@ -253,7 +249,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
             };
             pos_to_unique[i] = Some(unique_idx);
         }
-
         let mut unique_embeddings: Vec<Vec<f32>> = vec![vec![]; unique_texts_to_embed.len()];
 
         for chunk in unique_texts_to_embed.chunks(max_batch) {
@@ -327,7 +322,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
                 unique_embeddings[unique_idx] = embedding;
             }
         }
-
         for (i, unique_idx_opt) in pos_to_unique.into_iter().enumerate() {
             if let Some(unique_idx) = unique_idx_opt {
                 result[i] = Some(unique_embeddings[unique_idx].clone());
@@ -737,7 +731,6 @@ mod tests {
             call_count: Arc::clone(&counter),
         })
         .with_max_batch_size(3);
-
         let texts: Vec<String> = (0..5).map(|i| format!("t{i}")).collect();
         let result = client
             .embed_batch(&AiProvider::OpenAi, "model", "key", texts)
@@ -841,7 +834,6 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 1, "1 sub-batch request");
         assert_eq!(cache.misses(), 1000);
         assert_eq!(cache.hits(), 0);
-
         let result2 = client
             .embed_batch(&AiProvider::OpenAi, "model", "key", texts)
             .await

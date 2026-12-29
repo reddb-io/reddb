@@ -317,7 +317,6 @@ impl RedDBRuntime {
         if matches!(mode, QueryMode::Unknown) {
             return Err(RedDBError::Query("unable to detect query mode".to_string()));
         }
-
         let (expr, cte_names) = if super::impl_core::has_with_prefix(query) {
             let parsed =
                 reddb_rql::parser::parse(query).map_err(|e| RedDBError::Query(e.to_string()))?;
@@ -934,7 +933,6 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let mut rls_cache = HashMap::new();
-
         let hits = visible_hits(
             result_limit,
             |count| {
@@ -958,7 +956,6 @@ impl RedDBRuntime {
             .map(|(hit, entity)| (hit.entity_id.raw(), (entity, hit.matched_tokens)))
             .collect();
         let index_hits = scored.len();
-
         if scored.is_empty() {
             let query_tokens = tokenize_query(&query);
             let mut ranking = BTreeSet::new();
@@ -1072,7 +1069,6 @@ impl RedDBRuntime {
         let result_limit = limit.unwrap_or(25).max(1);
 
         let store = self.inner.db.snapshot().store();
-
         let mut rls_cache = HashMap::new();
         let hits = visible_hits(
             result_limit,
@@ -1282,7 +1278,6 @@ impl RedDBRuntime {
         use crate::runtime::impl_core::{rls_policy_filter, rls_policy_filter_for_kind};
         use crate::storage::unified::entity::EntityKind;
         use reddb_rql::ast::{PolicyAction, PolicyTargetKind};
-
         if !self.is_rls_enabled(collection) {
             return true;
         }
@@ -1352,7 +1347,6 @@ impl RedDBRuntime {
                 "field 'query' cannot be empty".to_string(),
             ));
         }
-
         let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
         let store = self.inner.db.snapshot().store();
@@ -1372,7 +1366,6 @@ impl RedDBRuntime {
         let mut tiers_used: Vec<String> = Vec::new();
         let mut entities_reindexed = 0usize;
         let mut collections_searched = 0usize;
-
         if let Some(ref field) = input.field {
             let hits = store.context_index().search_field(
                 field,
@@ -1407,7 +1400,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         {
             let hits = store.context_index().search(
                 &query,
@@ -1440,7 +1432,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         if do_global_scan && scored.len() < result_limit {
             let all_collections = match &collection_scope {
                 Some(cols) => cols.clone(),
@@ -1511,7 +1502,6 @@ impl RedDBRuntime {
         }
 
         let direct_matches = scored.len();
-
         let mut expanded_cross_refs = 0usize;
         if follow_cross_refs {
             let seed: Vec<(u64, f32, Vec<crate::storage::CrossRef>)> = scored
@@ -1562,7 +1552,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let mut graph_memory = super::search_graph::memory::GraphMemory::new(self);
         let expanded_graph = if expand_graph && graph_depth > 0 && graph_max_edges > 0 {
             self.search_context_expand_graph(
@@ -1577,7 +1566,6 @@ impl RedDBRuntime {
         } else {
             0
         };
-
         let mut expanded_vectors = 0usize;
         if let Some(ref vector) = input.vector {
             let vec_collections = collection_scope.unwrap_or_else(|| store.list_collections());
@@ -1605,7 +1593,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let mut connections: Vec<ContextConnection> = Vec::new();
         let found_ids: HashSet<u64> = scored.keys().copied().collect();
         for (entity, _, _, _) in scored.values() {
@@ -1642,7 +1629,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let mut tables = Vec::new();
         let mut graph_nodes = Vec::new();
         let mut graph_edges = Vec::new();
@@ -1677,7 +1663,6 @@ impl RedDBRuntime {
                 _ => tables.push(ctx_entity),
             }
         }
-
         tables.truncate(result_limit);
         graph_nodes.truncate(result_limit);
         graph_edges.truncate(result_limit);
@@ -1814,9 +1799,7 @@ impl RedDBRuntime {
         spend: &Spend,
     ) -> RedDBResult<RuntimeQueryResult> {
         use crate::ai::parse_provider;
-
         let definitions = self.ddl_epoch();
-
         if ask.plan_only {
             match self
                 .execute_ask_planner_prepass(raw_query, ask, question, credential, true, spend)?
@@ -1827,7 +1810,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let mut routed_intent: Option<&'static str> = None;
         if !ask.explain && self.ask_planner_enabled() {
             match self
@@ -1858,7 +1840,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         {
             let (default_provider_pre, _) = crate::ai::resolve_defaults_from_runtime(self)?;
             let provider_names_pre =
@@ -1868,7 +1849,6 @@ impl RedDBRuntime {
                 crate::runtime::ai::provider_gate::enforce(self, &provider_pre)?;
             }
         }
-
         let scope = self.ask_retrieval_scope();
         let row_cap = ask
             .limit
@@ -1925,7 +1905,6 @@ impl RedDBRuntime {
                 sources_flat: sse_source_rows_from_sources_json(&sources_flat_json),
             })?;
         }
-
         let (default_provider, default_model) = crate::ai::resolve_defaults_from_runtime(self)?;
         let provider_names =
             self.ask_provider_failover_names(ask.provider.as_deref(), &default_provider)?;
@@ -2251,7 +2230,6 @@ impl RedDBRuntime {
             plan_summary: None,
             executed_query: None,
         })?;
-
         let mut result = UnifiedResult::with_columns(vec![
             "answer".into(),
             "answer_tokens".into(),
@@ -2363,7 +2341,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<PlannerPrepass> {
         use crate::ai::parse_provider;
         use crate::runtime::ai::ask_planner;
-
         let (default_provider, default_model) = crate::ai::resolve_defaults_from_runtime(self)?;
         let provider_names =
             self.ask_provider_failover_names(ask.provider.as_deref(), &default_provider)?;
@@ -2373,7 +2350,6 @@ impl RedDBRuntime {
             .unwrap_or_else(|| default_provider.token().to_string());
         let planner_provider = parse_provider(&planner_provider_name)?;
         crate::runtime::ai::provider_gate::enforce(self, &planner_provider)?;
-
         let max_plan_steps = self.config_u64(
             "ai.ask.max_plan_steps",
             ask_planner::DEFAULT_MAX_PLAN_STEPS as u64,
@@ -2383,7 +2359,6 @@ impl RedDBRuntime {
             reddb_rql::ast::AskQuery::effort_steps(level.trim())
         });
         let mut budget = ask_planner::PlanBudget::new(requested, max_plan_steps);
-
         let scope = self.ask_retrieval_scope();
         let base_row_cap = ask
             .limit
@@ -2426,7 +2401,6 @@ impl RedDBRuntime {
                 slice
             }
         };
-
         let synth_model = ask.model.clone().unwrap_or_else(|| default_model.clone());
         let planner_model = crate::ai::resolve_ask_planner_model_from_runtime(self, &synth_model);
 
@@ -2529,7 +2503,6 @@ impl RedDBRuntime {
                 self.build_plan_only_result(raw_query, &scope, &route)?,
             )));
         }
-
         let tools = ask_planner::ask_tool_definitions();
         let tool_executor = |call: &ask_planner::PlannerToolCall,
                              messages: &[crate::ai::AiChatMessage]| {
@@ -2619,7 +2592,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     fn execute_planner_candidate_and_synthesize(
         &self,
@@ -2652,7 +2624,6 @@ impl RedDBRuntime {
         let synthesis_prompt =
             build_planner_synthesis_prompt(question, candidate_rql, &source_payloads);
         let sources_fingerprint = format!("{}\n{}", candidate_rql, source_urns.join(","));
-
         let now = ask_cost_guard_now();
         let tenant_key = ask_cost_guard_tenant_key(scope.tenant.as_deref());
         let prompt_tokens = estimate_prompt_tokens(&synthesis_prompt);
@@ -2669,7 +2640,6 @@ impl RedDBRuntime {
         {
             return Err(cost_guard_rejection_to_error(limit, detail));
         }
-
         let requested_mode = if ask.strict {
             crate::runtime::ai::strict_validator::Mode::Strict
         } else {
@@ -2804,7 +2774,6 @@ impl RedDBRuntime {
             plan_summary: Some(&plan_summary),
             executed_query: Some(candidate_rql),
         })?;
-
         let mut result = UnifiedResult::with_columns(vec![
             "answer".into(),
             "provider".into(),
@@ -2926,7 +2895,6 @@ impl RedDBRuntime {
         .execute(call)?;
         Ok(planner_tool_observation(&result.result, observation_limit))
     }
-
     #[allow(clippy::too_many_arguments)]
     fn synthesize_over_rows(
         &self,
@@ -3111,7 +3079,6 @@ impl RedDBRuntime {
             plan_summary: Some(&plan_summary),
             executed_query: None,
         })?;
-
         let mut result = UnifiedResult::with_columns(vec![
             "plan_only".into(),
             "intent".into(),
@@ -3204,7 +3171,6 @@ impl RedDBRuntime {
             plan_summary: Some(&plan_summary),
             executed_query: None,
         })?;
-
         let mut result = UnifiedResult::with_columns(vec![
             "answer".into(),
             "refused".into(),
@@ -3253,7 +3219,6 @@ impl RedDBRuntime {
             answer.push(';');
         }
         let answer = answer.trim_start().to_string();
-
         let suggestion_json = crate::json::Value::Array(
             suggestion
                 .iter()
@@ -3275,7 +3240,6 @@ impl RedDBRuntime {
         );
         let suggestion_bytes =
             crate::json::to_vec(&suggestion_json).unwrap_or_else(|_| b"[]".to_vec());
-
         let kinds: Vec<&str> = suggestion.iter().map(|s| s.statement_type).collect();
         let mutating_count = suggestion.iter().filter(|s| s.mutating).count();
         let plan_summary = format!(
@@ -3306,7 +3270,6 @@ impl RedDBRuntime {
             plan_summary: Some(&plan_summary),
             executed_query: None,
         })?;
-
         let mut result = UnifiedResult::with_columns(vec![
             "answer".into(),
             "intent".into(),
@@ -3372,7 +3335,6 @@ impl RedDBRuntime {
             plan_summary: Some(plan_summary),
             executed_query: None,
         })?;
-
         let mut result = UnifiedResult::with_columns(vec![
             "answer".into(),
             "no_matching_sources".into(),
@@ -3459,7 +3421,6 @@ impl RedDBRuntime {
             plan_summary: Some(&plan_summary),
             executed_query: None,
         })?;
-
         let mut result = UnifiedResult::with_columns(vec![
             "answer".into(),
             "budget_exhausted".into(),
@@ -3501,7 +3462,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<crate::runtime::ai::ask_planner::PlannedRoute> {
         use crate::ai::parse_provider;
         use crate::runtime::ai::ask_planner;
-
         let (default_provider, default_model) = crate::ai::resolve_defaults_from_runtime(self)?;
         let provider_names =
             self.ask_provider_failover_names(ask.provider.as_deref(), &default_provider)?;
@@ -3628,7 +3588,6 @@ impl RedDBRuntime {
                 },
             },
         );
-
         let (intent_label, candidate_query) = if self.ask_planner_enabled() {
             let slice = narrowed_slice_from_context(ask_context);
             if slice.is_empty() {
@@ -3794,7 +3753,6 @@ impl RedDBRuntime {
                 day_epoch_secs,
             };
         }
-
         let checked = crate::runtime::ai::cost_guard::Usage {
             prompt_tokens: 0,
             ..*usage
@@ -5548,7 +5506,6 @@ fn render_prompt(ctx: &crate::runtime::ask_pipeline::AskContext, question: &str)
     use crate::runtime::ai::prompt_template::{
         ContextBlock, ContextSource, PromptTemplate, ProviderTier, SecretRedactor, TemplateSlots,
     };
-
     const SYSTEM_PROMPT: &str = "You are an AI assistant answering questions about data in RedDB. \
          Use the provided context blocks to ground your answer. If the \
          answer is not in the context, say so plainly. \
@@ -5584,7 +5541,6 @@ fn render_prompt(ctx: &crate::runtime::ask_pipeline::AskContext, question: &str)
         context_blocks,
         tool_specs: Vec::new(),
     };
-
     let template = match PromptTemplate::new(
         "{system}\n\n{context}\n\nQuestion: {user_question}\n",
         ProviderTier::OpenAiCompat,
@@ -6096,7 +6052,6 @@ mod planner_scope_tests {
         set_current_tenant("acme".to_string());
         set_current_auth_identity("alice".to_string(), Role::Read);
         let scope = runtime.ai_scope();
-
         set_current_tenant("globex".to_string());
         set_current_auth_identity("bob".to_string(), Role::Read);
 
@@ -6441,7 +6396,6 @@ mod citation_wedge_tests {
         let start = span[0].as_u64().unwrap() as usize;
         let end = span[1].as_u64().unwrap() as usize;
         assert_eq!(&answer[start..end], "[^1]");
-
         let obj = val.as_object().expect("obj");
         assert_eq!(obj.get("ok").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(
@@ -6733,7 +6687,6 @@ mod citation_wedge_tests {
             super::ask_primary_refusal(limit),
             RedDBError::QuotaExceeded(_)
         ));
-
         let rt = crate::runtime::RedDBRuntime::with_options(
             crate::api::RedDBOptions::in_memory().with_replication(
                 crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
@@ -7080,7 +7033,6 @@ mod citation_wedge_tests {
             );
             rt.insert_ask_audit_row(row).expect("insert audit row");
         }
-
         rt.checkpoint().expect("checkpoint");
         drop(rt);
         let rt = crate::runtime::RedDBRuntime::with_options(options).expect("runtime");
@@ -7650,7 +7602,6 @@ mod search_scan_tests {
         drop(runtime);
         let runtime = open_paged(&path);
         check(&runtime, "reopened");
-
         execute(&runtime, "INSERT INTO people (name) VALUES ('new needle')");
         execute(
             &runtime,
@@ -8143,7 +8094,6 @@ mod search_scan_tests {
         assert_eq!(count(&["books"], &["isbn"]), Ok(0));
         assert_eq!(count(&["empty"], &["titel"]), Ok(0));
         assert_eq!(count(&["papers"], &["name"]), Ok(0));
-
         execute(
             &runtime,
             "INSERT INTO papers DOCUMENT VALUES ({\"name\":\"fox\",\"secret\":\"x\",\"n\":2})",
@@ -8153,7 +8103,6 @@ mod search_scan_tests {
             "INSERT INTO papers DOCUMENT VALUES ({\"name\":\"fox\",\"n\":1})",
         );
         assert_eq!(count(&["books", "papers"], &["name"]), Ok(2));
-
         assert_eq!(count(&["papers"], &["secret"]), Ok(0));
         execute(&runtime, "CREATE POLICY own ON papers USING (n = 1)");
         execute(&runtime, "ALTER TABLE papers ENABLE ROW LEVEL SECURITY");

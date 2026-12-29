@@ -763,7 +763,6 @@ pub fn lookup(name: &str) -> Option<&'static ActionEntry> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-
     const HISTORICAL_ALLOWLIST: &[&str] = &[
         "select",
         "write",

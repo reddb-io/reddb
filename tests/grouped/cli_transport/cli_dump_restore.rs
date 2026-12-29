@@ -530,7 +530,6 @@ fn b510_rows_keep_their_expiry_time() {
     for collection in collections {
         assert_eq!(of(&again, collection), of(&file, collection));
     }
-
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("time")
@@ -609,7 +608,6 @@ fn b615_a_hypertable_keeps_its_kind_and_its_lifetime() {
     let again = fixture.path("again.jsonl");
     assert!(dump(&restored, &again, &[]).status.success());
     assert_eq!(expiry(&again), expiry(&file));
-
     let one = fixture.path("one.jsonl");
     let output = dump(&source, &one, &["--collection", "readings"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -743,7 +741,6 @@ fn b510_restore_keeps_an_existing_table_and_asks_for_its_protections() {
     assert_eq!(rows(&target, "SELECT id FROM people").len(), 0);
     let output = restore(&target, &file, &["--without-definitions"]);
     assert!(output.status.success(), "{}", stderr(&output));
-
     let target = fixture.path("protected.rdb");
     run(
         &target,

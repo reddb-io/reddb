@@ -282,7 +282,6 @@ impl IndexStore {
             if acc.is_empty() {
                 return Ok((Vec::new().into(), used_mask));
             }
-
             if acc.len() <= other.len() / SORTED_INTERSECT_MIN_RATIO && is_sorted_by_raw(&other) {
                 retain_candidates_in_place(&mut acc, |_, id| {
                     other.binary_search_by_key(&id.raw(), |x| x.raw()).is_ok()
@@ -294,7 +293,6 @@ impl IndexStore {
                 }
                 continue;
             }
-
             if acc.len() <= TINY_UNORDERED_MAX_LEN && try_tiny_unordered_intersect(&mut acc, &other)
             {
                 drop(other);
@@ -304,7 +302,6 @@ impl IndexStore {
                 }
                 continue;
             }
-
             let mut bm = self.candidate_bitmap(acc)?;
             let other_bm = self.candidate_bitmap(other)?;
             bm.intersect_with(&other_bm);
@@ -329,7 +326,6 @@ impl IndexStore {
         if acc.is_empty() {
             return Ok((Vec::new().into(), used_mask));
         }
-
         if original_acc_len > 256 && acc.len().saturating_mul(4) <= original_acc_len {
             if let Ok(shrunk) = self.collect_candidates(acc.iter().copied()) {
                 drop(acc);
@@ -484,7 +480,6 @@ impl IndexStore {
             }
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn composite_skip_scan_candidates(
         &self,
@@ -643,7 +638,6 @@ mod tests {
     #[test]
     fn intersect_candidates_selects_sorted_tiny_and_bitmap_strategies_cleanly() {
         let store = IndexStore::new();
-
         let (ids, strat) = store
             .intersect_candidates_strategy_for_test(vec![
                 Vec::new().into(),
@@ -652,7 +646,6 @@ mod tests {
             .unwrap();
         assert!(ids.is_empty());
         assert_eq!(strat, IntersectionStrategy::Empty);
-
         let big_sorted: Vec<EntityId> = (0..65_536u64)
             .map(|j| EntityId::new(j * 3 + (1u64 << 35)))
             .collect();
@@ -669,7 +662,6 @@ mod tests {
             .unwrap();
         assert_eq!(got.as_ref(), expected.as_slice());
         assert_eq!(strat, IntersectionStrategy::SortedBinarySearch);
-
         let mut big_unsorted = big_sorted.clone();
         big_unsorted.swap(100, 65_000);
         let expected_unsorted = bitmap_oracle(&store, &[big_unsorted.clone(), small.clone()]);
@@ -678,7 +670,6 @@ mod tests {
             .unwrap();
         assert_eq!(got.as_ref(), expected_unsorted.as_slice());
         assert_eq!(strat, IntersectionStrategy::TinyUnorderedBitset);
-
         let forced_same_bucket: Vec<EntityId> = (0..10_000u64)
             .filter(|&x| tiny_intersect_bucket(x) == 0)
             .take(64)
@@ -693,7 +684,6 @@ mod tests {
             .unwrap();
         assert_eq!(got.as_ref(), forced_same_bucket.as_slice());
         assert_eq!(strat, IntersectionStrategy::RoaringBitmap);
-
         let half: Vec<EntityId> = (0..32_768u64)
             .map(|j| EntityId::new(j * 6 + (1u64 << 35)))
             .collect();
@@ -703,7 +693,6 @@ mod tests {
             .unwrap();
         assert_eq!(got.as_ref(), expected_half.as_slice());
         assert_eq!(strat, IntersectionStrategy::RoaringBitmap);
-
         let med_a: Vec<EntityId> = (0..500u64)
             .map(|j| EntityId::new(j * 3 + (1u64 << 35)))
             .collect();

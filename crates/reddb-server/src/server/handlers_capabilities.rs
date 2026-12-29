@@ -11,7 +11,6 @@ impl RedDBServer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-
         let db = self.runtime.db();
         let opts = db.options();
         let build = [
@@ -25,13 +24,11 @@ impl RedDBServer {
         .into_iter()
         .map(|c| (c.as_str().to_string(), opts.has_capability(c)))
         .collect();
-
         let simd_level = Some(
             crate::storage::engine::simd_distance::simd_level()
                 .as_str()
                 .to_string(),
         );
-
         let ai_providers = [
             crate::ai::AiProvider::OpenAi,
             crate::ai::AiProvider::Anthropic,
@@ -54,7 +51,6 @@ impl RedDBServer {
             .map(|(name, _)| name)
             .collect();
         ai_model_names.sort();
-
         let auth_enabled = self.runtime.oauth_validator().is_some()
             || self
                 .auth_store
@@ -87,7 +83,6 @@ impl RedDBServer {
             ("mtls".to_string(), on(mtls_configured)),
             ("admin_token".to_string(), on(admin_token_configured)),
         ];
-
         let replication_role = match self.runtime.write_gate().role() {
             crate::replication::ReplicationRole::Standalone => "standalone",
             crate::replication::ReplicationRole::Primary => "primary",
@@ -96,7 +91,6 @@ impl RedDBServer {
         .to_string();
         let commit_policy = self.runtime.commit_policy().label().to_string();
         let read_only = self.runtime.write_gate().is_read_only();
-
         let transports_active = self
             .options
             .transport_readiness
@@ -111,7 +105,6 @@ impl RedDBServer {
             .iter()
             .map(|l| (l.transport.clone(), l.reason.clone()))
             .collect();
-
         let preview_features = Vec::new();
 
         let inputs = SystemCapabilitiesInputs {
@@ -167,7 +160,6 @@ impl RedDBServer {
                 principal = caller.id.to_string();
             }
         }
-
         let (can_read, can_write, can_admin) = if !auth_enabled {
             (true, true, true)
         } else if let Some(r) = role {

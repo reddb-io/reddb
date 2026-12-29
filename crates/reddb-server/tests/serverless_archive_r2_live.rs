@@ -59,7 +59,6 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
         .with_credentials_file(&fixture.credentials_file),
     );
     let dir = tempfile::tempdir().unwrap();
-
     let body = dir.path().join("body");
     fs::write(&body, b"segment").unwrap();
     backend
@@ -85,7 +84,6 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
         backend.upload_conditional(&body, "immutable", ConditionalPut::IfVersion(version)),
         Err(BackendError::PreconditionFailed(_))
     ));
-
     let database_key = "db/main.rdb".to_string();
     let wal = {
         let mut wal = reddb_file::encode_wal_file_header().to_vec();
@@ -153,7 +151,6 @@ fn serverless_archive_contract_holds_on_live_object_storage() {
     let epoch = writer
         .claim_generation_stream(&lease("a", 1), 1, Some(&pointer))
         .expect("first claim");
-
     let mut payload = Vec::new();
     reddb_file::push_serverless_wal_segment_frame(&mut payload, b"f1");
     let (segment, _) = reddb_file::encode_serverless_wal_segment(

@@ -11,7 +11,6 @@ fn open(path: &Path) -> UnifiedStore {
 fn published_file_bytes(store: &UnifiedStore) -> Vec<u8> {
     use reddb_file::VfsFile;
     use std::io::SeekFrom;
-
     store
         .pager()
         .unwrap()

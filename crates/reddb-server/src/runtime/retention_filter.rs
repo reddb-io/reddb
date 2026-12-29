@@ -235,7 +235,6 @@ mod tests {
         assert_eq!(rows("SELECT page FROM clicks"), 2);
         assert_eq!(rows("SELECT page FROM clicks WHERE page = 'a'"), 1);
         assert_eq!(rows("SELECT page FROM clicks ORDER BY page"), 2);
-
         let later = super::current_unix_ms() as u64 + 8 * 86_400_000;
         runtime.sweep_retention_tick_at(64, later);
         runtime

@@ -265,7 +265,6 @@ fn match_like_recursive<I: Iterator<Item = char> + Clone>(
         match (pattern.peek().cloned(), text.peek().cloned()) {
             (None, None) => return true,
             (None, Some(_)) => return false,
-
             (Some('%'), _) => {
                 pattern.next();
                 while pattern.peek() == Some(&'%') {
@@ -285,13 +284,11 @@ fn match_like_recursive<I: Iterator<Item = char> + Clone>(
                     }
                 }
             }
-
             (Some('_'), Some(_)) => {
                 pattern.next();
                 text.next();
             }
             (Some('_'), None) => return false,
-
             (Some(p), Some(t)) => {
                 if p.to_lowercase().next() == t.to_lowercase().next() {
                     pattern.next();
@@ -300,7 +297,6 @@ fn match_like_recursive<I: Iterator<Item = char> + Clone>(
                     return false;
                 }
             }
-
             (Some(_), None) => return false,
         }
     }
@@ -544,11 +540,9 @@ mod tests {
         assert!(pred.evaluate(&Value::text("alice@example.com".to_string())));
         assert!(pred.evaluate(&Value::text("bob@example.com".to_string())));
         assert!(!pred.evaluate(&Value::text("alice@gmail.com".to_string())));
-
         let pred2 = Predicate::like("name", "A_ice");
         assert!(pred2.evaluate(&Value::text("Alice".to_string())));
         assert!(!pred2.evaluate(&Value::text("Alicia".to_string())));
-
         let pred3 = Predicate::like("email", "a%@%.com");
         assert!(pred3.evaluate(&Value::text("alice@example.com".to_string())));
     }
@@ -592,10 +586,8 @@ mod tests {
     #[test]
     fn test_filter_evaluate() {
         let row = make_row();
-
         let filter = Filter::eq("name", Value::text("Alice".to_string()));
         assert!(filter.evaluate(&row));
-
         let filter = Filter::gt("age", Value::Integer(20));
         assert!(filter.evaluate(&row));
     }
@@ -685,11 +677,9 @@ mod tests {
         let pred = Predicate::like("text", "");
         assert!(pred.evaluate(&Value::text("".to_string())));
         assert!(!pred.evaluate(&Value::text("a".to_string())));
-
         let pred = Predicate::like("text", "%");
         assert!(pred.evaluate(&Value::text("anything".to_string())));
         assert!(pred.evaluate(&Value::text("".to_string())));
-
         let pred = Predicate::like("text", "a%b%c");
         assert!(pred.evaluate(&Value::text("abc".to_string())));
         assert!(pred.evaluate(&Value::text("aXXbYYc".to_string())));

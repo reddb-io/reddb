@@ -1702,7 +1702,6 @@ mod tests {
         use crate::replication::ReplicationConfig;
         use crate::{GrpcServerOptions, RedDBGrpcServer};
         use std::time::Duration;
-
         let unknown = |lsn: u64| {
             let member = br#"{"operation":"a_later_one","collection":"items"}"#.to_vec();
             let mut record = ChangeRecord::for_refresh(lsn, lsn, "", vec![member]);
@@ -1967,7 +1966,6 @@ mod tests {
                 seen_lsn = seen_lsn.max(last.lsn);
             }
         }
-
         tx.send(crate::grpc::proto::WalStreamBidiRequest {
             open: None,
             ack: Some(crate::grpc::proto::WalStreamBidiAck {
@@ -2023,7 +2021,6 @@ mod tests {
             std::process::id()
         );
         let _dns_guard = DnsOverrideGuard(dns_endpoint.clone());
-
         let rt1 = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -2055,7 +2052,6 @@ mod tests {
         rt1.spawn(async move {
             let _ = server1.serve_on(listener1).await;
         });
-
         let mut rep_cfg = ReplicationConfig::replica(dns_endpoint.clone());
         rep_cfg.poll_interval_ms = 25;
         let replica = RedDBRuntime::with_options(
@@ -2076,7 +2072,6 @@ mod tests {
         })
         .await
         .expect("replica connected to primary 1");
-
         let p1_clone = primary1.clone();
         let head1 = tokio::task::spawn_blocking(move || {
             p1_clone
@@ -2112,7 +2107,6 @@ mod tests {
         })
         .await
         .expect("wait1");
-
         drop(primary1);
         tokio::task::spawn_blocking(move || {
             rt1.shutdown_timeout(Duration::from_secs(2));
@@ -2143,13 +2137,11 @@ mod tests {
         let task2 = tokio::spawn(async move {
             let _ = server2.serve_on(listener2).await;
         });
-
         TEST_REPLICA_DNS_OVERRIDES
             .get()
             .expect("dns map")
             .write()
             .insert(dns_endpoint.clone(), target2);
-
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let synced = primary2
@@ -2164,7 +2156,6 @@ mod tests {
         })
         .await
         .expect("replica must re-resolve rotated primary endpoint and re-ACK without restart");
-
         let p2_clone = primary2.clone();
         let head2 = tokio::task::spawn_blocking(move || {
             for i in 4..=6i64 {
@@ -2272,7 +2263,6 @@ mod tests {
             "b49-vol-rep".to_string(),
             dns_endpoint.clone(),
         ));
-
         task1.abort();
         let _ = task1.await;
         let primary2 = RedDBRuntime::with_options(
@@ -2376,7 +2366,6 @@ mod tests {
         .expect("replica");
         let replica_id = replica.resolve_replica_id();
         replica.start_replica_loop(endpoint);
-
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if !primary.primary_replica_snapshots().is_empty() {
@@ -2387,7 +2376,6 @@ mod tests {
         })
         .await
         .expect("replica connected to primary");
-
         let p_clone = primary.clone();
         let head = tokio::task::spawn_blocking(move || {
             p_clone
@@ -2410,7 +2398,6 @@ mod tests {
         .await
         .expect("primary writes");
         assert!(head >= 41);
-
         let r_wait = replica.clone();
         tokio::task::spawn_blocking(move || {
             r_wait
@@ -2432,7 +2419,6 @@ mod tests {
             count_res.result.records[0].get("total"),
             Some(&Value::Integer(3 * (40 * 41 / 2)))
         );
-
         primary
             .primary_replication()
             .expect("primary repl")
@@ -2445,7 +2431,6 @@ mod tests {
                 .durable_projection_lsn()
                 >= head
         );
-
         let promoted = replica
             .promote_to_primary_in_process(&replica_id, 2, head)
             .expect("hot promote replica");
@@ -2515,7 +2500,6 @@ mod tests {
         .expect("replica");
         let replica_id = replica.resolve_replica_id();
         replica.start_replica_loop(endpoint);
-
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if !primary.primary_replica_snapshots().is_empty() {
@@ -2526,7 +2510,6 @@ mod tests {
         })
         .await
         .expect("replica connected to primary");
-
         let p_clone = primary.clone();
         let head = tokio::task::spawn_blocking(move || {
             p_clone
@@ -2590,7 +2573,6 @@ mod tests {
         })
         .await
         .expect("wait task");
-
         let plan = replica
             .primary_replica_file_plan()
             .expect("replica file plan");
@@ -2607,7 +2589,6 @@ mod tests {
             segment_count <= 8,
             "B-48 regression: KV overwrites fell off the WAL-first fast path and created {segment_count} relay segments",
         );
-
         for k in 0..20usize {
             let p_val = primary
                 .execute_query(&format!("KV GET bench.k{k}"))
@@ -2648,12 +2629,10 @@ mod tests {
                 .get("value"),
             Some(&Value::text("s-20"))
         );
-
         let p_list = primary.execute_query("KV LIST bench").expect("p list");
         let r_list = replica.execute_query("KV LIST bench").expect("r list");
         assert_eq!(p_list.result.records.len(), 23);
         assert_eq!(r_list.result.records.len(), 23);
-
         let promoted = replica
             .promote_to_primary_in_process(&replica_id, 2, head)
             .expect("hot promote replica");
@@ -2804,7 +2783,6 @@ mod tests {
         )
         .expect("replica");
         replica.start_replica_loop(endpoint);
-
         primary
             .execute_query(
                 "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER)",
@@ -2830,7 +2808,6 @@ mod tests {
         })
         .await
         .expect("empty table, PK index, and secondary index must replicate to replica");
-
         for i in 1..=25i64 {
             primary
                 .execute_query(&format!(
@@ -2856,7 +2833,6 @@ mod tests {
         })
         .await
         .expect("all 25 rows must replicate to replica");
-
         let pk_res = replica
             .execute_query("SELECT id, balance FROM accounts WHERE id = 17")
             .expect("pk lookup on replica");
@@ -3239,7 +3215,6 @@ mod tests {
             drop_elapsed < std::time::Duration::from_secs(2),
             "dropping a replica runtime must stop the background loop promptly, took {drop_elapsed:?}"
         );
-
         let reopened = RedDBRuntime::with_options(options).expect("reopen replica after drop");
         drop(reopened);
     }
@@ -3351,7 +3326,6 @@ mod tests {
             let legacy = rec.encode();
             assert_eq!(peek_compact_change_header(&legacy), None);
         }
-
         let mut truncated = samples[1].encode_compact();
         truncated.pop();
         assert_eq!(peek_compact_change_header(&truncated), None);
@@ -3394,7 +3368,6 @@ mod tests {
             vec![1, 2, 3]
         );
         assert_eq!(target.current_lsn, 3);
-
         let deferred = merge_wal_chunk_into(
             &mut target,
             &mut endpoints,
@@ -3404,7 +3377,6 @@ mod tests {
         )
         .expect("overflow chunk must be deferred");
         assert_eq!(deferred.0.records[0].lsn, 4);
-
         let mut target2 = mk_chunk(&[1], 1, false);
         let deferred_rb = merge_wal_chunk_into(
             &mut target2,
@@ -3511,7 +3483,6 @@ mod tests {
             follow(&replica, sql);
         }
         same(&replica, "before");
-
         let store = replica.db().store();
         let manager = store.get_collection("notes").expect("notes");
         let number = |version: &crate::storage::UnifiedEntity| {
@@ -3534,7 +3505,6 @@ mod tests {
         drop(replica);
         let replica = open(&folder.join("data.rdb"), ReplicationConfig::standalone());
         assert_eq!(numbers(&replica, ALL).len(), 7, "two rows are doubled");
-
         let reader = |sql: &str| {
             set_current_connection_id(77);
             let answer = numbers(&replica, sql);
@@ -3548,7 +3518,6 @@ mod tests {
         assert_eq!(reader(ALL), before);
         reader("COMMIT");
         same(&replica, "repaired");
-
         let killed = directory.path().join("killed");
         copy_tree(&folder, &killed);
         drop(replica);
@@ -3995,7 +3964,6 @@ impl RedDBRuntime {
                 }
                 return;
             }
-
             let replayed_wal_init = match self.replica_replay_watermark() {
                 Ok(applied) => applied.filter(|applied| applied.last_lsn == since_lsn),
                 Err(err) => {

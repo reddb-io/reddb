@@ -478,7 +478,6 @@ mod tests {
         assert_eq!(tracker.apply_lag(9), Some(4));
         assert!(!tracker.progress(9).unwrap().is_caught_up());
         assert_eq!(tracker.apply_lag(99), None);
-
         assert_eq!(tracker.failover_eligible(0), vec![7]);
         assert_eq!(tracker.failover_eligible(10), vec![7, 9]);
     }

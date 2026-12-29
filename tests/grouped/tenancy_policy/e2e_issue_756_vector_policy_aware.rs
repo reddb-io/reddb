@@ -64,7 +64,6 @@ fn setup_vector_collection(rt: &RedDBRuntime, name: &str) {
 #[test]
 fn catalog_advertises_granular_vector_actions() {
     use reddb::auth::action_catalog::{is_valid_action, lookup};
-
     for action in &[
         "vector:read",
         "vector:search",
@@ -203,7 +202,6 @@ fn search_grant_does_not_unlock_artifact_admin_verbs() {
         principal_is_platform_scoped: true,
     };
     let principal = reddb::auth::UserId::platform("alice");
-
     assert!(store.check_policy_authz_with_role(
         &principal,
         "vector:search",
@@ -211,7 +209,6 @@ fn search_grant_does_not_unlock_artifact_admin_verbs() {
         &ctx,
         Role::Write
     ));
-
     for verb in &[
         "vector:artifact:read",
         "vector:artifact:rebuild",
@@ -248,7 +245,6 @@ fn vector_admin_verb_is_independently_grantable() {
         principal_is_platform_scoped: true,
     };
     let principal = reddb::auth::UserId::platform("alice");
-
     assert!(store.check_policy_authz_with_role(
         &principal,
         "vector:admin",

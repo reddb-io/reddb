@@ -154,7 +154,6 @@ impl TurboCollectionState {
                 }
             }
         }
-
         if let Some(manager) = store.get_collection(collection) {
             manager.try_for_each_entity(usize::MAX, |entity| {
                 if let EntityData::Vector(data) = &entity.data {
@@ -190,11 +189,9 @@ impl TurboCollectionState {
         let Some(path) = self.snapshot_path.lock().clone() else {
             return;
         };
-
         if let Some(prev) = self.prev_snapshot_join.lock().take() {
             let _ = prev.join();
         }
-
         let dim = self.dim as u32;
         let expected_dim = self.dim;
         let ids: Vec<EntityId> = self.index.read().persisted_ids().to_vec();

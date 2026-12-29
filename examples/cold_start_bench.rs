@@ -189,7 +189,6 @@ fn main() {
         data_dir.display(),
         remote_dir.display(),
     );
-
     let needs_populate = match scenario {
         Scenario::Warm | Scenario::VolumeOnly => provided_dir.is_none(),
         Scenario::ColdRemote => provided_remote.is_none(),

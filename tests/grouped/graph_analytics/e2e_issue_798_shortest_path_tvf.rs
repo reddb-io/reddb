@@ -19,7 +19,6 @@ fn run_shortest_path(rt: &RedDBRuntime, sql: &str) -> Vec<PathRow> {
         "shortest_path(...) must route through the TVF executor"
     );
     let unified = result.result;
-
     assert_eq!(
         unified.columns,
         vec![
@@ -60,7 +59,6 @@ fn run_shortest_path(rt: &RedDBRuntime, sql: &str) -> Vec<PathRow> {
 fn shortest_path_tvf_returns_ordered_path_rows() {
     let db = PersistentDbPath::new("issue_798_shortest_path_tvf");
     let rt = db.open_runtime();
-
     let a = make_node(&rt, "g", "a");
     let b = make_node(&rt, "g", "b");
     let c = make_node(&rt, "g", "c");
@@ -75,7 +73,6 @@ fn shortest_path_tvf_returns_ordered_path_rows() {
         &rt,
         &format!("SELECT * FROM shortest_path(g, src => {a}, dst => {d})"),
     );
-
     let route: Vec<String> = rows.iter().map(|r| r.node_id.clone()).collect();
     assert_eq!(route, vec![a.clone(), b.clone(), c.clone(), d.clone()]);
     let hops: Vec<i64> = rows.iter().map(|r| r.hop).collect();
@@ -84,12 +81,10 @@ fn shortest_path_tvf_returns_ordered_path_rows() {
         vec![0, 1, 2, 3],
         "hop indices are 0-based and ordered"
     );
-
     assert_eq!(rows[0].cumulative_weight, 0.0);
     assert_eq!(rows[1].cumulative_weight, 1.0);
     assert_eq!(rows[2].cumulative_weight, 2.0);
     assert_eq!(rows[3].cumulative_weight, 3.0, "total path weight");
-
     let rows2 = run_shortest_path(
         &rt,
         &format!("SELECT * FROM shortest_path(g, src => {a}, dst => {d})"),
@@ -104,14 +99,12 @@ fn shortest_path_tvf_returns_ordered_path_rows() {
 fn shortest_path_tvf_unreachable_pair_returns_zero_rows() {
     let db = PersistentDbPath::new("issue_798_shortest_path_unreachable");
     let rt = db.open_runtime();
-
     let a = make_node(&rt, "g", "a");
     let b = make_node(&rt, "g", "b");
     let c = make_node(&rt, "g", "c");
     let d = make_node(&rt, "g", "d");
     make_edge(&rt, "g", &a, &b, 1.0);
     make_edge(&rt, "g", &c, &d, 1.0);
-
     let rows = run_shortest_path(
         &rt,
         &format!("SELECT * FROM shortest_path(g, src => {a}, dst => {d})"),
@@ -123,7 +116,6 @@ fn shortest_path_tvf_unreachable_pair_returns_zero_rows() {
 fn shortest_path_tvf_max_hops_caps_the_route() {
     let db = PersistentDbPath::new("issue_798_shortest_path_max_hops");
     let rt = db.open_runtime();
-
     let a = make_node(&rt, "g", "a");
     let b = make_node(&rt, "g", "b");
     let c = make_node(&rt, "g", "c");
@@ -132,14 +124,12 @@ fn shortest_path_tvf_max_hops_caps_the_route() {
     make_edge(&rt, "g", &b, &c, 1.0);
     make_edge(&rt, "g", &c, &d, 1.0);
     make_edge(&rt, "g", &a, &d, 10.0);
-
     let unbounded = run_shortest_path(
         &rt,
         &format!("SELECT * FROM shortest_path(g, src => {a}, dst => {d})"),
     );
     assert_eq!(unbounded.len(), 4);
     assert_eq!(unbounded.last().unwrap().cumulative_weight, 3.0);
-
     let capped = run_shortest_path(
         &rt,
         &format!("SELECT * FROM shortest_path(g, src => {a}, dst => {d}, max_hops => 1)"),

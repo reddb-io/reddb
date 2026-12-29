@@ -32,7 +32,6 @@ fn spawn_server(tag: &str) -> (support::TempDataDir, String) {
     });
     thread::sleep(Duration::from_millis(80));
     let addr = addr.to_string();
-
     let ddl = r#"{"query": "CREATE TABLE events (id INTEGER, name TEXT)"}"#;
     let (status, body) = http_post(&addr, "/query", ddl, None);
     assert_eq!(status, 200, "ddl failed: {body}");
@@ -176,7 +175,6 @@ fn batch_idempotency_key_replay_does_not_re_execute() {
     let body1 = r#"[{"fields": {"id": 10, "name": "only-once"}}]"#;
     let (s1, r1) = http_post(&addr, "/collections/events/batch", body1, Some("k-abc"));
     assert_eq!(s1, 200, "{r1}");
-
     let body2 = r#"[{"fields": {"id": 99, "name": "should-not-land"}}]"#;
     let (s2, r2) = http_post(&addr, "/collections/events/batch", body2, Some("k-abc"));
     assert_eq!(s2, 200, "{r2}");
@@ -311,7 +309,6 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
             .any(|action| contains_bytes(action, b"red.batch.idempotency")),
         "the committed rows and durable idempotency receipt must share one TxCommitBatch"
     );
-
     first.stop();
 
     let mut second = spawn_server_process(&path, port);

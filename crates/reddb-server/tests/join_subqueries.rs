@@ -428,7 +428,6 @@ fn a_column_of_the_outer_row_is_refused_at_every_depth() {
     }
     let kept = "SELECT id FROM emp ORDER BY id";
     assert_eq!(rows(&runtime, kept), ["1", "2", "3", "4"]);
-
     for select in [
         "SELECT id FROM emp WHERE dept = 20",
         "SELECT pid AS dept FROM pick WHERE amt > 100 ORDER BY dept",

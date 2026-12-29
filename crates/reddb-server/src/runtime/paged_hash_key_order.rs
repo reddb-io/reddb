@@ -184,7 +184,6 @@ mod tests {
             .map(|pair| stored(&[KeyOrder::Signed, KeyOrder::Text], pair))
             .collect();
         assert!(pairs.is_sorted_by(|a, b| a < b));
-
         let pair = [Value::Integer(1), Value::text("zq901secret")];
         let key = stored(&[KeyOrder::Signed, KeyOrder::Text], &pair);
         assert_eq!(&key[8..16], b"zq901sec");

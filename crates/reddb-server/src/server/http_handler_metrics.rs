@@ -239,7 +239,6 @@ impl HttpHandlerMetrics {
                 );
             }
         }
-
         let _ = writeln!(
             body,
             "# HELP http_active_handler_threads Live admitted HTTP/HTTPS requests holding a limiter permit."
@@ -255,7 +254,6 @@ impl HttpHandlerMetrics {
             "http_active_handler_threads{{transport=\"https\"}} {}",
             current
         );
-
         let _ = writeln!(
             body,
             "# HELP http_handler_cap Configured maximum admitted in-flight HTTP/HTTPS requests."
@@ -325,7 +323,6 @@ impl HttpHandlerMetrics {
             );
             execution.render_gate_metrics(body);
         }
-
         let _ = writeln!(
             body,
             "# HELP http_handler_rejected_total HTTP/HTTPS handler rejections by reason since process start."
@@ -342,7 +339,6 @@ impl HttpHandlerMetrics {
                 );
             }
         }
-
         let _ = writeln!(
             body,
             "# HELP http_handler_duration_seconds Wall-clock handler duration per transport."
@@ -380,7 +376,6 @@ impl HttpHandlerMetrics {
                 inf
             );
         }
-
         let _ = writeln!(
             body,
             "# HELP http_execution_queue_wait_seconds Time an admitted HTTP request waited for an engine worker."
@@ -475,7 +470,6 @@ mod tests {
         let execution = ExecutionAdmission::new(2, 2);
         let mut body = String::new();
         m.render_with_execution(&mut body, &limiter, &execution);
-
         assert!(body
             .contains("http_handler_duration_seconds_bucket{transport=\"http\",le=\"0.005\"} 1"));
         assert!(

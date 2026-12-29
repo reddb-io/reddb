@@ -125,7 +125,6 @@ impl CertAuthenticator {
                     ))?
             }
         };
-
         let role = if self.config.map_to_existing_users {
             match lookup_user(&username) {
                 Some(user) => user.role,

@@ -121,7 +121,6 @@ async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
             .all(|(tag, _)| *tag != b'D' && *tag != b'E'),
         "{after_describe:?}"
     );
-
     write_frontend_frame(
         &mut stream,
         b'B',
@@ -391,7 +390,6 @@ async fn postgres_extended_execute_runs_after_a_definition_changed() {
     )
     .await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(&mut stream, b'Q', query_body("BEGIN")).await;
     let begun = read_until_ready(&mut stream).await;
     assert_eq!(begun.last().unwrap().1, b"T");
@@ -984,7 +982,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
-
     for sql in [
         r#"CREATE TABLE laravel_items (
             "id" bigserial not null primary key,
@@ -1003,7 +1000,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
             "{sql} failed: {frames:?}"
         );
     }
-
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -1032,7 +1028,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
         rows[0][3].as_deref(),
         Some(b"2026-12-10 06:40:00+00".as_slice())
     );
-
     let binary_jsonb = [b"\x01".as_slice(), br#"{"source":"pgwire"}"#].concat();
     let pg_ts_micros = 850_200_000_000_000_i64.to_be_bytes();
     write_frontend_frame(
@@ -1090,7 +1085,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
         rows[0][3].as_deref(),
         Some(b"2026-12-10 06:40:00+00".as_slice())
     );
-
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -1137,7 +1131,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
         frames.iter().any(|(tag, _)| *tag == b'E'),
         "NULL insert should fail after SET NOT NULL"
     );
-
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -1160,7 +1153,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
         !frames.iter().any(|(tag, _)| *tag == b'E'),
         "NULL insert should succeed after DROP NOT NULL: {frames:?}"
     );
-
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -1222,7 +1214,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     let uc = EntityUseCases::new(&runtime);
     let mixed = "mixed_compat_col";
-
     uc.create_row(CreateRowInput {
         collection: mixed.into(),
         fields: vec![("title".into(), Value::text("table_item"))],
@@ -1231,7 +1222,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
         vector_links: vec![],
     })
     .unwrap();
-
     uc.create_row(CreateRowInput {
         collection: mixed.into(),
         fields: vec![(
@@ -1243,7 +1233,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
         vector_links: vec![],
     })
     .unwrap();
-
     uc.create_node(CreateNodeInput {
         collection: mixed.into(),
         label: "n1".into(),
@@ -1255,7 +1244,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
         node_links: vec![],
     })
     .unwrap();
-
     uc.create_node(CreateNodeInput {
         collection: mixed.into(),
         label: "n2".into(),
@@ -1277,7 +1265,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
         ))
         .expect("query by rcollection");
     assert_eq!(by_rcollection.result.records.len(), 4);
-
     let by_collection = runtime
         .execute_query(&format!(
             "SELECT rcollection, collection, rkind, title FROM ANY WHERE collection = '{mixed}'"
@@ -1294,7 +1281,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
         .records
         .iter()
         .any(|r| r.get("rkind") == Some(&Value::text("node"))));
-
     let by_custom_prop = runtime
         .execute_query(
             "SELECT rcollection, collection, title FROM ANY WHERE collection = 'user_custom_tag'",

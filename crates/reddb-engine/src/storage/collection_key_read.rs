@@ -133,7 +133,6 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Mutex;
-
     #[derive(Default)]
     pub(crate) struct Pages {
         pages: Mutex<BTreeMap<u32, Arc<Page>>>,

@@ -148,7 +148,6 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
     for file in &files {
         let records: Vec<Record<DefaultColumnType>> = parse_file(file)
             .unwrap_or_else(|e| panic!("parse corpus {} failed: {e}", file.display()));
-
         let runtime = persistent_test_runtime("surface-rql-sqlite-equivalence");
         let sqlite = SqliteConnection::open_in_memory()
             .expect("open in-memory SQLite oracle for differential conformance");
@@ -224,7 +223,6 @@ fn standard_sql_corpus_matches_sqlite_oracle() {
         compared > 0,
         "differential harness compared no queries; the corpus produced no runnable SELECTs"
     );
-
     eprintln!(
         "RQL-vs-SQLite differential conformance: {compared} queries matched the SQLite oracle; \
          {} pinned divergence(s) excluded:",

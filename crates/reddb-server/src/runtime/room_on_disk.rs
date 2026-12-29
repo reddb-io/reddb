@@ -194,10 +194,8 @@ mod tests {
         assert_eq!(status.health.state, HealthState::Degraded);
         assert!(status.health.allows_serving_traffic() && !status.is_ready());
         assert!(status.readiness.query && !status.readiness.write);
-
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES + MB));
         refused(&runtime, "INSERT INTO t (id, n) VALUES (4, 0)");
-
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 8 * 5 - 1));
         run("DELETE FROM t WHERE id = 1");
         run("DROP TABLE gone");
@@ -205,7 +203,6 @@ mod tests {
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 2 - 1));
         refused(&runtime, "DELETE FROM t WHERE id = 2");
         assert_eq!(rows(&runtime), [2, 3]);
-
         store.set_free_disk_for_test(Some(1024 * MB));
         assert!(runtime.probe_status().is_ready());
         run("INSERT INTO t (id, n) VALUES (4, 0)");
@@ -433,7 +430,6 @@ mod tests {
         assert!(error.contains("as a whole: t. "), "{error}");
         assert_eq!(store.write_failure(), None, "no restart is needed");
         assert_eq!(rows(&runtime).len() as i64, left);
-
         run("DELETE FROM other WHERE id = 1");
         let put_off = runtime.checkpoint_deferring_read_collections();
         assert_eq!(put_off.expect("saved"), Some(vec!["t".to_string()]));
@@ -493,7 +489,6 @@ mod tests {
         let health = format!("{:?}", runtime.probe_status().health);
         assert!(health.contains("the disk is almost full"), "{health}");
         assert!(!health.contains("late"), "{health}");
-
         store.set_free_disk_for_test(Some(8 * MB));
         let error = delete();
         assert!(!error.contains("The log for the replicas"), "{error}");
@@ -532,7 +527,6 @@ mod tests {
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 2 - 1));
         refused(&runtime, "DELETE FROM t WHERE id = 1");
         is_saved(before);
-
         store.set_free_disk_for_test(None);
         run("CREATE TABLE more (id INTEGER, v TEXT)");
         fill("more");

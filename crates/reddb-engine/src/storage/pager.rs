@@ -327,7 +327,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     pub fn wal_barrier(&self) -> &W {
         &self.wal
     }
-
     #[inline]
     pub fn required_capabilities(&self) -> u64 {
         self.required_capabilities_cache
@@ -430,12 +429,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.writeback_failed
             .store(true, std::sync::atomic::Ordering::Release);
     }
-
     #[doc(hidden)]
     pub fn with_file<T>(&self, operation: impl FnOnce(&mut F) -> T) -> Result<T, PagerError> {
         Ok(operation(&mut *self.file_write()?))
     }
-
     #[doc(hidden)]
     pub fn with_file_shared<T>(&self, operation: impl FnOnce(&F) -> T) -> Result<T, PagerError> {
         Ok(operation(&*self.file_read()?))
@@ -445,11 +442,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if self.config.read_only {
             return Err(PagerError::ReadOnly);
         }
-
         let initial_page_count = FIRST_ALLOCATABLE_PAGE;
         let header_page = Page::new_header_page(initial_page_count);
         self.header_write()?.page_count = initial_page_count;
-
         self.write_page_raw(0, &header_page)?;
         let mut metadata_page = Page::new(PageType::Header, 1);
         metadata_page.update_checksum();
@@ -458,7 +453,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         vault_page.update_checksum();
         self.write_page_raw(2, &vault_page)?;
         self.clear_dwb_zone()?;
-
         let mut slot = superblock_slot_image(header_page.as_bytes());
         self.write_superblock_slot(&mut slot, 0, 1)?;
         self.write_superblock_slot(&mut slot, 1, 2)?;
@@ -466,7 +460,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT as u8,
             std::sync::atomic::Ordering::Release,
         );
-
         self.sync()?;
 
         Ok(())
@@ -504,7 +497,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let mut file = self.file_write()?;
         Ok(pager_io::read_superblock_zone(&mut *file)?)
     }
-
     #[doc(hidden)]
     pub fn newest_superblock(&self) -> Result<NewestSuperblock, PagerError> {
         let zone = self.read_superblock_zone()?;
@@ -562,7 +554,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(())
     }
-
     #[doc(hidden)]
     pub fn commit_superblock(
         &self,
@@ -809,7 +800,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             self.required_capabilities_cache
                 .store(cached_caps, std::sync::atomic::Ordering::Release);
         }
-
         {
             let mut freelist = self.freelist_write()?;
             *freelist = FreeList::from_header(freelist_head, 0);
@@ -1161,7 +1151,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 self.read_page_raw_no_checksum(page_id)
             })
         };
-
         let Some(_ownership) = self.ownership_mutations.try_lock() else {
             return self.read_outside_epoch(page_id, read);
         };
@@ -1173,9 +1162,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             super::scan_metrics::record(|m| m.page_cache_hits += 1);
             return Ok(Some((page, true)));
         }
-
         let page = read()?;
-
         let evicted_dirty = match strategy {
             Some(ctx) => self
                 .cache
@@ -1237,9 +1224,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             self.fence_required_capabilities(compact)?;
         }
         self.capture_page_before_write(page_id)?;
-
         page.update_checksum();
-
         match strategy {
             Some(ctx) => {
                 for dirty_page in self.cache.insert_dirty_with_strategy(page_id, page, ctx) {
@@ -1264,7 +1249,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
 
         self.capture_page_before_write(page_id)?;
-
         if let Some(dirty_page) = self.cache.insert_dirty(page_id, page) {
             self.write_evicted_dirty_page(dirty_page, Some(page_id))?;
         }
@@ -1291,7 +1275,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if self.config.read_only {
             return Err(PagerError::ReadOnly);
         }
-
         let page_id = if self.batch_active()? {
             let mut header = self.header_write()?;
             let id = header.page_count;
@@ -1318,7 +1301,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         };
 
         let page = Page::new(page_type, page_id);
-
         if let Some(dirty_page) = self.cache.insert_dirty(page_id, page.clone()) {
             self.write_evicted_dirty_page(dirty_page, Some(page_id))?;
         }
@@ -1631,7 +1613,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if trunk_id == 0 {
             return Ok(None);
         }
-
         let (trunk, pages) = self.read_free_trunk(trunk_id)?;
         let mut journaled = false;
         self.record_ownership(|wal| {
@@ -1790,9 +1771,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         drop(deferred);
 
         self.record_ownership(|wal| wal.retire_pages(&[page_id]))?;
-
         self.cache.remove(page_id);
-
         let mut freelist = self.freelist_write()?;
         freelist.free(page_id);
 
@@ -2230,7 +2209,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if self.config.read_only {
             return Ok(false);
         }
-
         let trunks = {
             let mut freelist = self.freelist_write()?;
             if freelist.is_dirty() {
@@ -2293,7 +2271,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if self.write_cached_pages(usize::MAX)? != 0 {
             synced_after_writes = false;
         }
-
         if !batch_active && *self.header_dirty_lock()? {
             self.write_header()?;
             synced_after_writes = true;
@@ -2301,7 +2278,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
 
         Ok(synced_after_writes)
     }
-
     const FLUSH_BATCH_PAGES: usize = 256;
 
     fn write_cached_pages(&self, max: usize) -> Result<usize, PagerError> {
@@ -2406,7 +2382,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if self.config.read_only || self.batch_active()? {
             return Ok(0);
         }
-
         if !self.is_clean_on_disk()? {
             self.sync()?;
         }
@@ -2442,7 +2417,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 .set_known_total_free(exact_total_free);
             return Ok(0);
         }
-
         let mut overflow_alloc = false;
         let trunks = inspected.flush_to_trunks_avoiding(0, &reclaimed_trunks, || {
             overflow_alloc = true;
@@ -2493,7 +2467,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             *self.freelist_write()? = inspected;
             header.clone()
         };
-
         {
             let _publication = self
                 .superblock_publication
@@ -3017,7 +2990,6 @@ mod positional_io_tests {
             pager.sync().expect("sync writer");
             ids
         };
-
         let file = vfs
             .open(&guard.0, OpenMode::read_only())
             .expect("reopen read-only");
@@ -3360,7 +3332,6 @@ mod positional_io_tests {
         pager
             .enable_deferred_reclamation()
             .expect("enable deferred reclamation");
-
         let make_payload = |idx: usize, len: usize| -> Vec<u8> {
             let mut out = vec![0u8; len];
             let mut state = (idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xfeed_face;
@@ -3372,7 +3343,6 @@ mod positional_io_tests {
             }
             out
         };
-
         let tree = BTree::new_verified(Arc::clone(&pager)).expect("verified btree");
         let mut batch1: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(260);
         for i in 0..260usize {
@@ -3406,7 +3376,6 @@ mod positional_io_tests {
             dirty_after_bulk < 64,
             "streamed overflow pages must bypass PageCache (dirty_count={dirty_after_bulk})"
         );
-
         let mut batch2: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(120);
         for i in 260..380usize {
             let key = (i as u64).to_be_bytes().to_vec();
@@ -3447,7 +3416,6 @@ mod positional_io_tests {
             .expect("proof root");
         pager.sync().expect("final pager sync");
         drop(tree);
-
         let raw = Arc::try_unwrap(pager)
             .ok()
             .expect("sole pager owner")

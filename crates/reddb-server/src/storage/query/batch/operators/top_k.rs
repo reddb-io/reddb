@@ -485,7 +485,6 @@ pub(crate) fn can_occlude_chunk(
     let Some(bound) = &zone.bound else {
         return false;
     };
-
     match (bound, worst_lead) {
         (ZoneBound::Int64 { min, max }, SortCell::Int64(w)) => match lead_key.direction {
             SortDirection::Asc => *min > *w,
@@ -685,7 +684,6 @@ impl TopKHeap {
     fn observe_row(&mut self, batch: &ColumnBatch, batch_idx: usize, row: usize, cap: usize) {
         let lead_spec = &self.spec.order_by[0];
         let lead_cell = SortCell::from_value_ref(batch.value(row, lead_spec.column));
-
         if self.heap.len() >= cap {
             if let Some(worst) = self.heap.peek() {
                 let lead_ord = cmp_cell_sql(&lead_cell, &worst.sort_keys[0], lead_spec);
@@ -700,7 +698,6 @@ impl TopKHeap {
         for key_spec in &self.spec.order_by[1..] {
             sort_keys.push(SortCell::from_value_ref(batch.value(row, key_spec.column)));
         }
-
         if self.heap.len() >= cap {
             if let Some(worst) = self.heap.peek() {
                 let mut ord = Ordering::Equal;
@@ -874,7 +871,6 @@ pub fn batch_top_k_with_zones(
             start = end;
         }
     }
-
     let mut order: Vec<usize> = (0..chunks.len()).collect();
     order.sort_by(|&ia, &ib| {
         cmp_zones_best_first(chunks[ia].2.as_ref(), chunks[ib].2.as_ref(), &lead_key)
@@ -1013,7 +1009,6 @@ mod tests {
         );
         let zones = build_chunk_zone_maps(std::slice::from_ref(&batch), 0);
         assert_eq!(zones.len(), 16);
-
         let asc_spec = TopKSpec::new(vec![SortKeySpec::asc(0)], 10);
         let (asc_actual, asc_stats) =
             batch_top_k_with_zones(std::slice::from_ref(&batch), Some(&zones), None, &asc_spec);
@@ -1022,7 +1017,6 @@ mod tests {
         assert_eq!(asc_stats.chunks_total, 16);
         assert_eq!(asc_stats.chunks_occluded, 15);
         assert_eq!(asc_stats.chunks_scanned, 1);
-
         let desc_spec = TopKSpec::new(vec![SortKeySpec::desc(0)], 10);
         let (desc_actual, desc_stats) =
             batch_top_k_with_zones(std::slice::from_ref(&batch), Some(&zones), None, &desc_spec);
@@ -1052,7 +1046,6 @@ mod tests {
                 nullable: false,
             },
         ]));
-
         let total = 4 * SOA_L2_CHUNK_ROWS;
         let mut k1 = Vec::with_capacity(total);
         let mut k1_v = Vec::with_capacity(total);
@@ -1153,7 +1146,6 @@ mod tests {
                 }
             }
         }
-
         let asc_nulls_last = TopKSpec::new(
             vec![
                 SortKeySpec::asc(0).with_nulls(NullsOrder::NullsLast),
@@ -1169,7 +1161,6 @@ mod tests {
             stats.chunks_occluded >= 1,
             "all-NULL chunk must be occluded under ASC NULLS LAST when boundary is non-null"
         );
-
         let asc_nulls_first = TopKSpec::new(
             vec![
                 SortKeySpec::asc(0).with_nulls(NullsOrder::NullsFirst),

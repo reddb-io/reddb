@@ -373,7 +373,6 @@ impl PointInTimeRecovery {
                 plan.snapshot_key
             )));
         }
-
         match &plan.snapshot_sha256 {
             Some(expected) => {
                 let computed = reddb_file::SnapshotManifest::compute_snapshot_sha256(dest_path)
@@ -423,9 +422,7 @@ impl PointInTimeRecovery {
         let mut recovered_to_lsn = plan.base_lsn;
         let mut read_to_lsn = plan.base_lsn;
         let mut recovered_to_time = plan.snapshot_time;
-
         let applier = LogicalChangeApplier::new(plan.base_lsn);
-
         let mut prev_segment_sha: Option<String> = None;
         let mut reached_target = false;
 
@@ -460,7 +457,6 @@ impl PointInTimeRecovery {
                     );
                 }
             }
-
             if let Some(m) = manifest.as_ref() {
                 if segment_idx == 0 && m.prev_hash.is_some() {
                     if let Some(key) = &plan.previous_wal_segment {

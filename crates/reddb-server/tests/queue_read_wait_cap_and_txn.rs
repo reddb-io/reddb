@@ -15,7 +15,6 @@ fn wait_above_default_cap_is_rejected_with_explicit_message() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qwait_cap_default");
     exec(&rt, "QUEUE GROUP CREATE qwait_cap_default workers");
-
     let started = Instant::now();
     let err = rt
         .execute_query("QUEUE READ qwait_cap_default GROUP workers CONSUMER c1 COUNT 1 WAIT 999h")
@@ -56,7 +55,6 @@ fn wait_above_operator_set_cap_is_rejected_with_active_cap_value() {
         msg.contains("queue.max_wait_ms"),
         "error should name the cap key, got: {msg:?}"
     );
-
     let read = rt
         .execute_query("QUEUE READ qwait_cap_tight GROUP workers CONSUMER c1 COUNT 1 WAIT 250ms")
         .expect("WAIT at the cap should be accepted");
@@ -86,9 +84,7 @@ fn wait_inside_explicit_transaction_is_rejected_as_autocommit_only() {
         elapsed < Duration::from_millis(500),
         "rejection should be immediate, no parking, elapsed={elapsed:?}"
     );
-
     exec(&rt, "ROLLBACK");
-
     let read = rt
         .execute_query("QUEUE READ qwait_txn GROUP workers CONSUMER c1 COUNT 1 WAIT 100ms")
         .expect("autocommit WAIT after rollback should be accepted");

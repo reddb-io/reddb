@@ -277,7 +277,6 @@ impl UnifiedExecutor {
         let mut stats = QueryStats::default();
         let effective_filter = effective_graph_filter(query);
         let effective_projections = effective_graph_projections(query);
-
         let matches = self.match_pattern_on(graph, query, effective_filter.as_ref(), &mut stats)?;
 
         for matched in matches {
@@ -302,10 +301,8 @@ impl UnifiedExecutor {
         query: &PathQuery,
     ) -> Result<UnifiedResult, ExecutionError> {
         let mut result = UnifiedResult::empty();
-
         let mut queue: VecDeque<(String, GraphPath)> = VecDeque::new();
         let mut visited: HashSet<String> = HashSet::new();
-
         let start_ids = self.resolve_selector_on(graph, &query.from);
 
         for start in start_ids {
@@ -330,7 +327,6 @@ impl UnifiedExecutor {
                 result.records.push(record);
                 continue;
             }
-
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&current) {
                 if !query.via.is_empty() && !query.via.iter().any(|via| via == edge_type.as_str()) {
                     continue;
@@ -366,11 +362,9 @@ impl UnifiedExecutor {
                     _ => None,
                 } {
                     let mut ids = Vec::new();
-
                     if let Some(node_id) = self.index.get_node_for_row(table_id, row_id) {
                         ids.push(node_id);
                     }
-
                     if ids.is_empty() {
                         ids.extend(graph.iter_nodes().filter_map(|node| {
                             let table_ref = node.table_ref?;
@@ -554,7 +548,6 @@ impl UnifiedExecutor {
         if pattern.nodes.is_empty() {
             return Ok(Vec::new());
         }
-
         let first = &pattern.nodes[0];
         let comparison = self.first_node_comparison(pattern, filter);
         let mut matches = self.find_matching_nodes_on(graph, first, comparison, stats)?;
@@ -638,11 +631,9 @@ impl UnifiedExecutor {
         stats: &mut QueryStats,
     ) -> Result<Vec<PatternMatch>, ExecutionError> {
         let mut matches = Vec::new();
-
         for node in graph.iter_nodes() {
             self.check_work(1)?;
             stats.nodes_scanned += 1;
-
             if let Some(ref expected) = pattern.node_label {
                 let expected_id = graph.registry.lookup(Namespace::Node, expected);
                 match expected_id {
@@ -650,7 +641,6 @@ impl UnifiedExecutor {
                     _ => continue,
                 }
             }
-
             let mut match_props = true;
             for prop_filter in &pattern.properties {
                 if !self.eval_node_property_filter(&node, prop_filter) {
@@ -687,7 +677,6 @@ impl UnifiedExecutor {
         mut retain: impl FnMut(usize, &StoredNode) -> bool,
     ) -> Result<Vec<PatternMatch>, ExecutionError> {
         let mut extended = Vec::new();
-
         let target_pattern = node_patterns
             .iter()
             .find(|n| n.alias == edge_pattern.to)
@@ -706,7 +695,6 @@ impl UnifiedExecutor {
                     edge_pattern.from
                 ))
             })?;
-
             let edges: Vec<_> = match edge_pattern.direction {
                 EdgeDirection::Outgoing => graph
                     .outgoing_edges(&source_node.id)
@@ -737,13 +725,11 @@ impl UnifiedExecutor {
             for (etype, other_id, weight, is_outgoing) in edges {
                 self.check_work(1)?;
                 stats.edges_scanned += 1;
-
                 if let Some(ref expected) = edge_pattern.edge_label {
                     if etype.as_str() != expected.as_str() {
                         continue;
                     }
                 }
-
                 let target_id = &other_id;
 
                 if let Some(target_node) = graph.get_node(target_id) {
@@ -754,7 +740,6 @@ impl UnifiedExecutor {
                             _ => continue,
                         }
                     }
-
                     let mut match_props = true;
                     for prop_filter in &target_pattern.properties {
                         if !self.eval_node_property_filter(&target_node, prop_filter) {
@@ -1012,7 +997,6 @@ impl UnifiedExecutor {
 
     fn project_match(&self, matched: PatternMatch, projections: &[Projection]) -> UnifiedRecord {
         let mut record = UnifiedRecord::new();
-
         for proj in projections {
             match proj {
                 Projection::Field(field, alias) => {
@@ -1112,11 +1096,8 @@ impl UnifiedExecutor {
             ));
         }
         let left_result = self.execute(&query.left)?;
-
         let right_result = self.execute(&query.right)?;
-
         let mut result = UnifiedResult::empty();
-
         for left in &left_result.records {
             let left_value = self.get_join_value(&query.on.left_field, left);
 
@@ -1133,7 +1114,6 @@ impl UnifiedExecutor {
                     result.push(merged);
                 }
             }
-
             if matches!(query.join_type, JoinType::LeftOuter) {
                 if !right_result
                     .records
@@ -1151,14 +1131,11 @@ impl UnifiedExecutor {
     fn exec_path(&self, query: &PathQuery) -> Result<UnifiedResult, ExecutionError> {
         let mut result = UnifiedResult::empty();
         let mut stats = QueryStats::default();
-
         let start_nodes = self.resolve_selector(&query.from, &mut stats)?;
-
         let target_nodes: HashSet<String> = self
             .resolve_selector(&query.to, &mut stats)?
             .into_iter()
             .collect();
-
         for start_id in start_nodes {
             let paths = self.bfs_paths(
                 &start_id,
@@ -1234,23 +1211,18 @@ impl UnifiedExecutor {
             let Some(current_node) = current_path.nodes.last() else {
                 continue;
             };
-
             if targets.contains(current_node) && !current_path.is_empty() {
                 paths.push(current_path.clone());
                 continue;
             }
-
             if current_path.len() >= max_length as usize {
                 continue;
             }
-
             for (edge_type, target_id, weight) in self.graph.outgoing_edges(current_node) {
                 stats.edges_scanned += 1;
-
                 if !via.is_empty() && !via.iter().any(|v| v == edge_type.as_str()) {
                     continue;
                 }
-
                 if visited.contains(&target_id) {
                     continue;
                 }

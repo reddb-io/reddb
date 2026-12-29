@@ -24,7 +24,6 @@ fn prepared_bound_string_is_treated_as_literal_not_sql() {
         parameterised.parameter_count, 1,
         "exactly one literal should have been parameterised"
     );
-
     let payload = "'; DROP TABLE users; --";
     let bound = bind_parameterized_query(
         &parameterised.shape,
@@ -52,7 +51,6 @@ fn prepared_bound_string_is_treated_as_literal_not_sql() {
         Expr::Literal { value, .. } => value,
         other => panic!("rhs should be a Literal post-bind, got {:?}", other),
     };
-
     let s = match &bound_value {
         Value::Text(s) => s.as_ref(),
         other => panic!("bound value should be String, got {:?}", other),
@@ -105,7 +103,6 @@ fn rls_policy_body_with_comment_metacharacters_parses_as_literal() {
         s, "'; -- ",
         "literal must preserve injection-shaped bytes verbatim"
     );
-
     assert_eq!(policy.name, "p");
     assert_eq!(policy.table, "users");
 }
@@ -118,7 +115,6 @@ fn ask_path_does_not_re_execute_llm_output_as_sql() {
         other => panic!("expected Ask, got {:?}", other),
     };
     assert_eq!(ask.question, "who owns the users table");
-
     let _ = (
         &ask.question,
         &ask.collection,
@@ -130,14 +126,12 @@ fn ask_path_does_not_re_execute_llm_output_as_sql() {
         &ask.plan_only,
     );
     assert!(!ask.plan_only);
-
     let parsed = parse_multi("ASK 'who owns passport FDD-12313?' PLAN").expect("parse ASK PLAN");
     let ask = match parsed {
         QueryExpr::Ask(a) => a,
         other => panic!("expected Ask, got {:?}", other),
     };
     assert!(ask.plan_only);
-
     let parsed = parse_multi("ASK '''; DROP TABLE users; --'").expect("parse ASK with payload");
     let ask = match parsed {
         QueryExpr::Ask(a) => a,

@@ -628,7 +628,6 @@ mod tests {
         let reg = ModelRegistry::with_backend(backend.clone());
         reg.register_version("m", fresh_version(), true).unwrap();
         reg.register_version("m", fresh_version(), true).unwrap();
-
         let reg2 = ModelRegistry::with_backend(backend);
         let active = reg2.get_active("m").unwrap().unwrap();
         assert_eq!(active.version, 2);

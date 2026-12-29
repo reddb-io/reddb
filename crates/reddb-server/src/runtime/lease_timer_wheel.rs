@@ -72,7 +72,6 @@ impl LeaseTimerWheel {
                     }
                     None => Duration::from_secs(3600),
                 };
-
                 let mut state = if sleep_for > Duration::ZERO {
                     let (guard, _) = self
                         .cvar
@@ -85,7 +84,6 @@ impl LeaseTimerWheel {
                 } else {
                     state
                 };
-
                 let now = Instant::now();
                 let mut ids = Vec::new();
                 while let Some((&fire_time, _)) = state.schedule.iter().next() {
@@ -100,7 +98,6 @@ impl LeaseTimerWheel {
                 }
                 ids
             };
-
             for id in fired {
                 if !handler(id) {
                     return;
@@ -148,7 +145,6 @@ mod tests {
         let fired = Arc::new(AtomicUsize::new(0));
         let fired_clone = Arc::clone(&fired);
         let wheel_clone = Arc::clone(&wheel);
-
         wheel.schedule("lease-1".to_string(), Instant::now() + ms(50));
 
         let t = thread::spawn(move || {
@@ -196,7 +192,6 @@ mod tests {
         let wheel_clone = Arc::clone(&wheel);
         let total = Arc::new(AtomicUsize::new(0));
         let total_clone = Arc::clone(&total);
-
         let deadline = Instant::now() + ms(100);
         wheel.schedule("a".to_string(), deadline);
         wheel.schedule("b".to_string(), deadline);
@@ -241,7 +236,6 @@ mod tests {
         let fire_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
         let fire_times_clone = Arc::clone(&fire_times);
         let wheel_clone = Arc::clone(&wheel);
-
         let start = Instant::now();
         wheel.schedule("x".to_string(), start + ms(50));
         wheel.schedule("x".to_string(), start + ms(150));
@@ -271,7 +265,6 @@ mod tests {
         let t = thread::spawn(move || {
             wheel_clone.run_until_shutdown(|_| true);
         });
-
         thread::sleep(ms(20));
         wheel.shutdown();
         t.join().unwrap();
@@ -295,7 +288,6 @@ mod tests {
                 true
             });
         });
-
         thread::sleep(ms(50));
         assert_eq!(
             fired.load(Ordering::SeqCst),

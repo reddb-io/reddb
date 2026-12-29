@@ -216,7 +216,6 @@ fn secret_ref_guard_rejects_depth_two_chain_at_write() {
 
     rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
         .expect("create vault");
-
     rt.execute_query(&format!(
         r#"VAULT PUT {secrets}.chain = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"api_key"}}"#
     ))
@@ -253,7 +252,6 @@ fn secret_ref_guard_rejects_cycle_at_write() {
 
     rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
         .expect("create vault");
-
     rt.execute_query(&format!(
         r#"VAULT PUT {secrets}.loop = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"loop"}}"#
     ))
@@ -287,14 +285,12 @@ fn secret_ref_guard_read_backstop_when_store_contains_chain() {
 
     rt.execute_query(&format!("CREATE VAULT {secrets} WITH OWN MASTER KEY"))
         .expect("create vault");
-
     rt.execute_query(&format!("VAULT PUT {secrets}.api_key = 'sk-original-708'"))
         .expect("seed plaintext vault");
     rt.execute_query(&format!(
         "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.api_key)"
     ))
     .expect("put depth-1 config secret_ref");
-
     rt.execute_query(&format!(
         r#"VAULT ROTATE {secrets}.api_key = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"deeper"}}"#
     ))
@@ -328,7 +324,6 @@ fn secret_ref_guard_allows_depth_one_reference() {
         .expect("create vault");
     rt.execute_query(&format!("VAULT PUT {secrets}.api_key = 'sk-flat-708'"))
         .expect("seed plaintext vault");
-
     rt.execute_query(&format!(
         "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.api_key)"
     ))

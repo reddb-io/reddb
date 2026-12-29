@@ -60,7 +60,6 @@ fn create_slo_descriptor_persists_and_reads_from_catalog() {
     assert_eq!(text(row, "metric"), "infra.api.success_ratio");
     assert!((float(row, "target") - 0.999).abs() < f64::EPSILON);
     assert_eq!(integer(row, "window_ms"), 30 * 86_400_000);
-
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,

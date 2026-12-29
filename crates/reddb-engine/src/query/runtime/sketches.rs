@@ -565,12 +565,10 @@ mod tests {
         let mut single_plus_empty = single.clone();
         single_plus_empty.merge(&empty);
         assert_eq!(single_plus_empty, single);
-
         assert!(HyperLogLog::with_precision(3).is_none());
         assert!(HyperLogLog::with_precision(19).is_none());
         assert_eq!(HyperLogLog::with_precision(4).unwrap().precision(), 4);
         assert_eq!(HyperLogLog::with_precision(18).unwrap().precision(), 18);
-
         let mut p10 = HyperLogLog::with_precision(10).unwrap();
         p10.add(b"a");
         let before = p10.clone();
@@ -578,7 +576,6 @@ mod tests {
         p12.add(b"b");
         p10.merge(&p12);
         assert_eq!(p10, before);
-
         assert!(HyperLogLog::from_bytes(Vec::new()).is_none());
         assert!(HyperLogLog::from_bytes(vec![0u8; 8]).is_none());
         assert!(HyperLogLog::from_bytes(vec![0u8; 100]).is_none());
@@ -599,13 +596,11 @@ mod tests {
         for i in 300..600u64 {
             c.add(format!("u-{i}").as_bytes());
         }
-
         let mut ab = a.clone();
         ab.merge(&b);
         let mut ba = b.clone();
         ba.merge(&a);
         assert_eq!(ab, ba);
-
         let mut ab_c = ab.clone();
         ab_c.merge(&c);
 
@@ -614,7 +609,6 @@ mod tests {
         let mut a_bc = a.clone();
         a_bc.merge(&bc);
         assert_eq!(ab_c, a_bc);
-
         let mut aa = a.clone();
         aa.merge(&a);
         assert_eq!(aa, a);
@@ -628,7 +622,6 @@ mod tests {
         let decoded_empty = TDigest::from_bytes(&empty.to_bytes()).unwrap();
         assert!(decoded_empty.is_empty());
         assert_eq!(decoded_empty.quantile(0.5), None);
-
         let mut filtered = TDigest::new();
         filtered.add(f64::NAN);
         filtered.add(f64::INFINITY);
@@ -636,7 +629,6 @@ mod tests {
         filtered.add_weighted(10.0, 0.0);
         filtered.add_weighted(10.0, -2.5);
         assert!(filtered.is_empty());
-
         let mut single = TDigest::new();
         single.add(42.5);
         assert!(!single.is_empty());
@@ -653,7 +645,6 @@ mod tests {
         let mut single_plus_empty = single.clone();
         single_plus_empty.merge(&empty);
         assert_eq!(single_plus_empty.quantile(0.5), Some(42.5));
-
         assert!(TDigest::from_bytes(&[]).is_none());
         assert!(TDigest::from_bytes(b"NOPE").is_none());
         let valid = single.to_bytes();
@@ -698,7 +689,6 @@ mod tests {
             c.add(i as f64);
             direct.add(i as f64);
         }
-
         let mut ab = a.clone();
         ab.merge(&b);
         let mut ba = b.clone();
@@ -711,7 +701,6 @@ mod tests {
                 "commutativity drift at q={q}: lhs={lhs}, rhs={rhs}"
             );
         }
-
         let mut ab_c = ab.clone();
         ab_c.merge(&c);
 
@@ -747,7 +736,6 @@ mod tests {
         assert!(empty.top_k(5).is_empty());
         let decoded_empty = SpaceSavingTopK::from_bytes(&empty.to_bytes()).unwrap();
         assert!(decoded_empty.top_k(5).is_empty());
-
         let mut tied = SpaceSavingTopK::new();
         tied.add("charlie".into(), 10);
         tied.add("alpha".into(), 10);
@@ -760,7 +748,6 @@ mod tests {
                 ("charlie".to_string(), 10),
             ]
         );
-
         let mut a = SpaceSavingTopK::new();
         a.add("x".into(), 5);
         a.add("y".into(), 3);
@@ -792,7 +779,6 @@ mod tests {
                 ("y".to_string(), 7),
             ]
         );
-
         let mut bounded = SpaceSavingTopK::with_capacity(16);
         bounded.add("heavy_1".into(), 500);
         bounded.add("heavy_2".into(), 300);
@@ -805,7 +791,6 @@ mod tests {
             top3.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
             vec!["heavy_1", "heavy_2", "heavy_3"]
         );
-
         assert!(SpaceSavingTopK::from_bytes(&[]).is_none());
         assert!(SpaceSavingTopK::from_bytes(b"BAD!").is_none());
         let valid = tied.to_bytes();
@@ -856,7 +841,6 @@ mod tests {
         assert_eq!(p10, before);
         assert!(err.to_string().contains("left=10"));
         assert!(err.to_string().contains("right=12"));
-
         let mut empty_p10 =
             HyperLogLog::with_precision(10).expect("invariant: precision 10 is valid");
         let empty_p12 = HyperLogLog::with_precision(12).expect("invariant: precision 12 is valid");

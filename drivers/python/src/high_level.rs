@@ -255,7 +255,6 @@ impl RedDb {
             }
         }
     }
-
     #[pyo3(signature = (sql, consistency="strong", max_lag_ms=0, *, params=None))]
     fn query_with_options<'py>(
         &self,
@@ -302,7 +301,6 @@ impl RedDb {
             Backend::Embedded(_) => self.query(py, sql, &args, params),
         }
     }
-
     #[pyo3(signature = (collection, shard_key, sql, *args, params=None))]
     fn query_for_key<'py>(
         &self,
@@ -350,7 +348,6 @@ impl RedDb {
             Backend::Embedded(_) => self.query(py, sql, args, params),
         }
     }
-
     #[getter]
     fn mode(&self) -> PyResult<&'static str> {
         self.ensure_open()?;
@@ -364,7 +361,6 @@ impl RedDb {
             Backend::Embedded(_) => ConnectionMode::ReadWrite.as_str(),
         })
     }
-
     #[getter]
     fn routing(&self) -> PyResult<Option<&'static str>> {
         self.ensure_open()?;
@@ -378,7 +374,6 @@ impl RedDb {
             Backend::Embedded(_) => None,
         })
     }
-
     #[pyo3(signature = (sql, *args, params=None))]
     fn execute<'py>(
         &self,
@@ -578,7 +573,6 @@ impl RedDb {
         out.set_item("exists", self.get(py, collection, rid)?.is_some())?;
         Ok(out)
     }
-
     #[pyo3(signature = (collection, *, limit=None, filter=None, order_by=None))]
     fn list<'py>(
         &self,
@@ -655,7 +649,6 @@ impl RedDb {
         out.set_item("protocol", "1.0")?;
         Ok(out)
     }
-
     #[getter]
     fn cache(&self) -> PyResult<CacheClient> {
         self.ensure_open()?;
@@ -669,7 +662,6 @@ impl RedDb {
             }),
         }
     }
-
     #[getter]
     fn documents(&self) -> PyResult<DocumentClient> {
         self.ensure_open()?;
@@ -683,7 +675,6 @@ impl RedDb {
             }),
         }
     }
-
     #[getter]
     fn kv(&self) -> PyResult<KvClient> {
         self.ensure_open()?;
@@ -697,7 +688,6 @@ impl RedDb {
             }),
         }
     }
-
     #[getter]
     fn queues(&self) -> PyResult<QueueClient> {
         self.ensure_open()?;
@@ -711,7 +701,6 @@ impl RedDb {
             }),
         }
     }
-
     #[getter]
     fn queue(&self) -> PyResult<QueueClient> {
         self.queues()
@@ -734,7 +723,6 @@ impl RedDb {
             }),
         }
     }
-
     #[getter]
     fn tx(&self) -> PyResult<TxClient> {
         self.ensure_open()?;
@@ -752,7 +740,6 @@ impl RedDb {
             }),
         }
     }
-
     #[getter]
     fn helper_spec_version(&self) -> &'static str {
         HELPER_SPEC_VERSION
@@ -869,7 +856,6 @@ impl DocumentClient {
         let item = document_get_optional(py, rt, collection, rid)?;
         item.ok_or_else(|| err("NOT_FOUND", format!("document {rid} was not found")))
     }
-
     #[pyo3(signature = (collection, *, limit=None, filter=None, order_by=None))]
     fn list<'py>(
         &self,
@@ -1147,7 +1133,6 @@ impl QueueClient {
         out.set_item("affected", if qr.affected == 0 { 1 } else { qr.affected })?;
         Ok(out)
     }
-
     #[pyo3(signature = (name, limit=None))]
     fn peek<'py>(
         &self,
@@ -1157,7 +1142,6 @@ impl QueueClient {
     ) -> PyResult<Bound<'py, PyDict>> {
         self.fetch(py, "PEEK", name, limit)
     }
-
     #[pyo3(signature = (name, limit=None))]
     fn pop<'py>(
         &self,
@@ -1200,7 +1184,6 @@ impl QueueClient {
         out.set_item("deleted", qr.affected > 0)?;
         Ok(out)
     }
-
     #[pyo3(signature = (name, consumer, wait_ms, *, group=None, count=None))]
     fn read_wait<'py>(
         &self,
@@ -1828,7 +1811,6 @@ impl CacheClient {
             )),
         }
     }
-
     #[pyo3(signature = (namespace, key, value, *, ttl_ms=None, tags=None))]
     fn put(
         &self,
@@ -2056,7 +2038,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
     if value.is_none() {
         return Ok(SV::Null);
     }
-
     let type_name = value
         .get_type()
         .name()
@@ -2076,7 +2057,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
         let bytes = unsafe { ba.as_bytes() }.to_vec();
         return Ok(SV::Blob(bytes));
     }
-
     if value.cast::<PyFloat>().is_err() {
         if let Ok(i) = value.extract::<i64>() {
             return Ok(SV::Integer(i));
@@ -2092,7 +2072,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
     if let Ok(s) = value.extract::<String>() {
         return Ok(SV::Text(std::sync::Arc::from(s.as_str())));
     }
-
     if let Ok(list) = value.cast::<PyListT>() {
         let mut floats: Vec<f32> = Vec::with_capacity(list.len());
         let mut all_numeric = true;
@@ -2114,7 +2093,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
             "list params must contain only numbers (for Vector binding)",
         ));
     }
-
     if value.getattr("year").is_ok() {
         if let Ok(ts) = value.call_method0("timestamp") {
             if let Ok(secs) = ts.extract::<f64>() {
@@ -2122,7 +2100,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
             }
         }
     }
-
     if let Ok(bytes_attr) = value.getattr("bytes") {
         if let Ok(b) = bytes_attr.cast::<PyBytes>() {
             let raw = b.as_bytes();
@@ -2469,7 +2446,6 @@ fn grpc_query_json_to_pydict<'py>(py: Python<'py>, json_str: &str) -> PyResult<B
         .get("result")
         .filter(|value| value.is_object())
         .unwrap_or(&parsed);
-
     let rows_value = result
         .get("rows")
         .or_else(|| result.get("records"))

@@ -431,7 +431,6 @@ mod tests {
     #[test]
     fn owner_certificate_unseals_the_same_store_on_restart() {
         use crate::auth::vault::{KeyPair, Vault, VaultState};
-
         let plan = authorize_vault_bootstrap(
             DeployProfile::PrimaryReplica,
             false,
@@ -447,7 +446,6 @@ mod tests {
         ));
 
         let (pager, tmp_dir) = vault_test_pager();
-
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
         let state = VaultState {
@@ -458,7 +456,6 @@ mod tests {
             kv: std::collections::HashMap::new(),
         };
         vault.save(&pager, &state).unwrap();
-
         let restart_plan = plan_vault_bootstrap(BootstrapDisposition::AlreadyComplete);
         assert_eq!(
             restart_plan,
@@ -480,7 +477,6 @@ mod tests {
         use crate::auth::vault::{KeyPair, Vault, VaultState};
 
         let (pager, tmp_dir) = vault_test_pager();
-
         let owner = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &owner.certificate).unwrap();
         vault
@@ -495,7 +491,6 @@ mod tests {
                 },
             )
             .unwrap();
-
         let scratch = KeyPair::generate();
         let scratch_vault = Vault::with_certificate_bytes(&pager, &scratch.certificate).unwrap();
         assert!(scratch_vault.load(&pager).is_err());

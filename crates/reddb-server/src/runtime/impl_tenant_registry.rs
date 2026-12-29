@@ -221,7 +221,6 @@ impl RedDBRuntime {
             .tenant_tables
             .write()
             .insert(table.to_string(), column.clone());
-
         let lhs = Expr::Column {
             field: FieldRef::TableColumn {
                 table: table.to_string(),
@@ -249,7 +248,6 @@ impl RedDBRuntime {
             using: Box::new(policy_filter),
             target_kind: reddb_rql::ast::PolicyTargetKind::Table,
         };
-
         self.inner.rls_policies.write().insert(
             (table.to_string(), "__tenant_iso".to_string()),
             Arc::new(policy),

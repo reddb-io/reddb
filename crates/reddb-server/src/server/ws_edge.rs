@@ -130,9 +130,7 @@ pub(crate) async fn run_ws_session(
             let _ = handle_session_consume_magic(session_io, runtime, auth_store, oauth).await;
         },
     ));
-
     pump_ws_stream(socket, net_io).await;
-
     session.abort();
 }
 
@@ -164,7 +162,6 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let mut reader = WsFrameReader::new();
-
     let preamble = match reader.read_exact_bytes(&mut socket, 2).await {
         Some(bytes) => bytes,
         None => return close_ws(socket).await,
@@ -173,12 +170,10 @@ where
         return close_ws(socket).await;
     }
     let minor = preamble[1];
-
     let ui_hello = match reader.read_frame(&mut socket).await {
         Some(frame) if frame.kind == MessageKind::Hello => frame,
         _ => return close_ws(socket).await,
     };
-
     if backend.write_all(&[REDWIRE_MAGIC, minor]).await.is_err() {
         return close_ws(socket).await;
     }
@@ -194,7 +189,6 @@ where
     if write_frame_async(&mut backend, &our_hello).await.is_err() {
         return close_ws(socket).await;
     }
-
     let ack = match read_frame_async(&mut backend).await {
         Ok(frame) => frame,
         Err(_) => return close_ws(socket).await,
@@ -202,12 +196,10 @@ where
     if send_frame(&mut socket, &ack).await.is_err() {
         return;
     }
-
     let ui_auth = match reader.read_frame(&mut socket).await {
         Some(frame) => frame,
         None => return close_ws(socket).await,
     };
-
     let bearer = match build_auth_response_frame(
         ui_auth.correlation_id,
         build_auth_response_bearer_payload(token),
@@ -218,7 +210,6 @@ where
     if write_frame_async(&mut backend, &bearer).await.is_err() {
         return close_ws(socket).await;
     }
-
     let auth_reply = match read_frame_async(&mut backend).await {
         Ok(frame) => frame,
         Err(_) => return close_ws(socket).await,
@@ -226,7 +217,6 @@ where
     if send_frame(&mut socket, &auth_reply).await.is_err() {
         return;
     }
-
     if !reader.buffered().is_empty() {
         let pending = reader.take_buffered();
         if backend.write_all(&pending).await.is_err() {
@@ -336,7 +326,6 @@ where
             }
         }
     }
-
     drop(net_write);
     drop(net_read);
     let _ = socket.send(Message::Close(None)).await;

@@ -100,7 +100,6 @@ impl Blake2b {
         }
 
         self.f[0] = !0;
-
         for i in self.buf_len..128 {
             self.buf[i] = 0;
         }
@@ -120,11 +119,9 @@ impl Blake2b {
     fn compress(&mut self) {
         let mut v = [0u64; 16];
         let mut m = [0u64; 16];
-
         for i in 0..16 {
             m[i] = u64::from_le_bytes(self.buf[i * 8..(i + 1) * 8].try_into().unwrap());
         }
-
         v[0..8].copy_from_slice(&self.h);
         v[8..16].copy_from_slice(&IV);
 
@@ -132,19 +129,16 @@ impl Blake2b {
         v[13] ^= self.t[1];
         v[14] ^= self.f[0];
         v[15] ^= self.f[1];
-
         for i in 0..12 {
             mix(&mut v, 0, 4, 8, 12, m[SIGMA[i][0]], m[SIGMA[i][1]]);
             mix(&mut v, 1, 5, 9, 13, m[SIGMA[i][2]], m[SIGMA[i][3]]);
             mix(&mut v, 2, 6, 10, 14, m[SIGMA[i][4]], m[SIGMA[i][5]]);
             mix(&mut v, 3, 7, 11, 15, m[SIGMA[i][6]], m[SIGMA[i][7]]);
-
             mix(&mut v, 0, 5, 10, 15, m[SIGMA[i][8]], m[SIGMA[i][9]]);
             mix(&mut v, 1, 6, 11, 12, m[SIGMA[i][10]], m[SIGMA[i][11]]);
             mix(&mut v, 2, 7, 8, 13, m[SIGMA[i][12]], m[SIGMA[i][13]]);
             mix(&mut v, 3, 4, 9, 14, m[SIGMA[i][14]], m[SIGMA[i][15]]);
         }
-
         for i in 0..8 {
             self.h[i] ^= v[i] ^ v[i + 8];
         }
@@ -174,7 +168,6 @@ mod tests {
         let mut hasher = Blake2b::new(64);
         hasher.update(b"");
         let hash = hasher.finalize();
-
         let expected = hex::decode("786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce").unwrap();
         assert_eq!(hash, expected);
     }
@@ -184,7 +177,6 @@ mod tests {
         let mut hasher = Blake2b::new(64);
         hasher.update(b"Hello, world!");
         let hash = hasher.finalize();
-
         let expected = hex::decode("a2764d133a16816b5847a737a786f2ece4c148095c5faa73e24b4cc5d666c3e45ec271504e14dc6127ddfce4e144fb23b91a6f7b04b53d695502290722953b0f").unwrap();
         assert_eq!(hash, expected);
     }
@@ -195,7 +187,6 @@ mod tests {
         let mut hasher = Blake2b::new_keyed(64, key);
         hasher.update(b"Hello, world!");
         let hash = hasher.finalize();
-
         let mut unkeyed = Blake2b::new(64);
         unkeyed.update(b"Hello, world!");
         assert_ne!(hash, unkeyed.finalize());

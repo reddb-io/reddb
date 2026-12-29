@@ -408,7 +408,6 @@ fn server_does_not_redeclare_blob_cache_l2_file_format() {
             );
         }
     }
-
     let runtime = {
         let dir = root.join("crates/reddb-server/src/runtime");
         let mut acc = String::new();

@@ -359,7 +359,6 @@ pub fn decode(data: &[u8]) -> Result<(Value, usize), ValueError> {
 
     let type_byte = data[0];
     let mut offset = 1;
-
     if type_byte == 0 {
         return Ok((Value::Null, 1));
     }
@@ -968,7 +967,6 @@ mod tests {
         let mut buf = Vec::new();
         encode(&Value::Null, &mut buf);
         assert_eq!(buf, vec![0x00], "Value::Null layout drifted");
-
         let mut buf = Vec::new();
         encode(&Value::Integer(-1), &mut buf);
         assert_eq!(
@@ -976,7 +974,6 @@ mod tests {
             vec![0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
             "Value::Integer layout drifted"
         );
-
         let mut buf = Vec::new();
         encode(&Value::text("hi"), &mut buf);
         assert_eq!(
@@ -984,11 +981,9 @@ mod tests {
             vec![0x04, 0x02, b'h', b'i'],
             "Value::Text layout drifted"
         );
-
         let mut buf = Vec::new();
         encode(&Value::Boolean(true), &mut buf);
         assert_eq!(buf, vec![0x06, 0x01], "Value::Boolean layout drifted");
-
         let mut buf = Vec::new();
         encode(&Value::Blob(vec![0x01, 0x02, 0x03]), &mut buf);
         assert_eq!(
@@ -1034,11 +1029,9 @@ mod tests {
     #[test]
     fn rejects_truncated_buffer() {
         assert!(matches!(decode(&[]), Err(ValueError::EmptyData)));
-
         let mut buf = vec![DataType::Integer.to_byte()];
         buf.extend_from_slice(&[0x01, 0x02, 0x03]);
         assert!(matches!(decode(&buf), Err(ValueError::TruncatedData)));
-
         let mut buf = vec![DataType::Text.to_byte()];
         write_varint(&mut buf, 5);
         buf.extend_from_slice(b"ab");

@@ -364,7 +364,6 @@ fn fork_create_is_metadata_only_and_copies_no_data() {
 
     parent.create_fork("exp", 42).unwrap();
     let fork = parent.fork_handle("exp");
-
     assert!(!fork.collection_path_for_test("users").exists());
     let forks = parent.list_forks().unwrap();
     assert_eq!(forks.len(), 1);
@@ -383,7 +382,6 @@ fn fork_writes_are_invisible_to_parent() {
     write_collection(&parent, "users", b"v0");
     parent.create_fork("exp", 1).unwrap();
     let fork = parent.fork_handle("exp");
-
     fork.hydrate_collection("users").unwrap();
     write_collection(&fork, "users", b"fork-only");
 
@@ -438,10 +436,8 @@ fn parent_writes_after_fork_are_invisible_to_fork() {
     write_collection(&parent, "users", b"as-of-fork");
     parent.create_fork("exp", 5).unwrap();
     let fork = parent.fork_handle("exp");
-
     parent.materialize_forks_before_write("users").unwrap();
     write_collection(&parent, "users", b"parent-moved-on");
-
     assert_eq!(read_collection(&fork, "users"), b"as-of-fork");
     assert_eq!(read_collection(&parent, "users"), b"parent-moved-on");
 }

@@ -224,7 +224,6 @@ impl RedDBRuntime {
                 filters.insert(entry.name, filter);
             }
         }
-
         self.load_probabilistic_collection_states()?;
         self.apply_replayed_probabilistic_deltas()?;
         Ok(())
@@ -233,7 +232,6 @@ impl RedDBRuntime {
     fn load_probabilistic_collection_states(&self) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         let store = db.store();
-
         let mut stored = std::collections::BTreeSet::new();
         if let Some(manager) = store.get_collection(SKETCHES_STATE_COLLECTION) {
             let mut latest_by_name: std::collections::BTreeMap<
@@ -284,7 +282,6 @@ impl RedDBRuntime {
                 stored.insert(name);
             }
         }
-
         let snapshot = db.catalog_model_snapshot();
         for coll in snapshot.collections {
             if coll.name == SKETCHES_STATE_COLLECTION
@@ -1640,7 +1637,6 @@ impl RedDBRuntime {
                     "drop",
                 ))
             }
-
             ProbabilisticCommand::CreateSketch {
                 name,
                 width,
@@ -1871,7 +1867,6 @@ impl RedDBRuntime {
                     "drop",
                 ))
             }
-
             ProbabilisticCommand::CreateFilter {
                 name,
                 capacity,
@@ -3002,7 +2997,6 @@ mod recovery_tests {
         assert_red_config_clean(&runtime);
         runtime.checkpoint().expect("checkpoint 1");
         assert_red_config_clean(&runtime);
-
         for query in [
             "HLL ADD active_tenants_hll 't4'",
             "SKETCH ADD top_endpoints_sketch '/v1/metrics' 5",
@@ -3080,7 +3074,6 @@ mod recovery_tests {
             .execute_query("CREATE FILTER ddl_filter CAPACITY 1000")
             .expect("create filter");
         runtime.checkpoint().expect("baseline checkpoint");
-
         let mut live_filter = crate::storage::primitives::cuckoo_filter::CuckooFilter::new(1000);
         assert!(live_filter.insert(b"evt-seed"));
         assert!(live_filter.insert(b"evt-sigkill"));
@@ -3205,7 +3198,6 @@ mod b148_tests {
                 "{statement} must leave nothing behind"
             );
         }
-
         for statement in [
             "CREATE SKETCH s WIDTH 100000 DEPTH 8",
             "SKETCH ADD s 'a' 2",

@@ -91,7 +91,6 @@ fn clean_handover_swaps_roles_with_no_lost_write() {
     );
 
     let outcome = FailoverCoordinator::run(&req, &mut cluster).expect("clean handover succeeds");
-
     assert!(outcome.is_zero_rpo());
     assert_eq!(outcome.skipped_lsn, 0);
     assert_eq!(outcome.new_term, 8);
@@ -105,7 +104,6 @@ fn clean_handover_swaps_roles_with_no_lost_write() {
         outcome.timeline_history.ancestor_lsn(reddb::TimelineId(2)),
         Some(200)
     );
-
     assert_eq!(cluster.target_role, NodeRole::Primary { term: 8 });
     assert_eq!(
         cluster.primary_role,
@@ -145,7 +143,6 @@ fn coordinated_handover_aborts_without_losing_writes_when_target_lags() {
         }
         FailoverError::TimelineHistory(err) => panic!("unexpected timeline error: {err}"),
     }
-
     assert_eq!(cluster.primary_role, NodeRole::Primary { term: 7 });
     assert!(matches!(cluster.target_role, NodeRole::Replica { .. }));
     assert!(!cluster.writes_paused, "writes resume on the old primary");
@@ -178,7 +175,6 @@ fn forced_handover_completes_within_timeout_surfacing_skipped_catch_up() {
         outcome.waited <= Duration::from_millis(50),
         "forced handover completes within the timeout window",
     );
-
     assert_eq!(cluster.target_role, NodeRole::Primary { term: 8 });
     assert_eq!(
         cluster.primary_role,

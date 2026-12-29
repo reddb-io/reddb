@@ -42,7 +42,6 @@ impl AStar {
                     nodes_visited,
                 };
             }
-
             if let Some(&g) = g_costs.get(&node) {
                 if g_cost > g {
                     continue;

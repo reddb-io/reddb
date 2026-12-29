@@ -120,7 +120,6 @@ fn a_row_shows_every_added_column_before_and_after_a_restart() {
         vec![Some(8), None, None, Some(8000)],
     ]);
     assert_reads(&runtime, "t", &columns, &expected);
-
     run(
         &runtime,
         &[
@@ -188,7 +187,6 @@ fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
     run(&runtime, &["DELETE FROM dropped WHERE b = 300"]);
     expected.remove(2);
     assert_reads(&runtime, "dropped", &["id", "b", "c"], &expected);
-
     let sql = "SELECT id, a, c FROM renamed WHERE id > 2";
     assert_eq!(
         rows(&runtime, sql, &["id", "a", "c"]),

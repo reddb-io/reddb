@@ -29,7 +29,6 @@ pub struct ResidentStore {
     pub foreign_keys_required: AtomicBool,
     #[doc(hidden)]
     pub unindex_cross_refs_fast_path: AtomicU64,
-
     #[doc(hidden)]
     pub next_entity_id: AtomicU64,
     #[doc(hidden)]
@@ -70,9 +69,7 @@ impl ResidentStore {
             aux_metadata: RwLock::new(Vec::new()),
         }
     }
-
     pub const CLUSTER_SEQ_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
-
     #[inline]
     pub fn cluster_entity_id_prefix(&self) -> u64 {
         self.entity_id_node_prefix.load(Ordering::Acquire)
@@ -285,7 +282,6 @@ impl ResidentStore {
         if let Some(cached) = self.entity_cache.get(id.raw()) {
             return Some(cached);
         }
-
         let collections = self.collections.read();
         for (name, manager) in collections.iter() {
             if let Some(entity) = manager.get(id) {
@@ -341,7 +337,6 @@ impl ResidentStore {
                 })
                 .collect();
         }
-
         let filter_ref = &filter;
         let collection_results: Vec<Vec<(String, UnifiedEntity)>> = std::thread::scope(|s| {
             pairs
@@ -393,7 +388,6 @@ impl ResidentStore {
                 })
                 .collect();
         }
-
         let filter_ref = &filter;
         let collection_results: Vec<Vec<(String, UnifiedEntity)>> = std::thread::scope(|scope| {
             pairs
@@ -498,7 +492,6 @@ impl ResidentStore {
 
     pub fn unindex_cross_refs(&self, id: EntityId) -> Result<(), StoreError> {
         self.cross_refs.write().remove(&id);
-
         let mut reverse = self.reverse_refs.write();
         for refs in reverse.values_mut() {
             refs.retain(|(source, _, _)| *source != id);
@@ -515,7 +508,6 @@ impl ResidentStore {
         }
 
         let id_set: std::collections::HashSet<EntityId> = ids.iter().copied().collect();
-
         let needs_forward_cleanup = {
             let forward = self.cross_refs.read();
             id_set.iter().any(|id| forward.contains_key(id))
@@ -598,12 +590,10 @@ impl ResidentStore {
         if let EntityKind::TableRow { row_id, .. } = &entity.kind {
             manager.register_row_id(*row_id);
         }
-
         let existing = manager.try_get(entity_id, usize::MAX)?.is_some();
         self.context_index.remove_entity(entity_id);
         let _ = self.unindex_cross_refs(entity_id);
         self.remove_from_graph_label_index(collection, entity_id);
-
         self.context_index.index_entity(collection, &entity);
         if let EntityKind::GraphNode(node) = &entity.kind {
             self.update_graph_label_index(collection, &node.label, entity_id);
@@ -938,7 +928,6 @@ impl ResidentStore {
         if source_manager.get(source_id).is_none() {
             return Err(StoreError::EntityNotFound(source_id));
         }
-
         let target_manager = self
             .get_collection(target_collection)
             .ok_or_else(|| StoreError::CollectionNotFound(target_collection.to_string()))?;
@@ -946,7 +935,6 @@ impl ResidentStore {
         if target_manager.get(target_id).is_none() {
             return Err(StoreError::EntityNotFound(target_id));
         }
-
         let current_refs = self
             .cross_refs
             .read()
@@ -1025,7 +1013,6 @@ mod entity_id_prefix_tests {
 
         let allocated = store.next_entity_id();
         assert_eq!(allocated, EntityId::new((1u64 << 48) | 11_521));
-
         store.register_entity_id(EntityId::new((3u64 << 48) | 99_999));
         let next = store.next_entity_id();
         assert_eq!(next, EntityId::new((1u64 << 48) | 11_522));

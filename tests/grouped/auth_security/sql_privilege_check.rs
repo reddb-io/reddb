@@ -145,7 +145,6 @@ fn revoke_invalidates_cache() {
     let ctx_alice = ctx("alice", Role::Read);
     let r = Resource::table_from_name("orders");
     assert!(store.check_grant(&ctx_alice, Action::Select, &r).is_ok());
-
     store
         .revoke(
             &reddb::auth::UserId::from_parts(None, "platform-admin"),

@@ -43,7 +43,6 @@ mod tests {
     #[test]
     fn test_cross_references() {
         let store = UnifiedStore::new();
-
         let host_entity = UnifiedEntity::table_row(
             store.next_entity_id(),
             "hosts",
@@ -51,7 +50,6 @@ mod tests {
             vec![Value::text("192.168.1.1".to_string())],
         );
         let host_id = store.insert_auto("hosts", host_entity).unwrap();
-
         let vuln_entity = UnifiedEntity::table_row(
             store.next_entity_id(),
             "vulns",
@@ -59,15 +57,12 @@ mod tests {
             vec![Value::text("CVE-2024-1234".to_string())],
         );
         let vuln_id = store.insert_auto("vulns", vuln_entity).unwrap();
-
         store
             .add_cross_ref("hosts", host_id, "vulns", vuln_id, RefType::RelatedTo, 1.0)
             .unwrap();
-
         let refs = store.get_refs_from(host_id);
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].0, vuln_id);
-
         let back_refs = store.get_refs_to(vuln_id);
         assert_eq!(back_refs.len(), 1);
         assert_eq!(back_refs[0].0, host_id);
@@ -76,7 +71,6 @@ mod tests {
     #[test]
     fn unindex_cross_refs_batch_takes_fast_path_when_no_inbound_refs() {
         let store = UnifiedStore::new();
-
         let mut ids = Vec::new();
         for i in 0..16 {
             let row = UnifiedEntity::table_row(
@@ -91,13 +85,11 @@ mod tests {
         let before = store.unindex_cross_refs_fast_path_hits();
         store.delete_batch("rows", &ids).unwrap();
         let after = store.unindex_cross_refs_fast_path_hits();
-
         assert_eq!(
             after - before,
             1,
             "expected unindex_cross_refs_batch to take the read-only fast path"
         );
-
         for id in &ids {
             assert!(store.get("rows", *id).is_none());
         }
@@ -130,19 +122,16 @@ mod tests {
         let before = store.unindex_cross_refs_fast_path_hits();
         store.delete_batch("vulns", &[vuln_id]).unwrap();
         let after = store.unindex_cross_refs_fast_path_hits();
-
         assert_eq!(
             after, before,
             "fast-path counter must not advance when inbound refs exist"
         );
-
         assert!(store.get_refs_to(vuln_id).is_empty());
     }
 
     #[test]
     fn test_expand_refs() {
         let store = UnifiedStore::new();
-
         let _ = store.get_or_create_collection("test");
 
         let a = UnifiedEntity::vector(store.next_entity_id(), "v", vec![0.1]);
@@ -160,7 +149,6 @@ mod tests {
         store
             .add_cross_ref("test", b_id, "test", c_id, RefType::SimilarTo, 0.8)
             .unwrap();
-
         let expanded = store.expand_refs(a_id, 2, None);
         assert_eq!(expanded.len(), 2);
     }
@@ -168,7 +156,6 @@ mod tests {
     #[test]
     fn test_query_all_collections() {
         let store = UnifiedStore::new();
-
         store
             .insert_auto(
                 "hosts",
@@ -182,7 +169,6 @@ mod tests {
                 UnifiedEntity::table_row(store.next_entity_id(), "vulns", 1, vec![]),
             )
             .unwrap();
-
         let results = store.query_all(|_| true);
         assert_eq!(results.len(), 2);
     }
@@ -190,7 +176,6 @@ mod tests {
     #[test]
     fn test_stats() {
         let store = UnifiedStore::new();
-
         let _ = store.get_or_create_collection("test");
         for i in 0..5 {
             store

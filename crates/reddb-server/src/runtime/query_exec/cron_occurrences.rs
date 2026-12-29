@@ -199,7 +199,6 @@ fn source_query(
         }
     }
     sort_inputs.retain(|column| !columns.contains(column));
-
     let mut input = query.clone();
     let mut fields = sort_inputs.clone();
     for item in &query.select_items {

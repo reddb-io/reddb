@@ -18,12 +18,10 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
 #[test]
 fn ask_corpus_scoped_to_current_tenant() {
     let rt = open_runtime();
-
     exec(
         &rt,
         "CREATE TABLE notes (id INT, body TEXT, tenant_id TEXT) TENANT BY (tenant_id)",
     );
-
     exec(
         &rt,
         "INSERT INTO notes (id, body, tenant_id) VALUES \
@@ -32,7 +30,6 @@ fn ask_corpus_scoped_to_current_tenant() {
     );
 
     set_current_connection_id(100);
-
     set_current_tenant("acme".to_string());
     let result = rt
         .search_context_input(SearchContextInput {
@@ -56,7 +53,6 @@ fn ask_corpus_scoped_to_current_tenant() {
         "acme session must not see globex rows — found {} matches",
         total_matches(&result)
     );
-
     let result = rt
         .search_context_input(SearchContextInput {
             query: "launch".to_string(),
@@ -78,7 +74,6 @@ fn ask_corpus_scoped_to_current_tenant() {
         total_matches(&result) > 0,
         "acme session must see its own 'launch' row"
     );
-
     set_current_tenant("globex".to_string());
     let result = rt
         .search_context_input(SearchContextInput {
@@ -102,7 +97,6 @@ fn ask_corpus_scoped_to_current_tenant() {
         "globex session must not see acme rows — found {} matches",
         total_matches(&result)
     );
-
     let result = rt
         .search_context_input(SearchContextInput {
             query: "revenue".to_string(),

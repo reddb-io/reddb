@@ -61,7 +61,6 @@ impl CoercionSpine for BuiltinSpine {
     ) -> Option<(&'static OperatorEntry, OperandCoercions)> {
         let symbol = binop_symbol(op);
         let kind = OperatorKind::Infix;
-
         let exact = OPERATOR_CATALOG
             .iter()
             .filter(|e| e.name == symbol && e.kind == kind)
@@ -69,7 +68,6 @@ impl CoercionSpine for BuiltinSpine {
         if let Some(entry) = exact {
             return Some((entry, OperandCoercions::identity(2)));
         }
-
         let mut best: Option<(usize, &'static OperatorEntry, OperandCoercions)> = None;
         for entry in OPERATOR_CATALOG
             .iter()
@@ -139,7 +137,6 @@ impl CoercionSpine for BuiltinSpine {
             if entry.variadic && args.len() < entry.arg_types.len() {
                 continue;
             }
-
             let (compatible, coercions, score) = if entry.variadic {
                 if entry.name.eq_ignore_ascii_case("CONCAT")
                     || entry.name.eq_ignore_ascii_case("CONCAT_WS")
@@ -408,7 +405,6 @@ mod tests {
             resolve_function("ABS", &[DataType::Float]).expect("ABS(float) must resolve");
         assert_eq!(float_entry.return_type, DataType::Float);
         assert!(float_coercions.is_identity());
-
         assert_ne!(int_entry.return_type, float_entry.return_type);
     }
 }

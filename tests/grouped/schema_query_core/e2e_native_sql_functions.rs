@@ -649,7 +649,6 @@ fn session_names_without_parentheses_return_one_value() {
     let user = exec(&rt, "SELECT user");
     assert_eq!(user.result.columns, ["user"]);
     assert_eq!(user.result.records.len(), 1);
-
     assert_eq!(
         scalar(&rt, "SELECT user AS value FROM people WHERE id = 2"),
         Value::text("eve")
@@ -837,7 +836,6 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
     ] {
         assert_eq!(scalar(&rt, sql), expected, "{sql}");
     }
-
     let sql = "SELECT id FROM rounded WHERE id < 3 ORDER BY ROUND(f, 1), id DESC";
     let ids: Vec<_> = exec(&rt, sql)
         .result
@@ -864,7 +862,6 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
             "{sql}: {error}"
         );
     }
-
     exec(&rt, "CREATE TABLE labels (id INTEGER, label TEXT)");
     exec(&rt, "INSERT INTO labels (id, label) VALUES (1, 'low')");
     exec(

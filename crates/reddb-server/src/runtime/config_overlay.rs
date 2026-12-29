@@ -351,7 +351,6 @@ mod tests {
         }
         assert!(!all.contains("max_recursion_depth"), "{all}");
         assert!(!all.contains("logging.level"), "{all}");
-
         assert_eq!(apply_config_file(&store, path, false), 1, "the new setting");
         assert_eq!(
             store.get_config("backup.enabled"),

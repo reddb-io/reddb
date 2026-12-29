@@ -128,7 +128,6 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         };
         let encoded_len =
             EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).map_err(file_error)?;
-
         self.failed = true;
         self.reserve_wal_capacity(encoded_len)?;
         for action in actions {

@@ -400,7 +400,6 @@ fn creating_a_composite_unique_hash_index_checks_existing_tuples() {
             .is_err(),
         "(x,1) exists twice"
     );
-
     let ok = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for row in ["('x','1')", "('x','2')"] {
         ok.execute_query(&format!("INSERT INTO pairs (a,b) VALUES {row}"))
@@ -504,14 +503,12 @@ fn unique_index_rejects_an_update_onto_an_existing_key() {
             "[{using}]"
         );
         assert_eq!(count(&runtime, "SELECT * FROM uq"), 2, "[{using}]");
-
         runtime
             .execute_query("UPDATE uq SET body = 'changed' WHERE id = 2")
             .expect("update a non-key column");
         runtime
             .execute_query("UPDATE uq SET id = 2 WHERE id = 2")
             .expect("rewriting the own key is not a conflict");
-
         runtime
             .execute_query("UPDATE uq SET id = 5 WHERE id = 2")
             .expect("move to a free key");

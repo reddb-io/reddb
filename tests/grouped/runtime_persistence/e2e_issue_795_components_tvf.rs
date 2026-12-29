@@ -14,7 +14,6 @@ fn run_components(rt: &RedDBRuntime, graph: &str) -> BTreeMap<String, i64> {
         "components(...) must route through the TVF executor"
     );
     let unified = result.result;
-
     assert_eq!(
         unified.columns,
         vec!["node_id".to_string(), "island_id".to_string()],
@@ -40,7 +39,6 @@ fn run_components(rt: &RedDBRuntime, graph: &str) -> BTreeMap<String, i64> {
 fn components_tvf_two_disconnected_subgraphs() {
     let db = PersistentDbPath::new("issue_795_components_tvf");
     let rt = db.open_runtime();
-
     let n1 = make_node(&rt, "g", "1");
     let n2 = make_node(&rt, "g", "2");
     let n3 = make_node(&rt, "g", "3");
@@ -52,17 +50,13 @@ fn components_tvf_two_disconnected_subgraphs() {
     make_edge(&rt, "g", &n4, &n5);
 
     let map = run_components(&rt, "g");
-
     assert_eq!(map.len(), 5, "all nodes assigned: {map:?}");
-
     let islands: BTreeSet<i64> = map.values().copied().collect();
     assert_eq!(islands.len(), 2, "expected two islands, got {islands:?}");
-
     assert_eq!(map[&n1], map[&n2]);
     assert_eq!(map[&n2], map[&n3]);
     assert_eq!(map[&n4], map[&n5]);
     assert_ne!(map[&n1], map[&n4]);
-
     let map2 = run_components(&rt, "g");
     assert_eq!(map, map2, "components must be deterministic across runs");
 }

@@ -1128,7 +1128,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
     if bytes.len() < 16 {
         return None;
     }
-
     let mut prev = 0u8;
     for &b in bytes {
         if prev == b'-' && b == b'-' {
@@ -1187,7 +1186,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         }
         Some(())
     };
-
     let kw_select = read_ident(&mut pos)?;
     if !kw_select.eq_ignore_ascii_case("SELECT") {
         return None;
@@ -1197,7 +1195,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
     if pos == before_ws {
         return None;
     }
-
     if bytes.get(pos) == Some(&b'*') {
         pos += 1;
         let before_from_ws = pos;
@@ -1222,7 +1219,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
             break;
         }
     }
-
     let kw_from = read_ident(&mut pos)?;
     if !kw_from.eq_ignore_ascii_case("FROM") {
         return None;
@@ -1241,7 +1237,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
     if pos == before_where_ws {
         return None;
     }
-
     let kw_where = read_ident(&mut pos)?;
     if !kw_where.eq_ignore_ascii_case("WHERE") {
         return None;
@@ -1261,7 +1256,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         return None;
     }
     skip_ws(&mut pos);
-
     if bytes.get(pos) == Some(&b'?') && parameter_count == 1 {
         pos += 1;
     } else if bytes.get(pos) == Some(&b'$') {
@@ -1289,7 +1283,6 @@ fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()
         body[digit_start..pos].parse::<i64>().ok()?;
         body[start..pos].parse::<i64>().ok()?;
     }
-
     (pos == bytes.len()).then_some(())
 }
 
@@ -1437,7 +1430,6 @@ mod fast_classify_tests {
                 "accepted SQL must parse as QueryExpr::Table: {sql}"
             );
         }
-
         let within_sql = "WITHIN TENANT 'acme' SELECT id, amount FROM m14_orders WHERE id = 7";
         assert!(!is_strict_simple_pk_select(within_sql, 0));
         assert_eq!(
@@ -1598,7 +1590,6 @@ mod fast_classify_tests {
         let overflow_sql = "SELECT id, tag, payload FROM m14_ovf WHERE id = 12";
         assert!(is_strict_simple_pk_select(inline_sql, 0));
         assert!(is_strict_simple_pk_select(overflow_sql, 0));
-
         let warm_inline = executor
             .execute(QueryRequest::sql(inline_sql, Vec::new()))
             .expect("warm inline read");
@@ -1671,7 +1662,6 @@ mod fast_classify_tests {
         use super::super::impl_fast_path::{
             b114a_batch_insert_counters, reset_b114a_batch_insert_counters,
         };
-
         let valid_batches = [
             "INSERT INTO bulk_t (id, payload) VALUES (1, 'alpha'), (2, 'beta''gamma')",
             "  insert into bulk_t (id, payload) values (1, 'café 東京 🚀');  ",
@@ -1721,7 +1711,6 @@ mod fast_classify_tests {
                 "fallback oracle mismatch: {sql}"
             );
         }
-
         let runtime =
             RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
         runtime
@@ -1762,7 +1751,6 @@ mod fast_classify_tests {
             rows.result.records[1].get("note"),
             Some(&Value::text(payload_b))
         );
-
         let ret = executor
             .execute(QueryRequest::sql(
                 "INSERT INTO b114a_docs (id, note) VALUES (3, 'ret-row') RETURNING id, note",
@@ -1785,7 +1773,6 @@ mod fast_classify_tests {
             check_err.is_err(),
             "CHECK constraint must be enforced on fallback"
         );
-
         runtime
             .execute_query("CREATE TABLE b114a_rls (id INTEGER PRIMARY KEY, owner TEXT)")
             .expect("create rls table");
@@ -1834,7 +1821,6 @@ mod fast_classify_tests {
                 "RLS policy violation must be rejected via full planner"
             );
         }
-
         let bad_policy_err = executor.bind(
             QueryRequest::sql(
                 "INSERT INTO b114a_docs (id, note) VALUES (99, 'policy-check')",
@@ -1846,7 +1832,6 @@ mod fast_classify_tests {
             bad_policy_err.is_err(),
             "unsupported CommitPolicy must be rejected during bind for strict batch INSERT"
         );
-
         let ro_dir = tempfile::tempdir().expect("ro tempdir");
         let ro_path = ro_dir.path().join("b114a_ro.rdb");
         {
@@ -2085,7 +2070,6 @@ mod fast_classify_tests {
             let result = executor.execute(QueryRequest::sql(by_id, params)).unwrap();
             assert_eq!(values(&result, "val"), expected, "row {row}");
         }
-
         let sql = "WITHIN TENANT 'acme' INSERT INTO ten (id, val) VALUES ($1, $2)";
         let id = registry.prepare(&runtime, sql).unwrap().id;
         assert!(executor
@@ -2250,7 +2234,6 @@ mod fast_classify_tests {
         {
             let _ro = SessionReadOnlyGuard::install(true);
             assert!(session_read_only_active());
-
             for sql in [
                 "SELECT id, val FROM b118a_items WHERE id = 1",
                 "SELECT COUNT(*) AS n FROM b118a_items",
@@ -2277,7 +2260,6 @@ mod fast_classify_tests {
                 ))
                 .expect("prepared select must succeed in read-only session");
             assert_eq!(prep_res.result.records.len(), 1);
-
             for sql in [
                 "INSERT INTO b118a_items (id, val) VALUES (3, 'three'), (4, 'four')",
                 "UPDATE b118a_items SET val = 'mut' WHERE id = 1",
@@ -2321,7 +2303,6 @@ mod fast_classify_tests {
                 .expect_err("prebound write must be rejected in execute_bound");
             assert!(matches!(prebound_err, RedDBError::ReadOnly(_)));
         }
-
         assert!(!session_read_only_active());
         executor
             .execute(QueryRequest::sql(
@@ -2333,7 +2314,6 @@ mod fast_classify_tests {
             .execute_query("SELECT COUNT(*) AS n FROM b118a_items")
             .expect("count");
         assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(3)));
-
         assert_eq!(
             reddb_wire::routing::HASH_SLOT_COUNT,
             crate::cluster::slot::PRODUCTION_HASH_SLOT_COUNT

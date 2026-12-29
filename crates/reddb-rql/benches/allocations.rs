@@ -66,7 +66,6 @@ fn main() {
             "{input}"
         );
     }
-
     for (input, expected) in [
         ("/* ?s */ ShOw/* note */CoLLeCtIoNs", QueryMode::Sql),
         ("G.V().out('São Paulo')", QueryMode::Gremlin),

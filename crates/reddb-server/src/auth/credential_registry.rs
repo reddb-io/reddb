@@ -149,7 +149,6 @@ impl CredentialRegistry {
             }
             return Ok(None);
         };
-
         let mtime_is_stable = modified
             .and_then(|m| SystemTime::now().duration_since(m).ok())
             .is_some_and(|age| age >= MTIME_FRESHNESS_GUARD);
@@ -160,7 +159,6 @@ impl CredentialRegistry {
                 }
             }
         }
-
         let Some(bytes) = backend
             .read_control_record(&key)
             .map_err(|e| e.to_string())?
@@ -431,7 +429,6 @@ mod tests {
             reg1.get(owner, "tok1").expect("get1").map(|g| g.username),
             Some("alice".into())
         );
-
         assert!(reg2
             .update(owner, |g| g.remove("tok1").is_some())
             .expect("external revoke"));
@@ -439,7 +436,6 @@ mod tests {
             reg1.get(owner, "tok1").expect("get after revoke").is_none(),
             "revocation from sibling handle must be visible immediately"
         );
-
         assert!(reg1
             .update(owner, |g| {
                 g.insert("tok2".into(), grant.clone());

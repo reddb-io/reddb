@@ -505,7 +505,6 @@ mod tests {
 
         let handle = bootstrapper.begin(&log, 0, 1000).unwrap();
         handle.complete(500, 100).unwrap();
-
         let log2 = open_log(&path);
         assert!(bootstrapper.scan_for_resume(&log2).is_none());
 
@@ -516,14 +515,12 @@ mod tests {
     fn resume_from_checkpoint_after_crash() {
         let path = tmp_path("resume");
         let bootstrapper = ReplicaBootstrapper::new("replica-A");
-
         {
             let log = open_log(&path);
             let mut handle = bootstrapper.begin(&log, 0, 1000).unwrap();
             handle.checkpoint(500, 10).unwrap();
             std::mem::forget(handle);
         }
-
         {
             let log2 = open_log(&path);
             let resume = bootstrapper.scan_for_resume(&log2).expect("should resume");
@@ -570,7 +567,6 @@ mod tests {
     fn resume_from_snapshot_transfer_checkpoint_after_crash() {
         let path = tmp_path("snapshot-resume");
         let bootstrapper = ReplicaBootstrapper::new("replica-snapshot");
-
         {
             let log = open_log(&path);
             let mut handle = bootstrapper.begin(&log, 10, 1000).unwrap();
@@ -579,7 +575,6 @@ mod tests {
                 .unwrap();
             std::mem::forget(handle);
         }
-
         {
             let log2 = open_log(&path);
             let resume = bootstrapper.scan_for_resume(&log2).expect("should resume");
@@ -595,7 +590,6 @@ mod tests {
     fn resume_snapshot_transfer_completes_original_intent() {
         let path = tmp_path("snapshot-resume-complete");
         let bootstrapper = ReplicaBootstrapper::new("replica-snapshot-complete");
-
         {
             let log = open_log(&path);
             let mut handle = bootstrapper.begin(&log, 10, 1000).unwrap();
@@ -604,7 +598,6 @@ mod tests {
                 .unwrap();
             std::mem::forget(handle);
         }
-
         {
             let log = open_log(&path);
             let (resume, mut handle) = bootstrapper.resume(&log).expect("resume handle");
@@ -632,7 +625,6 @@ mod tests {
         let path = tmp_path("abort");
         let log = open_log(&path);
         let bootstrapper = ReplicaBootstrapper::new("replica-X");
-
         {
             let mut handle = bootstrapper.begin(&log, 0, 1000).unwrap();
             handle.checkpoint(100, 2).unwrap();
@@ -666,7 +658,6 @@ mod tests {
         let path = tmp_path("no-progress");
         let log = open_log(&path);
         let bootstrapper = ReplicaBootstrapper::new("replica-Z");
-
         let handle = bootstrapper.begin(&log, 0, 1000).unwrap();
         std::mem::forget(handle);
 

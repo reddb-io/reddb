@@ -498,7 +498,6 @@ pub fn like_matches_bytes(value: &[u8], pattern: &[u8]) -> bool {
             return false;
         }
     }
-
     while pi < pattern.len() && pattern[pi] == b'%' {
         pi += 1;
     }

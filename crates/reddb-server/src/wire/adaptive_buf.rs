@@ -24,7 +24,6 @@ impl AdaptiveWireSendBuf {
             buf: Vec::with_capacity(WIRE_BUF_INITIAL),
         }
     }
-
     #[inline]
     pub(crate) fn reserve_batch(&mut self, estimated_bytes: usize) {
         let target = estimated_bytes.clamp(WIRE_BUF_INITIAL, WIRE_BUF_MAX);
@@ -32,17 +31,14 @@ impl AdaptiveWireSendBuf {
             self.buf.reserve(target - self.buf.len());
         }
     }
-
     #[inline]
     pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<u8> {
         &mut self.buf
     }
-
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.buf.len()
     }
-
     #[inline]
     pub(crate) fn capacity(&self) -> usize {
         self.buf.capacity()
@@ -114,17 +110,14 @@ mod tests {
         let mut sink = Vec::<u8>::new();
         let mut send = AdaptiveWireSendBuf::new();
         assert_eq!(send.capacity(), WIRE_BUF_INITIAL);
-
         send.reserve_batch(256 * 1024);
         assert!(send.capacity() >= WIRE_BUF_MAX);
-
         send.write_or_bypass(&mut sink, b"prefix:").await.unwrap();
         let big = vec![b'X'; ZERO_COPY_BYPASS_THRESHOLD + 4096];
         send.write_or_bypass(&mut sink, &big).await.unwrap();
         send.flush_and_trim(&mut sink).await.unwrap();
         assert_eq!(sink.len(), 7 + big.len());
         assert_eq!(&sink[..7], b"prefix:");
-
         send.as_mut_vec().resize(256 * 1024, b'Z');
         assert!(send.capacity() >= 256 * 1024);
         let mut sink2 = Vec::<u8>::new();

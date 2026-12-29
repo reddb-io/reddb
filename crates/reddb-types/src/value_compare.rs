@@ -556,7 +556,6 @@ impl ParsedDecimal {
             Ordering::Equal => {}
             ord => return ord,
         }
-
         let len = self.digits.len().max(other.digits.len());
         self.digits
             .bytes()

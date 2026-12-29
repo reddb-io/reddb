@@ -211,22 +211,18 @@ impl ElasticTile {
     pub fn as_slice(&self) -> &[u8] {
         &self.inner.bytes
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.inner.bytes.len()
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.inner.bytes.is_empty()
     }
-
     #[inline]
     pub fn boundary(&self) -> ElasticBoundaryTag {
         self.inner.boundary
     }
-
     #[inline]
     pub fn is_exclusively_owned(&self) -> bool {
         Arc::strong_count(&self.inner) == 1
@@ -250,17 +246,14 @@ impl ElasticTileMut {
     pub fn as_slice(&self) -> &[u8] {
         &self.inner.bytes
     }
-
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.inner.bytes
     }
-
     #[inline]
     pub fn boundary(&self) -> ElasticBoundaryTag {
         self.inner.boundary
     }
-
     #[inline]
     pub fn freeze(self) -> ElasticTile {
         ElasticTile {
@@ -294,13 +287,11 @@ impl PoolState {
     fn live_tile_bytes(&self) -> u64 {
         (self.live_tiles as u64).saturating_mul(ELASTIC_TILE_CHARGE_BYTES)
     }
-
     #[inline]
     fn total_charged_bytes(&self) -> u64 {
         self.live_tile_bytes()
             .saturating_add(self.aux_charged_bytes)
     }
-
     #[inline]
     fn active_cap_bytes(&self) -> u64 {
         if self.frozen {
@@ -361,17 +352,14 @@ impl ElasticSlabPool {
             charged_bytes_fast: AtomicU64::new(0),
         }
     }
-
     #[inline]
     pub fn is_enabled(&self) -> bool {
         self.state.lock().max_cap_bytes > 0
     }
-
     #[inline]
     pub fn is_accepting_admissions(&self) -> bool {
         self.accepting_admissions.load(Ordering::Relaxed)
     }
-
     #[inline]
     pub fn charged_bytes(&self) -> u64 {
         self.charged_bytes_fast.load(Ordering::Relaxed)
@@ -471,7 +459,6 @@ impl ElasticSlabPool {
             self.state.lock().admissions_denied += 1;
             return None;
         }
-
         let (reused, wipe_needed, cap_for_fresh, drained_free, drained_retired) = {
             let mut state = self.state.lock();
             let cap = state.active_cap_bytes();
@@ -536,7 +523,6 @@ impl ElasticSlabPool {
                 },
             });
         }
-
         if !accounting.try_reserve_elastic_accel(ELASTIC_TILE_CHARGE_BYTES, cap_for_fresh) {
             self.state.lock().admissions_denied += 1;
             return None;
@@ -963,7 +949,6 @@ mod tests {
     fn ram_scaling_curve_admits_reuses_and_drains_cleanly_across_pinned_readers() {
         let sql_tenant_a = ElasticBoundaryTag::new(ElasticModelKind::Sql, 0xAA);
         let doc_tenant_b = ElasticBoundaryTag::new(ElasticModelKind::Document, 0xBB);
-
         let caps: Vec<u64> = [GIB, 2 * GIB, 4 * GIB, 8 * GIB, 32 * GIB]
             .into_iter()
             .map(|b| compute_elastic_max_cap_bytes(b, true))
@@ -990,7 +975,6 @@ mod tests {
             acc.elastic_accel_bytes(),
             (batch as u64) * ELASTIC_TILE_CHARGE_BYTES
         );
-
         for cycle in 0..12u64 {
             pool.retire_tiles(active.drain(..));
             let boundary = if cycle % 2 == 0 {
@@ -1012,7 +996,6 @@ mod tests {
         assert_eq!(after_cycles.fresh_allocations, batch as u64);
         assert_eq!(after_cycles.tile_reuses, (batch * 12) as u64);
         assert_eq!(after_cycles.cross_boundary_wipes, (batch * 12) as u64);
-
         let pins: Vec<ElasticTile> = active.iter().step_by(16).cloned().collect();
         assert_eq!(pins.len(), 4);
         pool.retire_tiles(active.drain(..));
@@ -1029,7 +1012,6 @@ mod tests {
         for pin in &pins {
             assert_eq!(pin.as_slice()[ELASTIC_TILE_BYTES - 1], 12);
         }
-
         drop(pins);
         let final_freed = pool.collect_bounded(64);
         assert_eq!(final_freed, 4u64 * ELASTIC_TILE_CHARGE_BYTES);
@@ -1049,7 +1031,6 @@ mod tests {
         pool.retire_tile(t1);
         let t2 = pool.try_acquire_tile(tag).expect("reused tile").freeze();
         assert!(pool.stats().tile_reuses >= 1);
-
         pool.apply_pressure(4, Some((512 * MIB, 4 * GIB)), false, false);
         assert_eq!(pool.stats().current_cap_bytes, start_cap);
         pool.apply_pressure(4, Some((512 * MIB, 4 * GIB)), false, false);
@@ -1125,10 +1106,8 @@ mod tests {
             active.push(pool.try_acquire_tile(tag).expect("tile").freeze());
         }
         assert_eq!(pool.stats().live_tiles, 24);
-
         pool.apply_pressure(1, Some((95, 100)), true, false);
         assert!(pool.stats().frozen);
-
         pool.retire_tiles(active);
         let mid = pool.stats();
         assert_eq!(
@@ -1147,7 +1126,6 @@ mod tests {
             acc.elastic_accel_bytes(),
             mid.live_tiles * ELASTIC_TILE_CHARGE_BYTES
         );
-
         let freed = pool.collect_bounded(DEFAULT_COLLECT_PROBES);
         assert_eq!(
             freed,

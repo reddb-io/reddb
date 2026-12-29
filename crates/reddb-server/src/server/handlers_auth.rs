@@ -584,7 +584,6 @@ impl RedDBServer {
                 )
             }
         };
-
         let named = match account_tenant(&payload) {
             Ok(tenant) => tenant,
             Err((status, message)) => return json_error(status, message),
@@ -619,7 +618,6 @@ impl RedDBServer {
             Some(store) => store,
             None => return json_error(501, "authentication is not configured"),
         };
-
         let tenant = match query.get("tenant").map(|s| s.as_str()) {
             None => None,
             Some("") => Some(None),
@@ -831,12 +829,10 @@ impl RedDBServer {
             Some(p) => p,
             None => return json_error(400, "missing 'new_password' field"),
         };
-
         let named = match account_tenant(&payload) {
             Ok(tenant) => tenant,
             Err((status, message)) => return json_error(status, message),
         };
-
         let caller = resolve_auth_caller(self, headers);
         let tenant = caller
             .as_ref()
@@ -960,12 +956,10 @@ impl RedDBServer {
             Some(store) => store,
             None => return json_error(501, "authentication is not configured"),
         };
-
         let caller = resolve_auth_caller(self, headers);
         if caller.is_none() && auth_store.is_enabled() {
             return json_error(401, "authentication required");
         }
-
         let mut platform_seen = false;
         let mut tenants: BTreeSet<String> = BTreeSet::new();
         for user in auth_store.list_users() {
@@ -1043,7 +1037,6 @@ impl RedDBServer {
             Some(store) => store,
             None => return json_error(501, "authentication is not configured"),
         };
-
         let caller = resolve_auth_caller(self, headers);
         if caller.is_none() && auth_store.is_enabled() {
             return json_error(401, "authentication required");
@@ -1127,12 +1120,10 @@ impl RedDBServer {
             Ok(v) => v,
             Err(resp) => return resp,
         };
-
         let caller = resolve_auth_caller(self, headers);
         if caller.is_none() && auth_store.is_enabled() && auth_store.config().require_auth {
             return json_error(401, "authentication required");
         }
-
         let checks: Vec<JsonValue> = match payload.get("checks") {
             Some(JsonValue::Array(arr)) => arr.clone(),
             Some(_) => {
@@ -1157,7 +1148,6 @@ impl RedDBServer {
                 format!("too many checks: {} > {MAX_CHECKS}", checks.len()),
             );
         }
-
         let (principal, role): (UserId, Role) = match &caller {
             Some(c) => (c.id.clone(), c.role),
             None => (UserId::from_parts(None, "anonymous"), Role::Admin),

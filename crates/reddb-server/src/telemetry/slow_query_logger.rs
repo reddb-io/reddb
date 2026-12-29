@@ -187,7 +187,6 @@ impl SlowQueryLogger {
         if duration_ms < self.threshold_ms.load(Ordering::Relaxed) {
             return false;
         }
-
         let pct = u64::from(self.sample_pct.load(Ordering::Relaxed));
         pct == 100 || self.above_count.fetch_add(1, Ordering::Relaxed) % 100 < pct
     }
@@ -207,7 +206,6 @@ impl SlowQueryLogger {
             .map(|(u, _)| u.as_str())
             .unwrap_or("")
             .to_string();
-
         if let Some(store) = self.store.get() {
             store.push(super::slow_query_store::SlowQueryEvent {
                 ts_ms,
@@ -392,7 +390,6 @@ mod tests {
     fn below_threshold_fast_path_does_not_wait_for_writer() {
         let dir = tmp_dir();
         let log = logger(&dir, 1000, 100);
-
         let writer_guard = log.writer.lock().expect("writer lock");
         let worker_log = Arc::clone(&log);
         let (done_tx, done_rx) = mpsc::channel();
@@ -518,15 +515,12 @@ mod tests {
                 .lines()
                 .find(|l| !l.is_empty())
                 .unwrap_or_else(|| panic!("{label}: no line emitted"));
-
             assert!(
                 !line.contains('\n'),
                 "{label}: embedded newline in JSONL row"
             );
-
             let v: crate::json::Value = crate::json::from_str(line)
                 .unwrap_or_else(|e| panic!("{label}: not valid JSON: {e}\n{line:?}"));
-
             let recovered = v.get("sql").and_then(|x| x.as_str()).unwrap_or("");
             assert_eq!(recovered, *sql, "{label}: SQL round-trip mismatch");
         }
@@ -537,7 +531,6 @@ mod tests {
         let dir = tmp_dir();
         let log = logger(&dir, 50, 100);
         let scope = empty_scope();
-
         log.record(QueryKind::Select, 50, "SELECT 1".into(), &scope);
         flush(log);
         let lines = read_log_lines(&dir);

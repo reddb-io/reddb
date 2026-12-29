@@ -454,7 +454,6 @@ fn reservation_commit_recovers_all_three_effects_after_reopen() {
         );
         clear_current_connection_id();
     }
-
     {
         let rt = persistent_runtime(&db);
         set_current_connection_id(145607);
@@ -505,7 +504,6 @@ fn torn_reservation_commit_batch_recovers_none_of_the_three_effects() {
     }
     let (reservation_record_start, reservation_record_end) =
         commit_batch_span_containing(&wal_path, "reserve-crash");
-
     std::fs::copy(&stable_db_image, db.path()).expect("restore stable db image");
     let _ = std::fs::remove_file(&stable_db_image);
     tear_wal_record_at(&wal_path, reservation_record_start, reservation_record_end);

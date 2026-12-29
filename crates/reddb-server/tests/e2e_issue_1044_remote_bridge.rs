@@ -188,7 +188,6 @@ async fn bridge_runs_query_over_remote_tcp() {
     )
     .await
     .expect("bridge starts");
-
     let ws_url = bridge.ws_url();
     assert!(
         ws_url.starts_with(&format!("ws://127.0.0.1:{}", bridge.local_addr().port())),

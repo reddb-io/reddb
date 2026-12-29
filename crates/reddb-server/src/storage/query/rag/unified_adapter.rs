@@ -101,19 +101,16 @@ impl UnifiedStoreAdapter {
     ) -> Result<UnifiedQueryResult, ExecutionError> {
         let start = std::time::Instant::now();
         let mut result = UnifiedQueryResult::new();
-
         let collection_names: Vec<String> = if let Some(cols) = collections {
             cols.iter().map(|s| s.to_string()).collect()
         } else {
             self.store.list_collections()
         };
-
         for col_name in &collection_names {
             let manager = match self.store.get_collection(col_name) {
                 Some(m) => m,
                 None => continue,
             };
-
             let entities = manager.query_all(|_| true);
             for entity in entities {
                 if let EntityData::Vector(ref vec_data) = entity.data {
@@ -127,7 +124,6 @@ impl UnifiedStoreAdapter {
                         result.stats.vector_comparisons += 1;
                     }
                 }
-
                 for slot in entity.embeddings() {
                     let similarity = cosine_similarity(query_vector, &slot.vector);
                     if similarity > 0.5 {
@@ -141,7 +137,6 @@ impl UnifiedStoreAdapter {
                 }
             }
         }
-
         result.entities.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -170,7 +165,6 @@ impl UnifiedStoreAdapter {
                 continue;
             }
             visited.insert(current_id);
-
             if let Some((_, entity)) = self.store.get_any(current_id) {
                 if current_id != source_id {
                     let matched = MatchedEntity::new(
@@ -181,7 +175,6 @@ impl UnifiedStoreAdapter {
                     .with_refs(path.clone());
                     result.push(matched);
                 }
-
                 for (target_id, link_type, target_collection) in
                     self.store.get_refs_from(current_id)
                 {
@@ -211,7 +204,6 @@ impl UnifiedStoreAdapter {
     ) -> Result<UnifiedQueryResult, ExecutionError> {
         let start = std::time::Instant::now();
         let mut result = UnifiedQueryResult::new();
-
         let mut vector_results = HashMap::new();
         if let Some(ref qvec) = query.query_vector {
             let vec_result = self.vector_search(
@@ -224,12 +216,10 @@ impl UnifiedStoreAdapter {
                 vector_results.insert(m.entity.id, m.score);
             }
         }
-
         let mut graph_matches = std::collections::HashSet::new();
         if let Some(ref pattern) = query.graph_pattern {
             self.match_graph_pattern(pattern, &mut graph_matches)?;
         }
-
         for col_name in &self.store.list_collections() {
             if let Some(cols) = &query.collections {
                 if !cols.contains(&col_name.as_str()) {
@@ -241,29 +231,24 @@ impl UnifiedStoreAdapter {
                 Some(m) => m,
                 None => continue,
             };
-
             let entities = manager.query_all(|_| true);
             for entity in entities {
                 let mut score = 0.0f32;
                 let mut sources = vec![];
-
                 if let Some(&vec_score) = vector_results.get(&entity.id) {
                     score += vec_score * query.vector_weight.unwrap_or(0.5);
                     sources.push(MatchSource::VectorSimilarity);
                 }
-
                 if graph_matches.contains(&entity.id) {
                     score += 0.8 * query.graph_weight.unwrap_or(0.3);
                     sources.push(MatchSource::GraphPattern);
                 }
-
                 if let Some(ref filter) = query.metadata_filter {
                     if self.matches_metadata(&entity, filter) {
                         score += 0.5 * query.table_weight.unwrap_or(0.2);
                         sources.push(MatchSource::TableFilter);
                     }
                 }
-
                 if score >= query.min_score.unwrap_or(0.1) {
                     let source = if sources.len() > 1 {
                         MatchSource::Hybrid
@@ -275,14 +260,12 @@ impl UnifiedStoreAdapter {
                 }
             }
         }
-
         result.entities.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.entity.id.cmp(&b.entity.id))
         });
-
         if let Some(limit) = query.limit {
             result.entities.truncate(limit);
         }
@@ -297,20 +280,16 @@ impl UnifiedStoreAdapter {
         config: &RagConfig,
     ) -> Result<RetrievalContext, ExecutionError> {
         let mut context = RetrievalContext::new(format!("expand:{}", entity_id.0));
-
         let (collection, entity) = self
             .store
             .get_any(entity_id)
             .ok_or_else(|| ExecutionError::new(format!("Entity {} not found", entity_id.0)))?;
-
         context.add_chunk(entity_to_chunk(&entity, &collection, 1.0));
-
         let refs_result =
             self.find_by_cross_ref(entity_id, RefType::RelatedTo, config.graph_depth)?;
         for matched in refs_result.entities {
             context.add_chunk(entity_to_chunk(&matched.entity, "cross_ref", matched.score));
         }
-
         if !entity.embeddings().is_empty() && config.expand_cross_refs {
             let primary_vec = &entity.embeddings()[0].vector;
             let similar = self.vector_search(primary_vec, None, 5, None)?;
@@ -383,7 +362,6 @@ impl UnifiedStoreAdapter {
                 Some(m) => m,
                 None => continue,
             };
-
             let entities = manager.query_all(|_| true);
             for entity in entities {
                 let is_match = match (&entity.kind, &pattern.node_pattern) {

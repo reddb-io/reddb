@@ -815,19 +815,16 @@ fn wal_buffer_bounded_eviction_binary_search_and_ram_coverage() {
     assert_eq!(buffer.len(), 4, "bounded ring must cap RAM at max_size");
     assert_eq!(buffer.oldest_lsn(), Some(3));
     assert_eq!(buffer.current_lsn(), 6);
-
     let covered = buffer
         .read_since_shared_bounded_if_covered(2, 10, usize::MAX)
         .expect("since_lsn=2 must be covered when oldest=3");
     let lsns: Vec<u64> = covered.iter().map(|(lsn, _)| *lsn).collect();
     assert_eq!(lsns, vec![3, 4, 5, 6]);
-
     let mid = buffer
         .read_since_shared_bounded_if_covered(4, 10, usize::MAX)
         .expect("since_lsn=4 must be covered");
     let mid_lsns: Vec<u64> = mid.iter().map(|(lsn, _)| *lsn).collect();
     assert_eq!(mid_lsns, vec![5, 6]);
-
     assert!(
         buffer
             .read_since_shared_bounded_if_covered(1, 10, usize::MAX)
@@ -852,13 +849,11 @@ fn logical_wal_spool_append_batch_is_idempotent_and_windows_safe_on_prune() {
         .expect("idempotent overlapping batch");
     assert_eq!(spool.current_lsn(), 32);
     assert_eq!(spool.read_since(0, usize::MAX).expect("read").len(), 32);
-
     spool.prune_through(20).expect("prune through 20");
     assert_eq!(spool.oldest_lsn().expect("oldest"), Some(21));
     let remaining = spool.read_since(0, usize::MAX).expect("read after prune");
     assert_eq!(remaining.len(), 12);
     assert_eq!(remaining[0].0, 21);
-
     spool
         .append_batch(&[(33, b"after-prune".as_slice())])
         .expect("append after prune");
@@ -992,12 +987,10 @@ fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
         .try_append_logical_records(&mut records)
         .expect("append 3500 records");
     primary.ack_replica_lsn("r1", 3_500, 3_500);
-
     let blocked_by_fork = primary
         .maybe_prune_logical_wal_spool(&[1_500])
         .expect("prune check with fork");
     assert_eq!(blocked_by_fork, None);
-
     let pruned = primary
         .maybe_prune_logical_wal_spool(&[])
         .expect("prune check without fork");
@@ -1116,7 +1109,6 @@ fn a_cleanup_gives_up_when_a_replica_needs_more_than_was_copied() {
     let removed = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
     assert_eq!(removed, None);
     assert!(kept().into_iter().eq(1..=9_100));
-
     primary.ack_replica_lsn("older", 9_100, 9_100);
     primary.ack_replica_lsn("fast", 9_100, 9_100);
     KEPT_RECORDS_COPIED.set(Some((1, |primary| {
@@ -1264,7 +1256,6 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
         .try_append_logical_records(&mut records)
         .expect("append");
     primary.ack_replica_lsn("fast", 9_000, 9_000);
-
     primary.ack_replica_lsn("late", 4_000, 4_000);
     let pruned = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
     assert_eq!(pruned, None);
@@ -1286,7 +1277,6 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
     assert!(slots.iter().all(|slot| slot.invalidation_reason.is_none()));
     let spool = primary.logical_wal_spool.as_ref().expect("spool");
     assert_eq!(spool.oldest_lsn().expect("oldest"), Some(5_077));
-
     let due = primary.begin_due_log_cleanup(2 * segment_bytes);
     assert!(due.expect("a cleanup").segments);
 
@@ -1512,7 +1502,6 @@ fn only_a_few_snapshots_are_kept_and_those_in_use_stay() {
     }
     assert!(!primary.has_room_for_snapshot());
     assert!(!pin("one-more"), "all copies are in use");
-
     for _ in 0..3 {
         age("copy-1", 400);
         let piece = primary.read_pinned_snapshot_chunk("copy-1", "replica", 0, 1);

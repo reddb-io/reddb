@@ -78,7 +78,6 @@ impl QueryRewriter {
                     query = rule.apply(query, ctx);
                 }
             }
-
             if format!("{:?}", query) == original {
                 break;
             }
@@ -559,7 +558,6 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
         AstFilter::And(left, right) => {
             let left = simplify_filter(*left, ctx);
             let right = simplify_filter(*right, ctx);
-
             if is_always_true(&left) {
                 ctx.stats.filters_simplified += 1;
                 return right;
@@ -568,7 +566,6 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
                 ctx.stats.filters_simplified += 1;
                 return left;
             }
-
             if is_always_false(&left) || is_always_false(&right) {
                 ctx.stats.filters_simplified += 1;
                 return AstFilter::Compare {
@@ -586,7 +583,6 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
         AstFilter::Or(left, right) => {
             let left = simplify_filter(*left, ctx);
             let right = simplify_filter(*right, ctx);
-
             if is_always_false(&left) {
                 ctx.stats.filters_simplified += 1;
                 return right;
@@ -595,7 +591,6 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
                 ctx.stats.filters_simplified += 1;
                 return left;
             }
-
             if is_always_true(&left) || is_always_true(&right) {
                 ctx.stats.filters_simplified += 1;
                 return AstFilter::Compare {
@@ -612,7 +607,6 @@ fn simplify_filter(filter: AstFilter, ctx: &mut RewriteContext) -> AstFilter {
         }
         AstFilter::Not(inner) => {
             let inner = simplify_filter(*inner, ctx);
-
             if let AstFilter::Not(double_inner) = inner {
                 ctx.stats.filters_simplified += 1;
                 return *double_inner;

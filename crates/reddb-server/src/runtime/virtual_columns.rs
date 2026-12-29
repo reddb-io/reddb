@@ -109,7 +109,6 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
     let table_name = table.table.clone();
     let table_alias = table.alias.clone();
     let mut touched = false;
-
     if table.select_items.is_empty() && table.columns.is_empty() {
         table.select_items = expand_wildcard_items(&contract, &virtual_exprs);
         touched = true;
@@ -152,7 +151,6 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
         table.select_items = expand_wildcard_items(&contract, &virtual_exprs);
         touched = true;
     }
-
     if let Some(where_expr) = table.where_expr.as_mut() {
         if rewrite_expr(
             where_expr,
@@ -164,13 +162,11 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
             touched = true;
         }
     }
-
     for expr in &mut table.group_by_exprs {
         if rewrite_expr(expr, &table_name, table_alias.as_deref(), &virtual_exprs) {
             touched = true;
         }
     }
-
     if let Some(having_expr) = table.having_expr.as_mut() {
         if rewrite_expr(
             having_expr,
@@ -182,7 +178,6 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
             touched = true;
         }
     }
-
     for clause in &mut table.order_by {
         if let Some(expr) = clause.expr.as_mut() {
             if rewrite_expr(expr, &table_name, table_alias.as_deref(), &virtual_exprs) {
@@ -198,7 +193,6 @@ fn replace_virtual_columns(table: &mut TableQuery, (contract, virtual_exprs): Vi
             touched = true;
         }
     }
-
     if touched && !table.select_items.is_empty() {
         table.columns.clear();
     }
@@ -708,11 +702,9 @@ mod tests {
             )",
         )
         .expect("create table with virtual generated columns and uuidv7 default");
-
         assert!(rt
             .execute_query("CREATE INDEX idx_v_total ON v_orders (total)")
             .is_err());
-
         assert!(rt
             .execute_query("INSERT INTO v_orders (email, price, qty) VALUES ('a@RedDB.IO', 10, 0)")
             .is_err());
@@ -725,7 +717,6 @@ mod tests {
             "INSERT INTO v_orders (email, price, qty) VALUES ('Bob@Stone.COM', 15, 2)",
         )
         .expect("insert valid row 2");
-
         let mgr = rt
             .db()
             .store()
@@ -742,7 +733,6 @@ mod tests {
                 "VIRTUAL generated columns must NOT be stored on disk/WAL: {fields:?}"
             );
         }
-
         let all = rt
             .execute_query("SELECT * FROM v_orders ORDER BY total DESC")
             .expect("select * order by virtual");
@@ -763,7 +753,6 @@ mod tests {
             all.result.records[1].get("email_domain"),
             Some(&Value::text("stone.com"))
         );
-
         let id0 = match all.result.records[0].get("id") {
             Some(Value::Uuid(b)) => *b,
             other => panic!("expected Value::Uuid, got {other:?}"),
@@ -778,7 +767,6 @@ mod tests {
             id1 > id0,
             "second row's UUIDv7 must sort after first row's UUIDv7"
         );
-
         let filtered = rt
             .execute_query("SELECT email_domain, total FROM v_orders WHERE total >= 50")
             .expect("where virtual");
@@ -787,7 +775,6 @@ mod tests {
             filtered.result.records[0].get("email_domain"),
             Some(&Value::text("reddb.io"))
         );
-
         rt.execute_query(
             "ALTER TABLE v_orders ADD COLUMN taxed_total INTEGER GENERATED ALWAYS AS (total + 5) VIRTUAL",
         )
@@ -804,7 +791,6 @@ mod tests {
             after_alter.result.records[1].get("taxed_total"),
             Some(&Value::Integer(35))
         );
-
         let ret = rt
             .execute_query(
                 "INSERT INTO v_orders (email, price, qty) VALUES ('Carol@Dev.ORG', 40, 3) RETURNING id, total, email_domain",
@@ -823,7 +809,6 @@ mod tests {
             ret.result.records[0].get("email_domain"),
             Some(&Value::text("dev.org"))
         );
-
         let u1 = rt
             .execute_query("SELECT uuidv7() AS id")
             .expect("select uuidv7 1");
@@ -843,7 +828,6 @@ mod tests {
             b2 > b1,
             "repeated SELECT uuidv7() must never be result-cached and must stay monotonic"
         );
-
         let analyzed = rt
             .execute_query(
                 "EXPLAIN ANALYZE SELECT email_domain, total FROM v_orders WHERE total >= 50",

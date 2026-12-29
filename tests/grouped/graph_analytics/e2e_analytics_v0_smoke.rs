@@ -48,14 +48,12 @@ fn seed_catalog(rt: &reddb::RedDBRuntime) {
         rt,
         "INSERT INTO http_requests (received_at, route, status) VALUES (1, '/checkout', 200)",
     );
-
     exec(
         rt,
         "CREATE ANALYTICS SOURCE product_events ON events \
          TIME FIELD ts EVENT FIELD event_name ACTOR FIELD actor_id \
          SESSION FIELD session_id PROPERTIES FIELD props",
     );
-
     exec(
         rt,
         "CREATE METRIC infra.api.qps TYPE counter ROLE operational",
@@ -77,7 +75,6 @@ fn seed_catalog(rt: &reddb::RedDBRuntime) {
          WINDOW 5 MINUTES \
          TIME_FIELD received_at",
     );
-
     exec(
         rt,
         "CREATE SLO infra.api.availability ON infra.api.success_ratio TARGET 0.999 WINDOW 30 DAYS",
@@ -97,7 +94,6 @@ fn assert_catalog_visible(rt: &reddb::RedDBRuntime) {
     assert_eq!(text(row, "time_field"), "ts");
     assert_eq!(text(row, "event_field"), "event_name");
     assert_eq!(text(row, "actor_field"), "actor_id");
-
     let metrics = exec(
         rt,
         "SELECT path, kind, role FROM red.analytics.metrics WHERE path STARTS WITH 'infra' \
@@ -137,7 +133,6 @@ fn assert_catalog_visible(rt: &reddb::RedDBRuntime) {
         ],
         "operational, KPI and SLI descriptors must all be catalog-visible"
     );
-
     let kpi = exec(
         rt,
         "SELECT source, query, window_ms FROM red.analytics.metrics \
@@ -147,7 +142,6 @@ fn assert_catalog_visible(rt: &reddb::RedDBRuntime) {
     assert_eq!(text(row, "source"), "product_events");
     assert_eq!(text(row, "query"), "count_distinct(actor_id)");
     assert_eq!(integer(row, "window_ms"), 86_400_000);
-
     let slo = exec(
         rt,
         "SELECT path, metric, target, window_ms FROM red.analytics.slos \
@@ -167,13 +161,10 @@ fn analytics_v0_raw_collection_to_metric_to_slo_smoke() {
     let rt = path.open_runtime();
 
     seed_catalog(&rt);
-
     let raw = exec(&rt, "SELECT event_name FROM events");
     assert_eq!(raw.result.records.len(), 1);
     assert_eq!(text(&raw.result.records[0], "event_name"), "signup");
-
     assert_catalog_visible(&rt);
-
     let reopened = checkpoint_and_reopen(&path, rt);
     assert_catalog_visible(&reopened);
 }
@@ -182,9 +173,7 @@ fn analytics_v0_raw_collection_to_metric_to_slo_smoke() {
 fn analytics_v0_descriptors_query_without_metric_output_execution() {
     let rt = reddb::RedDBRuntime::in_memory().expect("runtime");
     seed_catalog(&rt);
-
     assert_catalog_visible(&rt);
-
     let err = rt
         .execute_query("READ METRIC product.daily_active_users")
         .expect_err("metric output read must remain unsupported in Analytics v0")
@@ -197,7 +186,6 @@ fn analytics_v0_descriptors_query_without_metric_output_execution() {
         err.contains("Analytics v0"),
         "expected the v0 boundary to be named, got {err}"
     );
-
     let still_there = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics WHERE path = 'product.daily_active_users'",

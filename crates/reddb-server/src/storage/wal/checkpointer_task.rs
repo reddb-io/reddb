@@ -125,7 +125,6 @@ pub fn spawn(driver: Arc<dyn CheckpointDriver>, config: CheckpointConfig) -> Che
 
                 last_checkpoint_at = Instant::now();
             }
-
             std::thread::sleep(Duration::from_secs(1));
         }
     });

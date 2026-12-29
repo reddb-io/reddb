@@ -245,7 +245,6 @@ fn a_setting_in_single_quotes_is_refused_and_not_ignored() {
     let shown = rt.execute_query("SHOW CONFIG app.color").expect("show");
     let shown = format!("{:?}", shown.result.records);
     assert!(shown.contains("blue"), "{shown}");
-
     rt.execute_query("PUT CONFIG app_settings 'theme' = 'dark'")
         .expect("put");
 }

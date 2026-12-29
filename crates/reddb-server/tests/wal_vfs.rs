@@ -321,7 +321,6 @@ fn an_opened_log_ends_with_a_mark() {
         .collect::<io::Result<_>>()
         .expect("marks are no records");
     assert_eq!(records, [(start, record)]);
-
     {
         let mut state = vfs.state.lock().unwrap();
         let (from, to) = (start as usize, (start + mark) as usize);
@@ -434,7 +433,6 @@ fn a_start_on_a_full_disk_loses_nothing() {
         assert!(error.contains("the log wal: disk full"), "{error}");
         true
     };
-
     let last_write = wave(0, &records).len();
     let mut stops = 0;
     loop {
@@ -449,14 +447,12 @@ fn a_start_on_a_full_disk_loses_nothing() {
         stops += 1;
     }
     assert_eq!(stops, last_write + reddb_file::WAL_WAVE_MARK_BYTES);
-
     let vfs = log(&records);
     let end = reddb_file::WAL_FILE_HEADER_BYTES + last_write;
     vfs.state.lock().unwrap().bytes.truncate(end);
     vfs.state.lock().unwrap().disk_full = true;
     assert!(!refused(&vfs));
     assert_eq!(records_of(&vfs), records);
-
     let first = end - records[1].encode().len();
     vfs.state.lock().unwrap().bytes.truncate(end - 100);
     let mut writer = open(&vfs).unwrap();
@@ -559,7 +555,6 @@ fn v4_interrupted_checkpoint_keeps_a_readable_wal() {
         }
         writer.sync().unwrap();
         assert!(writer.current_lsn() > 4096 + reddb_file::WAL_FILE_HEADER_BYTES as u64);
-
         {
             let mut state = vfs.state.lock().unwrap();
             state.sync_full = budget.is_none();
@@ -579,7 +574,6 @@ fn v4_interrupted_checkpoint_keeps_a_readable_wal() {
             .collect::<io::Result<Vec<_>>>()
             .expect("checkpoint interruption must not leave records past a zero sentinel");
         assert!(records.is_empty());
-
         {
             let mut state = vfs.state.lock().unwrap();
             state.sync_full = false;
@@ -670,7 +664,6 @@ fn disk_full_wal_never_retries_a_partial_batch_or_flushes_it_on_drop() {
         assert_eq!(writer.durable_lsn(), durable, "no false durability ACK");
         let partial = vfs.state.lock().expect("VFS state").bytes.clone();
         assert_eq!(&partial[8..durable as usize], committed);
-
         vfs.state.lock().expect("VFS state").write_budget = None;
         assert!(writer.append(&WalRecord::Commit { tx_id: 3 }).is_err());
         assert!(writer.sync().is_err());

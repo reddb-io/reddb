@@ -2413,7 +2413,6 @@ impl PrimaryQueueStore {
                 queue_meta_entity_with_id(pending_eid, fields),
                 None,
             ));
-
             if count_attempt && (attempts > 1 || !existing_attempts_ids.is_empty()) {
                 for id in existing_attempts_ids {
                     rows.deletes.push((QUEUE_META_COLLECTION.to_string(), id));
@@ -2840,11 +2839,9 @@ impl PrimaryQueueStore {
             Value::UnsignedInteger(deadline_ns),
         );
         self.insert_meta_row(fields).ok()?;
-
         if delivery_count > 0 {
             let _ = self.write_attempts(queue, message_id, group, delivery_count);
         }
-
         let _ = super::vcs_queue::delete_metadata(self.store().as_ref(), legacy_eid);
         self.runtime.queue_hot_index().invalidate_pending(queue);
 
@@ -3960,7 +3957,6 @@ impl QueueStore for PrimaryQueueStore {
                 super::queue_policies::TAKE_MESSAGE,
             )
         });
-
         for message_id in &ids {
             self.retire_message_mvcc(txn, queue, *message_id)?;
         }
@@ -4515,7 +4511,6 @@ mod tests {
                 );
             }
             assert!(batch_ids(&runtime, "competing", "workers", 1).is_empty());
-
             let start = Arc::new(std::sync::Barrier::new(CONSUMERS + 1));
             let before_ack = bounded.then(|| committed_queue_batches(&path));
             std::thread::scope(|scope| {
@@ -5151,7 +5146,6 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].payload, Value::text("alpha"));
         assert!(!first[0].delivery_id.is_empty());
-
         let second = lc
             .deliver(&QueueTxn::new(), "qround", "workers", 1)
             .expect("deliver-2");
@@ -5161,7 +5155,6 @@ mod tests {
 
         lc.ack(&QueueTxn::new(), &first[0].delivery_id)
             .expect("ack");
-
         let remaining = list_message_ids(&lc.store_ref(), "qround");
         assert_eq!(remaining.len(), 1);
 
@@ -5180,14 +5173,12 @@ mod tests {
         let ps = PrimaryQueueStore::new(rt);
         let cfg = ps.lifecycle_config("qdlq");
         let lc = QueueLifecycle::new(ps, cfg);
-
         let a = lc
             .deliver(&QueueTxn::new(), "qdlq", "workers", 1)
             .expect("deliver-a");
         assert_eq!(a[0].payload, Value::text("payload"));
         lc.nack(&QueueTxn::new(), &a[0].delivery_id)
             .expect("nack-a");
-
         let b = lc
             .deliver(&QueueTxn::new(), "qdlq", "workers", 1)
             .expect("deliver-b");
@@ -5202,12 +5193,10 @@ mod tests {
                 RetirementOutcome::MovedToDlq("qdlq_dlq".to_string()),
             ]
         );
-
         assert!(lc
             .deliver(&QueueTxn::new(), "qdlq", "workers", 1)
             .unwrap()
             .is_empty());
-
         let dlq_msgs = lc.store_ref().list_queue_messages("qdlq_dlq");
         assert_eq!(dlq_msgs.len(), 1);
         assert_eq!(
@@ -5235,7 +5224,6 @@ mod tests {
             .expect("mark");
         assert!(!id.is_empty());
         assert!(id.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
-
         let observed = ps.read_lock_deadline(&id).expect("deadline");
         let now = Instant::now();
         assert!(observed >= now, "deadline must be in the future");
@@ -5243,7 +5231,6 @@ mod tests {
             observed - now <= Duration::from_millis(2500),
             "deadline should be within original window"
         );
-
         let id2 = ps
             .mark_pending(
                 &t,
@@ -5425,7 +5412,6 @@ mod tests {
         let err = ps.ack_pending(&t, "nope").unwrap_err();
         assert!(matches!(err, QueueStoreError::UnknownDelivery(_)));
     }
-
     const WORK_DEFAULT_GROUP: &str = "_work_default";
 
     #[test]
@@ -5433,7 +5419,6 @@ mod tests {
         let rt = boot();
         rt.execute_query("CREATE QUEUE qlegacy").expect("create");
         push(&rt, "qlegacy", "legacy-payload");
-
         rt.execute_query("QUEUE READ qlegacy CONSUMER c1 COUNT 1")
             .expect("legacy read reserves the message");
 
@@ -5441,18 +5426,15 @@ mod tests {
         let msgs = ps.list_queue_messages("qlegacy");
         assert_eq!(msgs.len(), 1);
         let mid = msgs[0].id.raw();
-
         let delivery_id = ps
             .find_pending_by_key("qlegacy", mid, WORK_DEFAULT_GROUP)
             .expect("legacy-reserved message must resolve through the lifecycle adapter");
         assert!(!delivery_id.is_empty());
-
         assert_eq!(
             ps.find_pending_by_key("qlegacy", mid, WORK_DEFAULT_GROUP)
                 .as_deref(),
             Some(delivery_id.as_str()),
         );
-
         let t = QueueTxn::new();
         ps.ack_pending(&t, &delivery_id)
             .expect("ack legacy-reserved message via lifecycle adapter");
@@ -5467,18 +5449,15 @@ mod tests {
         let rt = boot();
         rt.execute_query("CREATE QUEUE qcount").expect("create");
         push(&rt, "qcount", "p");
-
         rt.execute_query("QUEUE READ qcount CONSUMER c1 COUNT 1")
             .expect("legacy read");
 
         let ps = PrimaryQueueStore::new(rt);
         let mid = ps.list_queue_messages("qcount")[0].id.raw();
-
         assert!(
             ps.available_messages("qcount", QueueSide::Left).is_empty(),
             "legacy-pending message must not appear available to the lifecycle adapter",
         );
-
         let _ = ps
             .find_pending_by_key("qcount", mid, WORK_DEFAULT_GROUP)
             .expect("resolve");
@@ -5487,7 +5466,6 @@ mod tests {
             1,
             "lifecycle attempts must match the legacy delivery_count",
         );
-
         let pending = ps.pending_message_ids("qcount", None);
         assert_eq!(
             pending.iter().filter(|&&m| m == mid).count(),
@@ -5504,7 +5482,6 @@ mod tests {
 
         let ps = PrimaryQueueStore::new(rt.clone());
         let mid = ps.list_queue_messages("qrollback")[0].id.raw();
-
         let txn = ps.new_txn();
         let did = ps
             .mark_pending(
@@ -5539,7 +5516,6 @@ mod tests {
 
         let ps = PrimaryQueueStore::new(rt.clone());
         let mid = ps.list_queue_messages("qcommit")[0].id.raw();
-
         let txn = ps.new_txn();
         let did = ps
             .mark_pending(
@@ -5584,7 +5560,6 @@ mod tests {
         let cfg = ps.lifecycle_config("qfan");
         assert_eq!(cfg.mode, QueueMode::Fanout);
         let lc = QueueLifecycle::new(ps, cfg);
-
         let a = lc
             .deliver(&QueueTxn::new(), "qfan", "subs.a", 1)
             .expect("deliver-a");
@@ -5630,7 +5605,6 @@ mod tests {
             );
             assert_eq!(rec.get("delivery_count"), Some(&Value::UnsignedInteger(1)));
         }
-
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(
             ps.subject_rows(KIND_ATTEMPTS_LC, "qbatch", None, None)
@@ -5695,7 +5669,6 @@ mod tests {
         };
         rt.flush().expect("flush");
         drop(rt);
-
         let rt2 = RedDBRuntime::with_options(options).expect("reopen");
         let ps2 = PrimaryQueueStore::new(rt2.clone());
         assert_eq!(ps2.read_attempts("qretry", mid, "workers"), 1);
@@ -5703,7 +5676,6 @@ mod tests {
             ps2.read_pending_attempt(&did1).expect("pending").attempts,
             1
         );
-
         rt2.execute_query(&format!("QUEUE NACK qretry WITH delivery_id = '{did1}'"))
             .expect("nack 1");
         let second = rt2
@@ -5718,7 +5690,6 @@ mod tests {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("expected delivery_id, got {other:?}"),
         };
-
         rt2.execute_query(&format!("QUEUE NACK qretry WITH delivery_id = '{did2}'"))
             .expect("nack 2");
         let dlq = rt2
@@ -6110,7 +6081,6 @@ mod tests {
             .execute_query("QUEUE READ qvol GROUP workers CONSUMER c0 COUNT 25")
             .expect("read 25");
         assert_eq!(r1.result.records.len(), 25);
-
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "qvol", None, None)
@@ -6131,7 +6101,6 @@ mod tests {
             .join(", ");
         rt.execute_query(&format!("QUEUE ACK qvol BATCH GROUP workers ({ids})"))
             .expect("ack 25");
-
         let r2 = rt
             .execute_query("QUEUE READ qvol GROUP workers CONSUMER c0 COUNT 10")
             .expect("read 10 in-flight");
@@ -6144,7 +6113,6 @@ mod tests {
         rt.flush().expect("flush");
         drop(ps);
         drop(rt);
-
         let rt2 = RedDBRuntime::with_options(options).expect("reopen");
         let recovered = rt2
             .execute_query("QUEUE READ qvol GROUP workers CONSUMER c1 COUNT 50")
@@ -6191,7 +6159,6 @@ mod tests {
             "QUEUE EXTEND qvol_dlq WITH delivery_id = '{did1}'"
         ))
         .expect("extend volatile lease");
-
         std::thread::sleep(Duration::from_millis(85));
         let r2 = rt
             .execute_query("QUEUE READ qvol_dlq GROUP workers CONSUMER c1 COUNT 1")
@@ -6205,7 +6172,6 @@ mod tests {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("expected delivery_id: {other:?}"),
         };
-
         rt.execute_query(&format!("QUEUE NACK qvol_dlq WITH delivery_id = '{did2}'"))
             .expect("nack to dlq");
         let dlq = rt
@@ -6359,7 +6325,6 @@ mod tests {
             rt.execute_query(&format!("QUEUE ACK ev_o1 BATCH GROUP analytics ({ids})"))
                 .expect("ack 20");
         }
-
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(
             ps.subject_rows(KIND_ACKED_LC, "ev_o1", Some("analytics"), None)
@@ -6371,7 +6336,6 @@ mod tests {
                 .len(),
             1
         );
-
         let a_done = rt
             .execute_query("QUEUE READ ev_o1 GROUP analytics CONSUMER a0 COUNT 10")
             .expect("analytics drained");
@@ -6406,7 +6370,6 @@ mod tests {
                 other => panic!("expected delivery_id: {other:?}"),
             })
             .collect();
-
         rt.execute_query(&format!(
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[2]
@@ -6426,7 +6389,6 @@ mod tests {
         assert!(ps
             .subject_rows(KIND_GROUP_OFFSET_LC, "ev_ooo", Some("g1"), None)
             .is_empty());
-
         rt.execute_query(&format!(
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[0]
@@ -6442,7 +6404,6 @@ mod tests {
                 .len(),
             1
         );
-
         rt.execute_query(&format!(
             "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
             dids[3]
@@ -6488,7 +6449,6 @@ mod tests {
             .join(", ");
         rt.execute_query(&format!("QUEUE PUSH ev_seek BATCH ({vals})"))
             .expect("push 20");
-
         let g1_all = rt
             .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 20")
             .expect("g1 read 20");
@@ -6520,7 +6480,6 @@ mod tests {
             .join(", ");
         rt.execute_query(&format!("QUEUE ACK ev_seek BATCH GROUP g2 ({g2_ids})"))
             .expect("g2 ack 5");
-
         let seek_off = rt
             .execute_query("QUEUE GROUP SEEK ev_seek g1 TO OFFSET 10")
             .expect("seek offset 10");
@@ -6568,7 +6527,6 @@ mod tests {
             .join(", ");
         rt.execute_query(&format!("QUEUE ACK ev_seek BATCH GROUP g1 ({mid_ids})"))
             .expect("ack mid 5");
-
         rt.flush().expect("flush");
         drop(rt);
         let rt2 = RedDBRuntime::with_options(options).expect("reopen");
@@ -6597,7 +6555,6 @@ mod tests {
             g2_rest.result.records[0].get("payload"),
             Some(&Value::text("s-05"))
         );
-
         let seek_pos = rt2
             .execute_query(&format!(
                 "QUEUE GROUP SEEK ev_seek g1 TO POSITION '{}'",
@@ -6615,7 +6572,6 @@ mod tests {
             from_pos.result.records[0].get("payload"),
             Some(&Value::text("s-10"))
         );
-
         let seek_early = rt2
             .execute_query("QUEUE GROUP SEEK ev_seek g1 TO EARLIEST")
             .expect("seek earliest");
@@ -6630,7 +6586,6 @@ mod tests {
             replay.result.records[0].get("payload"),
             Some(&Value::text("s-00"))
         );
-
         let seek_latest = rt2
             .execute_query("QUEUE GROUP SEEK ev_seek g1 TO LATEST")
             .expect("seek latest");
@@ -6778,7 +6733,6 @@ mod tests {
             .execute_query("QUEUE READ ev_vol GROUP g1 CONSUMER c0 COUNT 15")
             .expect("read 15");
         assert_eq!(r1.result.records.len(), 15);
-
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "ev_vol", None, None)
@@ -6787,7 +6741,6 @@ mod tests {
             .execute_query("QUEUE PENDING ev_vol GROUP g1")
             .expect("pending");
         assert_eq!(pend.result.records.len(), 15);
-
         let did0 = match r1.result.records[0].get("delivery_id") {
             Some(Value::Text(s)) => s.to_string(),
             other => panic!("expected delivery_id: {other:?}"),
@@ -6795,7 +6748,6 @@ mod tests {
         assert!(did0.starts_with("vf_"));
         rt.execute_query(&format!("QUEUE EXTEND ev_vol WITH delivery_id = '{did0}'"))
             .expect("extend volatile fanout");
-
         let ack_ids = r1.result.records[..10]
             .iter()
             .map(|r| match r.get("message_id") {
@@ -6814,7 +6766,6 @@ mod tests {
                 .len(),
             1
         );
-
         let g2_one = rt
             .execute_query("QUEUE READ ev_vol GROUP g2 CONSUMER b0 COUNT 1")
             .expect("g2 read 1");
@@ -6841,7 +6792,6 @@ mod tests {
             dlq.result.records[0].get("payload"),
             Some(&Value::text("vf-00"))
         );
-
         rt.flush().expect("flush");
         drop(ps);
         drop(rt);
@@ -6903,7 +6853,6 @@ mod tests {
             assert_eq!(held.len(), 4, "{kind}");
             rt.execute_query("ALTER QUEUE switched SET LEASE_DURABILITY VOLATILE")
                 .expect("alter");
-
             rt.execute_query(&format!(
                 "QUEUE ACK switched WITH delivery_id = '{}'",
                 held[0].2
@@ -7147,7 +7096,6 @@ mod tests {
                 "group {grp} missed messages"
             );
         }
-
         let ps = PrimaryQueueStore::new(rt.clone());
         assert!(ps
             .subject_rows(KIND_PENDING_LC, "ev_conc", None, None)

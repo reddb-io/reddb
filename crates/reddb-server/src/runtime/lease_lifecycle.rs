@@ -526,7 +526,6 @@ mod tests {
         Late,
         LostToAnother,
     }
-
     #[derive(Default)]
     struct BadLine {
         failing_reads: AtomicUsize,
@@ -889,7 +888,6 @@ mod tests {
         lifecycle
             .try_acquire()
             .expect("acquire with initial snapshot");
-
         let published = lifecycle
             .publish_snapshot(|| {
                 let (done, renewed) = std::sync::mpsc::channel();

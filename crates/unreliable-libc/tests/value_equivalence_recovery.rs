@@ -46,7 +46,6 @@ fn truncated_crash_recovers_exactly_the_committed_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let model = run_typed_workload(dir.path(), seed).unwrap();
         let wal_bytes = std::fs::read(dir.path().join("wal.log")).unwrap();
-
         for cut in crash_offsets(&model, &wal_bytes, seed) {
             let recovered = recover_truncated(&wal_bytes[..cut]);
             assert_eq!(
@@ -84,7 +83,6 @@ fn crash_offsets(model: &TypedModel, wal_bytes: &[u8], seed: u64) -> Vec<usize> 
 mod powercut {
     use super::*;
     use std::process::{Command, Stdio};
-
     const SHIM_SO: &str = env!("UNRELIABLE_LIBC_SO");
     const WORKLOAD_BIN: &str = env!("CARGO_BIN_EXE_typed_workload");
 
@@ -112,7 +110,6 @@ mod powercut {
 
             let crashed = tempfile::tempdir().unwrap();
             let _status = spawn_powercut(seed, crashed.path());
-
             recover_and_check(crashed.path())
                 .unwrap_or_else(|err| panic!("structural oracle failed for SEED={seed}: {err}"));
 

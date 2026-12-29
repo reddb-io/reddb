@@ -870,7 +870,6 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
         hashed_inner.len(),
         "indexed inner row count must match hash join after borrow change"
     );
-
     let indexed_left = indexed_join(
         &tq,
         &left,

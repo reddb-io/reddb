@@ -61,7 +61,6 @@ fn restore_fails_closed_on_segment_sha256_mismatch() {
         prev = m.sha256.clone();
         metas.push(m);
     }
-
     let mut sidecar2 = load_wal_segment_manifest(&LocalBackend, &metas[1].key)
         .unwrap()
         .expect("segment 2 sidecar");

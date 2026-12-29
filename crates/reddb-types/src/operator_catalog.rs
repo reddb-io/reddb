@@ -223,7 +223,6 @@ pub fn resolve(
         };
         let rhs_match = (entry.rhs_type == rhs) as usize;
         let score = lhs_match + rhs_match;
-
         if score == 0 && OPERATOR_CATALOG.iter().filter(|e| e.name == name).count() > 1 {
             continue;
         }

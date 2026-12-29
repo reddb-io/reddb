@@ -20,7 +20,6 @@ fn full_range_after_create_index_returns_all_rows() {
         ))
         .unwrap();
     }
-
     rt.execute_query("CREATE INDEX idx_age ON users (age) USING BTREE")
         .unwrap();
     rt.execute_query("CREATE INDEX idx_city ON users (city) USING HASH")

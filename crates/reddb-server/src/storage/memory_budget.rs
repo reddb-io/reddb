@@ -397,7 +397,6 @@ mod tests {
         let detected = resolve(&inputs()).expect("physical fraction resolves");
         assert_eq!(detected.source, MemoryBudgetSource::PhysicalFraction);
         assert_eq!(detected.resolved_bytes, 16 * GIB / 100 * 70);
-
         let undetectable = resolve(&MemoryBudgetInputs {
             physical_ram_bytes: 0,
             ..inputs()

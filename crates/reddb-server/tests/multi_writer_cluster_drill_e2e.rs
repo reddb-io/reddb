@@ -247,7 +247,6 @@ fn three_member_cluster_joins_advertises_topology_and_accepts_routed_writes() {
             "{cn} is an authorised member"
         );
     }
-
     let (catalog, orders) = ownership_two_ranges();
     let snapshot = catalog.topology_snapshot();
     assert_eq!(snapshot.ranges().len(), 2, "two ranges advertised");
@@ -259,7 +258,6 @@ fn three_member_cluster_joins_advertises_topology_and_accepts_routed_writes() {
         &ident(NODE_B),
         "advertised owner of high range"
     );
-
     let policy = RoutingPolicy::forwarding();
     let write = RoutedRequest::new(
         orders.clone(),
@@ -277,7 +275,6 @@ fn three_member_cluster_joins_advertises_topology_and_accepts_routed_writes() {
         }
         other => panic!("expected redirect to owner, got {other:?}"),
     }
-
     let at_owner = catalog.plan_route(&ident(NODE_A), &write, &policy);
     assert!(at_owner.is_local(), "the owner serves the write locally");
     let admitted = catalog
@@ -289,7 +286,6 @@ fn three_member_cluster_joins_advertises_topology_and_accepts_routed_writes() {
 #[test]
 fn distinct_range_owners_each_hold_exclusive_single_writer_authority() {
     let (catalog, orders) = ownership_two_ranges();
-
     assert_eq!(
         catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
         &ident(NODE_A)
@@ -298,7 +294,6 @@ fn distinct_range_owners_each_hold_exclusive_single_writer_authority() {
         catalog.range(&orders, RangeId::new(2)).unwrap().owner(),
         &ident(NODE_B)
     );
-
     assert_eq!(
         catalog.role_at(&ident(NODE_A), &orders, RangeId::new(1)),
         Some(RangeRole::Owner)
@@ -315,7 +310,6 @@ fn distinct_range_owners_each_hold_exclusive_single_writer_authority() {
         catalog.role_at(&ident(NODE_B), &orders, RangeId::new(2)),
         Some(RangeRole::Owner)
     );
-
     assert!(catalog
         .admit_public_write(&ident(NODE_A), &orders, &KEY_LOW, OwnershipEpoch::initial())
         .is_ok());
@@ -327,7 +321,6 @@ fn distinct_range_owners_each_hold_exclusive_single_writer_authority() {
             OwnershipEpoch::initial()
         )
         .is_ok());
-
     match catalog.admit_public_write(&ident(NODE_B), &orders, &KEY_LOW, OwnershipEpoch::initial()) {
         Err(RangeWriteReject::NotOwner { role, owner, .. }) => {
             assert_eq!(role, RangeRole::Replica);
@@ -355,13 +348,11 @@ fn stale_client_is_corrected_by_redirect_and_safe_reads_are_forwarded() {
     catalog
         .apply_update(current.transfer_to(ident(NODE_B), [ident(NODE_A), ident(NODE_C)]))
         .expect("ownership transfer applied");
-
     let stale_owner = client
         .resolve(&orders, &KEY_LOW)
         .expect("stale resolve")
         .clone();
     assert_eq!(stale_owner, ident(NODE_A), "client cache is stale");
-
     let txn = RoutedRequest::new(
         orders.clone(),
         KEY_LOW.to_vec(),
@@ -383,7 +374,6 @@ fn stale_client_is_corrected_by_redirect_and_safe_reads_are_forwarded() {
         "cache corrected"
     );
     assert!(client.needs_refresh(), "a hint flags the cache as advisory");
-
     let read = RoutedRequest::new(
         orders.clone(),
         KEY_LOW.to_vec(),
@@ -425,7 +415,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
         new_epoch.value() > old_epoch.value(),
         "ownership transition bumped the fencing epoch"
     );
-
     let stale_owner = client
         .resolve(&orders, &KEY_LOW)
         .expect("stale topology resolves low key")
@@ -435,7 +424,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
         ident(NODE_A),
         "stale topology targets old owner"
     );
-
     let write = RoutedRequest::new(
         orders.clone(),
         KEY_LOW.to_vec(),
@@ -452,7 +440,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
     assert_eq!(hint.epoch(), new_epoch);
     assert_eq!(client.apply_hint(&hint), HintOutcome::Corrected);
     assert!(client.needs_refresh(), "hint is enough to trigger refresh");
-
     match old_owner.admit_request(RangeRequest::DurableWrite, term, new_epoch, 500) {
         Err(err) => match err.reason {
             FenceReason::EpochSuperseded {
@@ -466,7 +453,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
         },
         Ok(()) => panic!("old owner accepted a durable write after epoch bump"),
     }
-
     match admit_durable_write(
         &catalog,
         &old_owner,
@@ -490,7 +476,6 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
         }
         other => panic!("expected stale owner durable-write rejection, got {other:?}"),
     }
-
     let new_owner = LeasedOwner::with_lease(OwnershipLease::grant(
         term,
         orders.clone(),
@@ -518,9 +503,7 @@ fn stale_topology_targeting_old_owner_cannot_create_split_brain_writes() {
 fn failover_promotes_a_covered_replica_and_blocks_an_uncovered_one() {
     let orders = coll("orders");
     let supervisor = ClusterSupervisor::new(HealthPolicy::default());
-
     let watermark = CommitWatermark::new(3, 1_000);
-
     {
         let membership = join_three_member_cluster();
         let mut catalog = ShardOwnershipCatalog::new();
@@ -563,12 +546,10 @@ fn failover_promotes_a_covered_replica_and_blocks_an_uncovered_one() {
             outcome.fenced_old_owner(),
             "promotion fences the failed owner via the epoch bump"
         );
-
         let now = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(now.owner(), &ident(NODE_B));
         assert!(now.epoch().value() > OwnershipEpoch::initial().value());
     }
-
     {
         let membership = join_three_member_cluster();
         let mut catalog = ShardOwnershipCatalog::new();
@@ -745,7 +726,6 @@ fn drain_peer_gossip(
 fn forced_recovery_fences_the_old_owner_and_emits_audit_evidence() {
     let (mut catalog, orders) = ownership_two_ranges();
     let operator = ident("CN=operator,O=reddb");
-
     let denied = force_transition(
         &mut catalog,
         &ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident(NODE_C)),
@@ -760,7 +740,6 @@ fn forced_recovery_fences_the_old_owner_and_emits_audit_evidence() {
         catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
         &ident(NODE_A)
     );
-
     let request = ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident(NODE_C))
         .with_capability(ForceTransitionCapability::granted_to(operator.clone()))
         .with_reason(OperatorReason::new("node-a unreachable; manual recovery").unwrap())
@@ -801,7 +780,6 @@ fn forced_recovery_fences_the_old_owner_and_emits_audit_evidence() {
         new_epoch.value() > prev_epoch.value(),
         "epoch bumped — the fence"
     );
-
     match catalog.admit_public_write(&ident(NODE_A), &orders, &KEY_LOW, prev_epoch) {
         Err(RangeWriteReject::NotOwner { owner, .. }) => assert_eq!(owner, ident(NODE_C)),
         Err(RangeWriteReject::StaleEpoch { .. }) => {}
@@ -840,7 +818,6 @@ fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
     );
     let mut members = seed.catalog().clone();
     assert_eq!(members.data_member_count(), 4);
-
     let staged = catalog.range(&orders, id).unwrap().update_replicas([
         ident(NODE_B),
         ident(NODE_C),
@@ -850,7 +827,6 @@ fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
     signals.set_catch_up(&orders, id, NODE_D, 1, at_join);
     assert_eq!(members.begin_drain(&a), Some(true));
     assert!(plan_drain(&a, &members, &catalog, &signals).is_complete());
-
     write(&catalog, &mut signals, &a, epoch);
     let blocked = run_drain(&a, &members, &mut catalog, &signals);
     assert!(!blocked.is_drained());
@@ -924,7 +900,6 @@ fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
 
     let outcome = run_drain(&ident(NODE_B), &membership, &mut catalog, &signals);
     assert!(outcome.is_drained(), "b's ranges are fully evacuated");
-
     let range2 = catalog.range(&orders, RangeId::new(2)).unwrap();
     assert_ne!(
         range2.owner(),
@@ -939,7 +914,6 @@ fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
         catalog.entries().all(|r| r.owner() != &ident(NODE_B)),
         "drained node owns nothing"
     );
-
     let membership = join_three_member_cluster();
     let (catalog, orders) = ownership_two_ranges();
     let mut signals = DrillSignals::new();
@@ -979,12 +953,10 @@ fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
 #[test]
 fn cross_range_writes_are_rejected_and_read_fanout_spans_owners() {
     let (catalog, orders) = ownership_two_ranges();
-
     let single = catalog
         .plan_write_transaction(&[KeyTarget::new(orders.clone(), KEY_LOW.to_vec())])
         .expect("a single-writer transaction is plannable");
     assert_eq!(single.writer(), &ident(NODE_A));
-
     match catalog.plan_write_transaction(&[
         KeyTarget::new(orders.clone(), KEY_LOW.to_vec()),
         KeyTarget::new(orders.clone(), KEY_HIGH.to_vec()),
@@ -996,7 +968,6 @@ fn cross_range_writes_are_rejected_and_read_fanout_spans_owners() {
         }
         other => panic!("expected a CrossRange rejection, got {other:?}"),
     }
-
     let fanout = catalog
         .plan_read_fanout(
             &[
@@ -1043,7 +1014,6 @@ impl DrillDiagnostics {
 #[test]
 fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
     let mut diag = DrillDiagnostics::new_default();
-
     let mut membership = join_three_member_cluster();
     diag.record(
         "membership",
@@ -1053,7 +1023,6 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
             membership.data_member_count()
         ),
     );
-
     let (mut catalog, orders) = ownership_two_ranges();
     for entry in catalog.entries() {
         diag.record(
@@ -1067,7 +1036,6 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
             ),
         );
     }
-
     let lease = OwnershipLease::grant(
         SupervisorTerm::genesis(),
         orders.clone(),
@@ -1122,7 +1090,6 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
         }
         other => panic!("expected a fenced durable write past expiry, got {other:?}"),
     }
-
     let watermark = CommitWatermark::new(3, 1_000);
     let mut signals = DrillSignals::new();
     signals.set_health(NODE_A, failed_health());
@@ -1152,10 +1119,8 @@ fn whole_drill_records_membership_epoch_lease_and_catchup_diagnostics() {
             outcome.watermark.term,
         ),
     );
-
     assert_eq!(membership.len(), 3);
     let _ = membership.member_mut(&ident(NODE_A));
-
     for dimension in ["membership", "ownership-epoch", "lease", "wal-catchup"] {
         assert!(
             diag.has(dimension),

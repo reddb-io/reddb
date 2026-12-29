@@ -12,7 +12,6 @@ fn exec(rt: &RedDBRuntime, sql: &str) {
 #[test]
 fn executed_queries_populate_the_kind_bounded_latency_histogram() {
     let rt = open_runtime();
-
     assert_eq!(rt.query_latency_rollup().count, 0);
     assert_eq!(rt.query_latency_rollup().quantile(0.50), None);
 
@@ -26,7 +25,6 @@ fn executed_queries_populate_the_kind_bounded_latency_histogram() {
     for _ in 0..10 {
         exec(&rt, "SELECT id, body FROM lat_1241");
     }
-
     let snap = rt.query_latency_snapshot();
     let by_kind: std::collections::BTreeMap<&str, u64> =
         snap.iter().map(|h| (h.kind, h.count)).collect();
@@ -38,7 +36,6 @@ fn executed_queries_populate_the_kind_bounded_latency_histogram() {
         by_kind.get("insert").copied().unwrap_or(0) >= 20,
         "expected >=20 insert samples, got {by_kind:?}"
     );
-
     for h in &snap {
         let mut prev = 0u64;
         for &b in &h.bucket_counts {
@@ -47,7 +44,6 @@ fn executed_queries_populate_the_kind_bounded_latency_histogram() {
             prev = b;
         }
     }
-
     let roll = rt.query_latency_rollup();
     assert!(roll.count >= 31, "rollup count = {}", roll.count);
     let p50 = roll.quantile(0.50).expect("p50 available after samples");

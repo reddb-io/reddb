@@ -351,7 +351,6 @@ impl RedDBRuntime {
                 )));
             }
         }
-
         let existing_edges = load_all_edges(store)?;
         for dep in &q.depends_on {
             if migration_graph::would_create_cycle(&existing_edges, q.name.as_str(), dep) {
@@ -406,7 +405,6 @@ impl RedDBRuntime {
             dep_fields.insert("inferred".to_string(), Value::Boolean(false));
             insert_meta_row(store, mc::MIGRATION_DEPS, dep_fields)?;
         }
-
         let existing_migrations: Vec<(String, String)> = meta_rows(store, mc::MIGRATIONS)?
             .iter()
             .filter_map(|(_, fields)| {
@@ -581,7 +579,6 @@ impl RedDBRuntime {
             .filter(|&name| seen.insert(name))
             .map(str::to_string)
             .collect();
-
         let all_edges = load_all_edges(store)?;
         let pending_set: std::collections::HashSet<&str> =
             pending.iter().map(|s| s.as_str()).collect();
@@ -589,7 +586,6 @@ impl RedDBRuntime {
             .into_iter()
             .filter(|(m, d)| pending_set.contains(m.as_str()) && pending_set.contains(d.as_str()))
             .collect();
-
         Ok(migration_graph::topological_sort(&pending, &relevant_edges).unwrap_or(pending))
     }
 
@@ -613,7 +609,6 @@ impl RedDBRuntime {
                 "apply_migration",
             ));
         }
-
         let edges = load_all_edges(store)?;
         for (_, dep) in edges.iter().filter(|(migration, _)| migration == name) {
             match find_migration(store, dep)? {
@@ -653,7 +648,6 @@ impl RedDBRuntime {
             Some(Value::UnsignedInteger(n)) => *n,
             _ => 0,
         };
-
         let scope = match rights_of(self, name, &fields)? {
             Rights::Creator(creator, role) => Some(CreatorScope::enter(self, creator, role)?),
             Rights::Caller | Rights::CallerIfNamed => None,
@@ -706,7 +700,6 @@ impl RedDBRuntime {
                         )));
                     }
                 };
-
                 record_outcome(
                     store,
                     name,

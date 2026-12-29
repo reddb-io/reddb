@@ -298,7 +298,6 @@ impl OperatorEventRouter {
         audit_logger: Option<Arc<AuditLogger>>,
     ) -> Result<Self, ConfigError> {
         let known_variants = OperatorEvent::all_variant_names();
-
         for key in config.variant_routes.keys() {
             if !known_variants.contains(&key.as_str()) {
                 let suggestion = closest_match(key, known_variants);
@@ -308,14 +307,12 @@ impl OperatorEventRouter {
                 });
             }
         }
-
         for names in config.variant_routes.values() {
             validate_handler_names(names)?;
         }
         if let Some(ref dh) = config.default_handlers {
             validate_handler_names(dh)?;
         }
-
         let mut webhook_queues: HashMap<String, Arc<WebhookQueue>> = HashMap::new();
         let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
 
@@ -376,7 +373,6 @@ impl OperatorEventRouter {
                 }))
             })
             .transpose()?;
-
         let resolve = |names: &[String]| -> Vec<Arc<EffectiveHandler>> {
             names
                 .iter()
@@ -605,7 +601,6 @@ mod tests {
                 lsn: 42,
             },
         ];
-
         for event in variants {
             let vname = event.variant_name();
             router.route(clone_event(event));
@@ -844,7 +839,6 @@ mod tests {
             .variant_routes
             .insert("AuthBypass".into(), vec!["stderr".into()]);
         let router = OperatorEventRouter::new(config, Some(Arc::clone(&audit))).unwrap();
-
         router.route(OperatorEvent::AuthBypass {
             principal: "test".into(),
             resource: "/secret".into(),
@@ -856,7 +850,6 @@ mod tests {
             body.lines().all(|l| !l.contains("auth_bypass")),
             "auth_bypass should not appear in audit (stderr-only route)"
         );
-
         router.route(OperatorEvent::ShutdownForced {
             reason: "test".into(),
         });
@@ -900,14 +893,12 @@ mod tests {
             });
         }
         assert_eq!(queue.dropped_queue_full.load(Ordering::Relaxed), 0);
-
         queue.push(WebhookPayload {
             action: "ev/overflow".into(),
             summary: "overflow".into(),
             ts_ms: QUEUE_CAPACITY as u64,
         });
         assert_eq!(queue.dropped_queue_full.load(Ordering::Relaxed), 1);
-
         let first = queue.pop_blocking();
         assert_eq!(first.action, "ev/1");
     }
@@ -917,7 +908,6 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/webhook");
-
         let server_thread = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -948,7 +938,6 @@ mod tests {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
             String::from_utf8_lossy(&buf).to_string()
         });
-
         std::env::set_var("TEST_WEBHOOK_TOKEN_ROUTER", "test-token-42");
 
         let config = RouterConfig {

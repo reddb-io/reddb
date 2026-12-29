@@ -134,7 +134,6 @@ fn failed_verify_blocks_new_inserts_until_admin_clears_flag() {
     let outcome = rt.verify_chain_for_collection("audit_log").unwrap();
     assert!(!outcome.ok);
     assert_eq!(outcome.first_bad_height, Some(1));
-
     let err = rt
         .execute_query("INSERT INTO audit_log (actor) VALUES ('charlie')")
         .expect_err("expected lock");
@@ -144,7 +143,6 @@ fn failed_verify_blocks_new_inserts_until_admin_clears_flag() {
         }
         other => panic!("expected InvalidOperation, got {other:?}"),
     }
-
     assert!(rt.clear_chain_integrity_flag("audit_log"));
     rt.execute_query("INSERT INTO audit_log (actor) VALUES ('charlie')")
         .expect("insert after clear");

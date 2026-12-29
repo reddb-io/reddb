@@ -61,7 +61,6 @@ fn classify_field_inner(
         }
         _ => return EntityFieldKind::Unknown,
     };
-
     match column {
         "rid" | "entity_id" => return EntityFieldKind::SystemEntityId,
         "rcreated_at" | "created_at" => return EntityFieldKind::SystemCreatedAt,
@@ -72,11 +71,9 @@ fn classify_field_inner(
         "row_id" => return EntityFieldKind::SystemRowId,
         _ => {}
     }
-
     if column.contains('.') {
         return EntityFieldKind::DocumentPath(column.to_string());
     }
-
     if let Some(schema) = schema_cols {
         if let Some(idx) = schema.iter().position(|s| s.as_str() == column) {
             return EntityFieldKind::RowFieldFast {
@@ -626,7 +623,6 @@ impl CompiledEntityFilter {
         if self.missing_required_field(entity) {
             return Ok(CompiledEntityFilterDecision::Reject);
         }
-
         const STACK_CAP: usize = 32;
         let mut stack: [Option<bool>; STACK_CAP] = [None; STACK_CAP];
         let mut sp = 0usize;
@@ -813,7 +809,6 @@ impl CompiledEntityFilter {
             None => CompiledEntityFilterDecision::NeedsFallback,
         })
     }
-
     #[inline]
     #[cfg(test)]
     pub fn evaluate_batch(
@@ -1660,7 +1655,6 @@ mod tests {
                         .execute_query("CREATE INDEX idx_ticks_units ON ticks (units)")
                         .expect("create idx units");
                 }
-
                 runtime
                     .execute_query(
                         "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
@@ -1677,7 +1671,6 @@ mod tests {
                         r1_res.result.records[0].get("rid")
                     );
                 };
-
                 runtime
                     .execute_query(&format!(
                         "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
@@ -1744,7 +1737,6 @@ mod tests {
                         assert_ne!(rec.get("region"), Some(&Value::text("e")));
                         assert_ne!(rec.get("region"), Some(&Value::text("f")));
                     }
-
                     let by_900001 = rt
                         .execute_query("SELECT rid, id, region, units FROM ticks WHERE id = 900001")
                         .expect("where id = 900001");
@@ -1761,7 +1753,6 @@ mod tests {
                         by_900001.result.records[0].get("region"),
                         Some(&Value::text("a"))
                     );
-
                     let by_str = rt
                         .execute_query(&format!(
                             "SELECT rid, id, region, units FROM ticks WHERE id = 'tick-{r1}'"
@@ -1772,7 +1763,6 @@ mod tests {
                         by_str.result.records[0].get("region"),
                         Some(&Value::text("f"))
                     );
-
                     let by_num_str = rt
                         .execute_query(&format!(
                             "SELECT rid, id, region FROM ticks WHERE id = '{r1}'"
@@ -1794,7 +1784,6 @@ mod tests {
                             .all(|rec| rec.get("rid") != Some(&Value::UnsignedInteger(r1))),
                         "indexed={indexed} {phase}: WHERE id='{r1}' must never match physical rid={r1}"
                     );
-
                     let by_r5 = rt
                         .execute_query(&format!(
                             "SELECT rid, id, region FROM ticks WHERE id = {r5}"
@@ -1805,7 +1794,6 @@ mod tests {
                         "indexed={indexed} {phase}: absent id must not alias rid={r5}: {:?}",
                         by_r5.result.records
                     );
-
                     let by_region = rt
                         .execute_query("SELECT id, units FROM ticks WHERE region = 'b'")
                         .expect("where region = b");
@@ -1838,7 +1826,6 @@ mod tests {
                         by_units.result.records[0].get("region"),
                         Some(&Value::text("b"))
                     );
-
                     let by_rid = rt
                         .execute_query(&format!(
                             "SELECT rid, id, region, units FROM ticks WHERE rid = {r1}"
@@ -1872,7 +1859,6 @@ mod tests {
                 assert_selects(&runtime, "post-checkpoint");
                 (r1, r5)
             };
-
             {
                 let reopened = RedDBRuntime::with_options(opts.clone()).expect("reopen 1");
                 let post_reopen_id = reopened
@@ -1983,7 +1969,6 @@ mod tests {
                 );
                 reopened.checkpoint().expect("checkpoint after delete");
             }
-
             let reopened2 = RedDBRuntime::with_options(opts).expect("reopen 2");
             let remaining2 = reopened2
                 .execute_query("SELECT rid, id, region FROM ticks ORDER BY region ASC")

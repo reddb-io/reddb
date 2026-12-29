@@ -1,9 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtendedTtlPolicy {
     pub idle_ttl_ms: Option<u64>,
-
     pub stale_serve_ms: Option<u64>,
-
     pub jitter_pct: u8,
 }
 
@@ -51,20 +49,16 @@ impl EffectiveExpiry {
                 return ExpiryDecision::Expired;
             }
         }
-
         let Some(hard) = hard_expires_at_unix_ms else {
             return ExpiryDecision::Fresh;
         };
-
         if now_unix_ms <= hard {
             return ExpiryDecision::Fresh;
         }
-
         let stale_window = extended.stale_serve_ms.unwrap_or(0);
         if stale_window == 0 {
             return ExpiryDecision::Expired;
         }
-
         let stale_deadline = hard.saturating_add(stale_window);
         if now_unix_ms <= stale_deadline {
             ExpiryDecision::Stale {
@@ -80,11 +74,8 @@ impl EffectiveExpiry {
         if pct == 0 || base_ttl_ms == 0 {
             return base_ttl_ms;
         }
-
         let mixed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-
         let offset = mixed % (pct + 1);
-
         let extra = base_ttl_ms.saturating_mul(offset) / 100;
         base_ttl_ms.saturating_add(extra)
     }

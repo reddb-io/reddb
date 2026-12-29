@@ -238,7 +238,6 @@ impl CdcRingState {
             deleted_tenants: std::collections::HashMap::new(),
         }
     }
-
     #[inline]
     fn take_tenant(
         &mut self,
@@ -252,7 +251,6 @@ impl CdcRingState {
         let (noted, tenant) = self.deleted_tenants.remove(&entity_id)?;
         (*noted == *collection).then_some(tenant)
     }
-
     #[inline]
     fn pop_front_event(&mut self) {
         if let Some(evicted) = self.events.pop_front() {
@@ -308,7 +306,6 @@ impl CdcBuffer {
             payload_budget_configured: AtomicBool::new(false),
         }
     }
-
     #[inline]
     pub fn ensure_payload_budget(&self, max_payload_bytes: usize) {
         if !self.payload_budget_configured.load(Ordering::Relaxed)
@@ -394,7 +391,6 @@ impl CdcBuffer {
             .unwrap_or_default()
             .as_millis() as u64;
         let changed_columns = changed_columns.map(Vec::into_boxed_slice);
-
         let mut state = self.state.lock();
         let event_lsn = self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         let (collection_id, overflow_collection) = match state.intern_id(collection) {
@@ -532,7 +528,6 @@ impl CdcBuffer {
     ) -> u64 {
         self.emit_kv_with_watchers(operation, collection, key, entity_id, before, after, true)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn emit_kv_with_watchers(
         &self,
@@ -722,7 +717,6 @@ mod tests {
         buf.emit(ChangeOperation::Insert, "a", 1, "table");
         buf.emit(ChangeOperation::Insert, "b", 2, "table");
         buf.emit(ChangeOperation::Insert, "c", 3, "table");
-
         let events = buf.poll(1, 10);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].collection, "b");
@@ -841,7 +835,6 @@ mod tests {
     fn test_cdc_poll_binary_search_wrapped_ring_and_concurrent_monotonicity() {
         use std::sync::Arc;
         use std::thread;
-
         let buf = Arc::new(CdcBuffer::new(4096));
         for batch in 0..500u64 {
             let ids = (0usize..50).map(|j| batch * 50 + j as u64);
@@ -860,7 +853,6 @@ mod tests {
         assert_eq!(head.len(), 10);
         assert_eq!(head[0].lsn, oldest);
         assert_eq!(head[9].lsn, oldest + 9);
-
         let conc = Arc::new(CdcBuffer::new(10_000));
         let mut handles = Vec::new();
         for t in 0..8u64 {
@@ -908,7 +900,6 @@ mod tests {
         note("notes", 2, Some(&acme));
         buf.emit(ChangeOperation::Delete, "others", 2, "entity");
         assert_eq!(last_tenant(), None);
-
         note("notes", 3, Some(&acme));
         note("notes", 3, None);
         buf.emit_batch_same_collection(
@@ -961,10 +952,8 @@ mod tests {
                 .map(|kv| kv.key.as_str()),
             Some("k0199")
         );
-
         buf.set_max_payload_bytes(8 * 1024);
         assert!(buf.kv_payload_bytes() <= 8 * 1024);
-
         let huge = "h".repeat(16 * 1024);
         buf.emit_kv_with_watchers(
             ChangeOperation::Insert,

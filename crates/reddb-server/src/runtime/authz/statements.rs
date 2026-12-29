@@ -21,14 +21,12 @@ impl RedDBRuntime {
             .read()
             .clone()
             .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-
         let (gname, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("GRANT requires an authenticated principal".to_string())
         })?;
         let tenant = current_tenant();
         let granter = caller_account(&gname);
         let granter_role = grole;
-
         let mut actions: Vec<Action> = Vec::new();
         if stmt.all {
             actions.push(Action::All);
@@ -40,13 +38,11 @@ impl RedDBRuntime {
                 actions.push(a);
             }
         }
-
         if stmt.columns.is_some() && actions.iter().any(|action| *action != Action::Unmask) {
             return Err(RedDBError::Query(
                 "GRANT with a column list is only supported for UNMASK; grant the table and deny columns with a policy on `column:<table>.<column>`".to_string(),
             ));
         }
-
         let _answers = self.forget_answers_after();
         let applied = auth_store
             .as_one_change(|| {
@@ -82,7 +78,6 @@ impl RedDBRuntime {
                             tenant.clone(),
                             stmt.columns.clone(),
                         )?;
-
                         if let Some(policy) =
                             grant_to_iam_policy(&p, &resource, &actions, tenant.as_deref())
                         {
@@ -138,7 +133,6 @@ impl RedDBRuntime {
             .read()
             .clone()
             .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-
         let (gname, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("REVOKE requires an authenticated principal".to_string())
         })?;
@@ -369,7 +363,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let _answers = self.forget_answers_after();
         auth_store
             .set_user_attributes(&target, attrs)
@@ -427,7 +420,6 @@ impl RedDBRuntime {
             .read()
             .clone()
             .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-
         let mut policy = Policy::from_json_str(json)
             .map_err(|e| RedDBError::Query(format!("policy parse: {e}")))?;
         if policy.id != id {
@@ -755,7 +747,6 @@ impl RedDBRuntime {
         };
 
         let mut records = Vec::with_capacity(pols.len() + 1);
-
         let mode = auth_store.enforcement_mode();
         let mut header = UnifiedRecord::default();
         header.set_arc(
@@ -826,7 +817,6 @@ impl RedDBRuntime {
             &user.username,
         );
         let pols = auth_store.effective_policies(&id);
-
         let mut records = Vec::new();
         for p in pols.iter() {
             for (idx, st) in p.statements.iter().enumerate() {
@@ -887,7 +877,6 @@ impl RedDBRuntime {
         use reddb_rql::ast::LintPolicySource;
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
-
         let policy_text = match source {
             LintPolicySource::Json(text) => text.clone(),
             LintPolicySource::Id(id) => {
@@ -923,7 +912,6 @@ impl RedDBRuntime {
             "ok",
             crate::json::Value::Null,
         );
-
         const COLUMNS: [&str; 5] = ["severity", "code", "message", "suggested_fix", "location"];
         let schema = Arc::new(
             COLUMNS
@@ -983,7 +971,6 @@ impl RedDBRuntime {
         use crate::storage::query::unified::UnifiedRecord;
         use reddb_types::Value as SchemaValue;
         use std::sync::Arc;
-
         let parsed = PolicyEnforcementMode::parse(target).ok_or_else(|| {
             RedDBError::Query(format!(
                 "MIGRATE POLICY MODE: invalid target `{target}` (expected `policy_only`)"
@@ -1001,7 +988,6 @@ impl RedDBRuntime {
             .read()
             .clone()
             .ok_or_else(|| RedDBError::Query("auth store not configured".to_string()))?;
-
         let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
         let resources: Vec<ResourceRef> = snapshot
             .collections
@@ -1016,7 +1002,6 @@ impl RedDBRuntime {
         let principal_str = current_auth_identity()
             .map(|(u, _)| u)
             .unwrap_or_else(|| "anonymous".into());
-
         let outcome_str = if dry_run {
             "dry_run"
         } else if deltas.is_empty() {
@@ -1041,7 +1026,6 @@ impl RedDBRuntime {
             outcome_str,
             crate::json::Value::Null,
         );
-
         if !dry_run && !deltas.is_empty() {
             let summary = deltas
                 .iter()
@@ -1067,7 +1051,6 @@ impl RedDBRuntime {
                 n = deltas.len(),
             )));
         }
-
         if !dry_run {
             let _answers = self.forget_answers_after();
             auth_store
@@ -1237,7 +1220,6 @@ mod b178_tests {
     use crate::auth::policies::Policy;
     use crate::auth::store::{AuthStore, PrincipalRef};
     use crate::auth::{AuthConfig, Role, UserId};
-
     type Caller = (UserId, Option<&'static str>);
 
     fn user(raw: &str) -> UserId {

@@ -44,14 +44,12 @@ fn louvain_cache_hits_then_misses_after_mutation() {
     let rt = db.open_runtime();
     let ids = seed_two_communities(&rt);
     let sql = "SELECT * FROM louvain(g)";
-
     let (h0, m0, _) = rt.result_cache_metrics();
     let first = run_louvain(&rt, sql);
     assert_eq!(first.len(), 8, "all eight nodes assigned");
     let (h1, m1, _) = rt.result_cache_metrics();
     assert_eq!(h1, h0, "cold compute is not a hit");
     assert_eq!(m1, m0 + 1, "cold compute records exactly one miss");
-
     let repeat = run_louvain(&rt, sql);
     let (h2, m2, _) = rt.result_cache_metrics();
     assert_eq!(h2, h1 + 1, "identical repeated call is a cache hit");
@@ -60,7 +58,6 @@ fn louvain_cache_hits_then_misses_after_mutation() {
         first, repeat,
         "cached result is identical to the cold result"
     );
-
     let n9 = make_node(&rt, "g", "9");
     make_edge(&rt, "g", &ids[7], &n9);
     let (h_after_mut, _, _) = rt.result_cache_metrics();
@@ -79,7 +76,6 @@ fn result_cache_kill_switch_disables_cache_cleanly() {
     let db = PersistentDbPath::new("issue_802_kill_switch");
     let rt = db.open_runtime();
     seed_two_communities(&rt);
-
     rt.db()
         .store()
         .set_config_tree("runtime.result_cache.enabled", &reddb::json!(false));
@@ -89,7 +85,6 @@ fn result_cache_kill_switch_disables_cache_cleanly() {
     let first = run_louvain(&rt, sql);
     let second = run_louvain(&rt, sql);
     let (h1, m1, e1) = rt.result_cache_metrics();
-
     assert_eq!(
         (h1, m1, e1),
         (h0, m0, e0),
@@ -107,7 +102,6 @@ fn result_cache_ttl_zero_forces_recompute() {
     let db = PersistentDbPath::new("issue_802_ttl_zero");
     let rt = db.open_runtime();
     seed_two_communities(&rt);
-
     rt.db()
         .store()
         .set_config_tree("runtime.result_cache.ttl_seconds", &reddb::json!(0));
@@ -117,7 +111,6 @@ fn result_cache_ttl_zero_forces_recompute() {
     let first = run_louvain(&rt, sql);
     let second = run_louvain(&rt, sql);
     let (h1, m1, _) = rt.result_cache_metrics();
-
     assert_eq!(h1, h0, "zero TTL never yields a hit");
     assert_eq!(m1, m0 + 2, "both runs are misses under a zero TTL");
     assert_eq!(first, second);
@@ -130,7 +123,6 @@ fn result_cache_capacity_evicts_and_counts() {
     let db = PersistentDbPath::new("issue_802_capacity");
     let rt = db.open_runtime();
     seed_two_communities(&rt);
-
     rt.db()
         .store()
         .set_config_tree("runtime.result_cache.capacity_entries", &reddb::json!(1));

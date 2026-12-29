@@ -41,10 +41,8 @@ fn boot(cap: usize, slow_ms: u64) -> (support::TempDbFile, String, RedDBServer) 
 #[test]
 fn over_cap_principal_gets_structured_429_others_unaffected_then_recovers() {
     let (_db, addr, server) = boot(1, 700);
-
     let addr_a = addr.clone();
     let a = thread::spawn(move || post_query(&addr_a, "alice-token"));
-
     let mut in_flight = false;
     for _ in 0..200 {
         if server.principal_limiter().tracked_principals() >= 1 {
@@ -54,7 +52,6 @@ fn over_cap_principal_gets_structured_429_others_unaffected_then_recovers() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(in_flight, "request A should be in flight holding its slot");
-
     let b = post_query(&addr, "alice-token");
     assert!(
         b.starts_with("HTTP/1.1 429"),
@@ -72,20 +69,17 @@ fn over_cap_principal_gets_structured_429_others_unaffected_then_recovers() {
         b.contains("\"limit\":1"),
         "refusal must report the principal's limit, got: {b:?}"
     );
-
     let c = post_query(&addr, "bob-token");
     assert!(
         !c.starts_with("HTTP/1.1 429"),
         "a different principal must not be throttled by alice's cap, got: {c:?}"
     );
-
     let _ = a.join().unwrap();
     assert_eq!(
         server.principal_limiter().rejected_total(),
         1,
         "exactly one over-cap refusal expected"
     );
-
     let d = post_query(&addr, "alice-token");
     assert!(
         !d.starts_with("HTTP/1.1 429"),

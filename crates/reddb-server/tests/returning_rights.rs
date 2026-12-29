@@ -297,7 +297,6 @@ async fn a_write_returns_nothing_without_the_right_to_read() {
         }
     }
     assert_eq!(unchanged(&runtime), 3, "a refused write changed a row");
-
     for sql in [
         "UPDATE jobs SET word = 'b' RETURNING *",
         "DELETE FROM jobs RETURNING *",
@@ -309,7 +308,6 @@ async fn a_write_returns_nothing_without_the_right_to_read() {
             assert!(!shown.contains("s3cr3t"), "{over}: {sql}: {shown}");
         }
     }
-
     for sql in [
         "UPDATE notes SET word = 'd' WHERE n = 1",
         "UPDATE plain SET word = 'd' WHERE id = 1",

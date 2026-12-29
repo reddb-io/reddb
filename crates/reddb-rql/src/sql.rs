@@ -2817,7 +2817,6 @@ impl<'a> Parser<'a> {
         u64::try_from(raw)
             .map_err(|_| ParseError::value_out_of_range(field, "must be an unsigned integer", pos))
     }
-
     #[inline(never)]
     fn parse_vcs_atom(&mut self, field: &'static str) -> Result<String, ParseError> {
         match self.peek().clone() {
@@ -2832,7 +2831,6 @@ impl<'a> Parser<'a> {
             other => Err(ParseError::expected(vec![field], &other, self.position())),
         }
     }
-
     #[inline(never)]
     fn parse_vcs_command(&mut self) -> Result<VcsCommand, ParseError> {
         let head = self.expect_ident()?;
@@ -2993,7 +2991,6 @@ impl<'a> Parser<'a> {
             path
         }
     }
-
     #[inline(never)]
     fn parse_create_command(&mut self) -> Result<SqlCommand, ParseError> {
         let pos = self.position();
@@ -3008,7 +3005,6 @@ impl<'a> Parser<'a> {
             };
             return Ok(SqlCommand::CreateTable(table));
         }
-
         let mut or_replace = false;
         if self.consume(&Token::Or)? || self.consume_ident_ci("OR")? {
             let _ = self.consume_ident_ci("REPLACE")?;
@@ -3469,14 +3465,12 @@ impl<'a> Parser<'a> {
         self.exit_depth();
         result
     }
-
     #[inline(never)]
     fn parse_show_vcs_ref_table(&mut self, table: &str) -> Result<SqlCommand, ParseError> {
         let mut query = TableQuery::new(table);
         self.parse_table_clauses(&mut query)?;
         Ok(SqlCommand::Select(query))
     }
-
     #[inline(never)]
     fn parse_create_vcs_ref(&mut self, kind: VcsRefKind) -> Result<SqlCommand, ParseError> {
         match self.parse_create_vcs_ref_body(kind)? {
@@ -3493,7 +3487,6 @@ impl<'a> Parser<'a> {
             }
         }
     }
-
     #[inline(never)]
     fn parse_drop_vcs_ref(&mut self, kind: VcsRefKind) -> Result<SqlCommand, ParseError> {
         match self.parse_drop_vcs_ref_body(kind)? {
@@ -3649,7 +3642,6 @@ impl<'a> Parser<'a> {
             Token::Drop => {
                 let pos = self.position();
                 self.advance()?;
-
                 let materialized = self.consume(&Token::Materialized)?;
                 if self.check(&Token::View) {
                     self.advance()?;
@@ -4544,7 +4536,6 @@ impl<'a> Parser<'a> {
                 let mut delimiter: Option<char> = None;
                 let mut has_header = false;
                 let format = CopyFormat::Csv;
-
                 if self.consume(&Token::With)? || self.consume_ident_ci("WITH")? {
                     self.expect(Token::LParen)?;
                     loop {
@@ -4585,7 +4576,6 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(Token::RParen)?;
                 }
-
                 loop {
                     if self.consume(&Token::Delimiter)? {
                         let s = self.parse_string()?;

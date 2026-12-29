@@ -60,7 +60,6 @@ impl CollectionContractGate {
                 MutationKind::Insert => {}
             }
         }
-
         let _ = kind.verb();
 
         Ok(())

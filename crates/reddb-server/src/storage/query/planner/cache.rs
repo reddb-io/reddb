@@ -187,7 +187,6 @@ impl PlanCache {
             self.misses += 1;
             return None;
         }
-
         let expired = match self.entries.get(key) {
             Some(entry) => entry.is_expired(self.ttl),
             None => {
@@ -200,7 +199,6 @@ impl PlanCache {
             self.misses += 1;
             return None;
         }
-
         let seq = self.next_seq();
         if let Some(entry) = self.entries.get_mut(key) {
             entry.touch();
@@ -214,11 +212,9 @@ impl PlanCache {
         if self.entries.contains_key(&key) {
             self.remove(&key);
         }
-
         while self.entries.len() >= self.capacity && !self.entries.is_empty() {
             self.evict_lru();
         }
-
         plan.lru_seq = self.next_seq();
         self.entries.insert(key, Box::new(plan));
     }
@@ -369,9 +365,7 @@ mod tests {
 
         cache.insert("q1".to_string(), CachedPlan::new(make_test_plan()));
         cache.insert("q2".to_string(), CachedPlan::new(make_test_plan()));
-
         let _ = cache.get("q1");
-
         cache.insert("q3".to_string(), CachedPlan::new(make_test_plan()));
 
         assert!(cache.get("q1").is_some());
@@ -383,7 +377,6 @@ mod tests {
     fn test_cache_stats() {
         let mut cache = PlanCache::new(10);
         cache.insert("q1".to_string(), CachedPlan::new(make_test_plan()));
-
         let _ = cache.get("q1");
         let _ = cache.get("q2");
         let _ = cache.get("q1");
@@ -405,7 +398,6 @@ mod tests {
             CachedPlan::new(make_test_plan()),
         );
         cache.insert("users_query".to_string(), CachedPlan::new(make_test_plan()));
-
         cache.invalidate(|k| k.starts_with("hosts_"));
 
         assert!(cache.get("hosts_query1").is_none());
@@ -421,7 +413,6 @@ mod tests {
         }
         assert!(cache.get("a").is_some());
         assert!(cache.get("c").is_some());
-
         cache.insert("d".to_string(), CachedPlan::new(make_test_plan()));
 
         assert!(

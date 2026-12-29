@@ -83,7 +83,6 @@ fn scalar_subquery_secret_computations_stay_typed_and_masked() {
                 value => Value::Integer(value.parse().expect("expected integer")),
             };
             assert_eq!(actual, expected_value, "actual computation: {sql}");
-
             if source.is_empty() {
                 continue;
             }

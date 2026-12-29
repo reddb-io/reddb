@@ -131,7 +131,6 @@ pub(crate) fn parse_similar_search_input(
         .and_then(JsonValue::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-
     let vector = if text.is_some() {
         Vec::new()
     } else {

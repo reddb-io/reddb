@@ -720,7 +720,6 @@ impl QueueStore for InMemoryQueueStore {
             state.payloads.retain(|(q, _), _| q != queue);
             state.ordering_keys.retain(|(q, _), _| q != queue);
         }
-
         for message_id in &message_ids {
             txn.record_pending_tombstone(queue, *message_id)?;
         }
@@ -1125,7 +1124,6 @@ mod tests {
         store.seed_payload("q", 2, Value::text("p2"));
         store.seed_payload("q", 3, Value::text("p3"));
         let t = txn();
-
         let d1 = store
             .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
             .unwrap();
@@ -1139,7 +1137,6 @@ mod tests {
             t.recorded_tombstones().is_empty(),
             "mark_pending must not record tombstones"
         );
-
         store.ack_pending(&t, &d1).unwrap();
         store.ack_pending(&t, &d2).unwrap();
         assert_eq!(
@@ -1156,7 +1153,6 @@ mod tests {
             ],
             "each ack_pending must record exactly one tombstone, in order",
         );
-
         store.release_pending(&t, &d3).unwrap();
         assert_eq!(
             t.recorded_tombstones().len(),

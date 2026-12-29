@@ -137,7 +137,6 @@ impl RedDBRuntime {
             self.count_memory();
         }
     }
-
     #[inline]
     pub(super) fn accounting_state_fingerprint(&self) -> u64 {
         let store = self.db().store();

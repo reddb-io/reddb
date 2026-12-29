@@ -423,7 +423,6 @@ mod tests {
         promote_rebootstrap_pending_database(&data_path).expect("promote");
         assert_eq!(fs::read(&data_path).expect("read copy"), b"new");
         assert!(unified_wal_lanes(&data_path).all(|log| !log.exists()));
-
         for log in unified_wal_lanes(&data_path).take(3) {
             fs::write(log, b"log of the copy").expect("write log of the copy");
         }

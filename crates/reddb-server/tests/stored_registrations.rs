@@ -64,7 +64,6 @@ fn registrations_are_there_after_a_restart() {
         assert_eq!(scalar(&runtime, &model(1)), Value::Integer(2));
         assert_eq!(scalar(&runtime, class), Value::Integer(1));
         stop(runtime);
-
         for start in 1..=2 {
             let runtime = open();
             let case = format!("checkpoint {checkpoint}, start {start}");

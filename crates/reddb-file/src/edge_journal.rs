@@ -939,7 +939,6 @@ impl<F: VfsFile> EdgeJournal<F> {
                 max_written_seq,
             });
         }
-
         let receipt_advanced = contiguous_seq > self.durable_receipt_seq;
         if receipt_advanced {
             let mut candidate = self.build_superblock(
@@ -957,7 +956,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             self.receipt_generation = receipt_generation;
             self.receipt_custody_is_gateway = custody_is_gateway;
         }
-
         let (reclaimed_segments, reclaimed_bytes) = self.reclaim_covered_segments()?;
         self.assert_invariants();
         Ok(ReclaimOutcome {
@@ -988,7 +986,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         } else {
             self.tail_segment_index
         };
-
         let mut reclaim_sb = self.build_superblock(
             self.control_epoch
                 .checked_add(1)
@@ -1009,7 +1006,6 @@ impl<F: VfsFile> EdgeJournal<F> {
         }
         self.head_segment_index = new_head;
         self.tail_segment_index = new_tail;
-
         let zero_head = [0u8; EDGE_JOURNAL_SEGMENT_HEADER_REGION_BYTES + 4];
         {
             let mut file = self.lock_file()?;
@@ -1036,7 +1032,6 @@ impl<F: VfsFile> EdgeJournal<F> {
             .checked_add(1)
             .ok_or(EdgeJournalError::SequenceOverflow)?;
         let old_indices: Vec<u32> = self.segments.iter().map(|s| s.segment_index).collect();
-
         let mut reset_sb = self.build_superblock(
             self.control_epoch
                 .checked_add(1)

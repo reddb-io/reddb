@@ -1379,7 +1379,6 @@ mod skip_and_project_tests {
         }
         assert!(compressed_hits > 400, "expected compressed payloads");
         assert!(uncompressed_hits > 200, "expected uncompressed payloads");
-
         std::thread::scope(|scope| {
             for tid in 0..4usize {
                 scope.spawn(move || {

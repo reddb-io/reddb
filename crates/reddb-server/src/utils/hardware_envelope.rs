@@ -358,7 +358,6 @@ impl HardwareEnvelope {
         };
 
         let http_max_handlers = (io_execution_workers.saturating_mul(4)).clamp(64, 512);
-
         let wal_lanes = 1;
 
         let tight_disk = self.available_disk_bytes > 0 && self.available_disk_bytes < 512 * MIB;
@@ -372,7 +371,6 @@ impl HardwareEnvelope {
                 StorageTier::SdOrNetwork | StorageTier::Tmpfs => 4 * MIB,
             }
         };
-
         let group_commit_window_us = match self.storage_tier {
             StorageTier::Tmpfs => 0,
             StorageTier::Nvme => 0,
@@ -439,7 +437,6 @@ impl HardwareEnvelope {
                 .clamp(2, 16)
                 .min(self.hw_queues.max(4).saturating_mul(2))
         };
-
         let low_ram = self.memory_budget_bytes < 512 * MIB;
         let readahead_distance = if is_serverless || low_ram {
             4
@@ -768,7 +765,6 @@ mod tests {
             hw_queues: 16,
             available_disk_bytes: 500 * GIB,
         };
-
         let env64 = HardwareEnvelope::from_parts(
             64.0,
             CpuQuotaSource::Host,
@@ -803,7 +799,6 @@ mod tests {
         assert_eq!(morsel_plan.workers, 32);
         assert_eq!(morsel_plan.morsel_rows, HTAP_MAX_MORSEL_ROWS);
         assert!(morsel_plan.should_parallelize(200_000));
-
         let env4 = HardwareEnvelope::from_parts(
             4.0,
             CpuQuotaSource::CgroupV2,
@@ -818,7 +813,6 @@ mod tests {
             plan4.effective_htap_workers(32_768, HardwareGreedMode::Balanced),
             4
         );
-
         let plan_sv = env4.derive_tuning_plan(DeployProfile::Serverless);
         assert_eq!(plan_sv.htap_parallel_workers, 1);
         assert_eq!(
@@ -899,7 +893,6 @@ mod tests {
             hw_queues: 16,
             available_disk_bytes: 512 * GIB,
         };
-
         let b_sv = budget(256 * MIB);
         let env_sv =
             HardwareEnvelope::from_parts(2.0, CpuQuotaSource::CgroupV2, 8, b_sv, storage.clone());
@@ -936,7 +929,6 @@ mod tests {
             legacy_sv,
             "serverless cap must never be exceeded by explicit override"
         );
-
         let b_pi = budget(3 * GIB);
         let env_pi =
             HardwareEnvelope::from_parts(4.0, CpuQuotaSource::Host, 4, b_pi, storage.clone());
@@ -952,7 +944,6 @@ mod tests {
             ),
             legacy_pi
         );
-
         let b8 = budget(8 * GIB);
         let env8 =
             HardwareEnvelope::from_parts(8.0, CpuQuotaSource::CgroupV2, 16, b8, storage.clone());
@@ -973,7 +964,6 @@ mod tests {
             legacy8,
             "REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET rollback must restore legacy 20% slots"
         );
-
         let b32 = budget(32 * GIB);
         let env32 = HardwareEnvelope::from_parts(16.0, CpuQuotaSource::CgroupV2, 32, b32, storage);
         let plan32 = env32.derive_tuning_plan(DeployProfile::Cluster);
@@ -1016,7 +1006,6 @@ mod tests {
             (capped as u64) * crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES <= 64 * MIB,
             "oversized explicit override must stay strictly inside process memory budget"
         );
-
         let shares_auto = resolve_boot_memory_shares_with_flag(b32, DeployProfile::Cluster, false);
         let shares_legacy = resolve_boot_memory_shares_with_flag(b32, DeployProfile::Cluster, true);
         assert!(

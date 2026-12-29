@@ -46,7 +46,6 @@ fn post_create_index_inserts_via_port_visible_to_filtered_query() {
     for i in 50..100u32 {
         create_one_via_port(&rt, i, 20 + (i % 30), "NYC");
     }
-
     let mut expected = 0u32;
     for i in 0..100u32 {
         if 20 + (i % 30) > 30 {
@@ -93,7 +92,6 @@ fn post_create_index_inserts_visible_to_filtered_query() {
         ))
         .unwrap();
     }
-
     let mut expected = 0u32;
     for i in 0..100u32 {
         let age = 20 + (i % 30);
@@ -206,7 +204,6 @@ fn post_create_index_inserts_at_scale_keeps_index_fresh() {
     const CITIES: &[&str] = &["NYC", "LA", "Chicago", "Houston", "Phoenix"];
     let city_for = |i: u32| CITIES[(i as usize) % CITIES.len()];
     let age_for = |i: u32| 20 + (i % 30);
-
     const CHUNK: u32 = 1000;
     let mut next_id = 0u32;
     while next_id < N / 2 {
@@ -241,7 +238,6 @@ fn post_create_index_inserts_at_scale_keeps_index_fresh() {
 
     let total = rt.execute_query("SELECT * FROM users").unwrap();
     assert_eq!(total.result.records.len(), N as usize, "all rows present");
-
     for city in CITIES {
         let mut expected_eq = 0u32;
         let mut expected_filtered = 0u32;
@@ -317,7 +313,6 @@ fn post_create_index_inserts_via_prevalidated_columnar_keeps_index_fresh() {
         )
         .unwrap();
     }
-
     let mut expected = 0u32;
     for i in 0..100u32 {
         if 20 + (i % 30) > 30 {

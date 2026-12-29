@@ -165,7 +165,6 @@ pub struct MmapFile {
 impl MmapFile {
     pub fn new(file: File, len: usize) -> io::Result<Self> {
         let fd = file.as_raw_fd();
-
         let ptr = unsafe { linux_mmap(ptr::null_mut::<u8>(), len, PROT_READ, MAP_SHARED, fd, 0) };
 
         if ptr == MAP_FAILED {
@@ -402,7 +401,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn test_mmap_basic() {
         let path = "/tmp/mmap_test.dat";
-
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -412,7 +410,6 @@ mod tests {
 
         file.write_all(b"Hello, mmap!").unwrap();
         drop(file);
-
         let file = OpenOptions::new().read(true).open(path).unwrap();
         let len = file.metadata().unwrap().len() as usize;
 

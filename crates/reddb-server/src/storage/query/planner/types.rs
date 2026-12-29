@@ -74,18 +74,13 @@ impl QueryPlanner {
         if let Some(cached) = self.cache.get(&cache_key) {
             return cached.plan.clone();
         }
-
         let rewritten = self.rewriter.rewrite(query.clone());
-
         let (optimized, passes) = self.optimizer.optimize(rewritten);
-
         let cost = self.cost_estimator.estimate(&optimized);
-
         let mut plan = QueryPlan::new(query, optimized, cost);
         for pass in passes {
             plan.add_pass(&pass);
         }
-
         self.cache.insert(cache_key, CachedPlan::new(plan.clone()));
 
         plan

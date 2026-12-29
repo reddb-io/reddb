@@ -814,7 +814,6 @@ mod tests {
         let parsed_legacy = Hello::from_payload(legacy).unwrap();
         assert!(!parsed_legacy.read_only);
         assert_eq!(parsed_legacy.features, 1);
-
         let rw_bytes =
             build_client_hello_payload_with_read_only(["anonymous"], 3, Some("rw"), false);
         let rw_json: JsonValue = serde_json::from_slice(&rw_bytes).unwrap();
@@ -822,7 +821,6 @@ mod tests {
         assert_eq!(rw_json["features"], 3);
         let rw_parsed = Hello::from_payload(&rw_bytes).unwrap();
         assert!(!rw_parsed.read_only);
-
         let ro_frame =
             build_client_hello_frame_with_read_only(42, ["anonymous"], 3, Some("ro"), true)
                 .unwrap();
@@ -835,7 +833,6 @@ mod tests {
         assert!(ro_parsed.read_only);
         assert_ne!(ro_parsed.features & FEATURE_READ_ONLY, 0);
         assert_eq!(ro_parsed.client_name.as_deref(), Some("ro"));
-
         let re_encoded = Hello::from_payload(&ro_parsed.to_payload()).unwrap();
         assert_eq!(re_encoded, ro_parsed);
     }

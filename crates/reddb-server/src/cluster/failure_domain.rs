@@ -1092,7 +1092,6 @@ mod tests {
             SpreadLevel::Custom("power_shelf".to_owned())
         );
         assert!(SpreadLevel::parse("Zone").is_err());
-
         for bad in [
             "",
             "   ",
@@ -1112,7 +1111,6 @@ mod tests {
                 "expected member spec {bad:?} to fail"
             );
         }
-
         let legacy_env = FailureDomainMap::parse_cluster_env("CN=n1=h1/d1,n2=h2/d2")
             .expect("invariant: legacy env parses");
         assert_eq!(legacy_env.len(), 2);
@@ -1120,24 +1118,20 @@ mod tests {
         assert_eq!(legacy_env["n1"].disk(), Some("d1"));
         assert_eq!(legacy_env["n2"].host(), Some("h2"));
         assert_eq!(legacy_env["n2"].disk(), Some("d2"));
-
         let colon_env = FailureDomainMap::parse_cluster_env(
             "n1=region=r1:zone=z1:host=h1:disk=d1;n2=region=r1:zone=z2:host=h2:disk=d2",
         )
         .expect("invariant: colon structured env parses");
         assert_eq!(colon_env["n1"].zone(), Some("z1"));
         assert_eq!(colon_env["n2"].disk(), Some("d2"));
-
         let comma_env =
             FailureDomainMap::parse_cluster_env("n1=region=r1,zone=z1;n2=region=r2,zone=z2")
                 .expect("invariant: comma structured env parses");
         assert_eq!(comma_env["n1"].region(), Some("r1"));
         assert_eq!(comma_env["n2"].zone(), Some("z2"));
-
         assert!(FailureDomainMap::parse_cluster_env("   ")
             .expect("invariant: blank env returns empty")
             .is_empty());
-
         for bad_env in [
             "n1=h1,n1=h2",
             "CN=n1=h1,n1=h2",
@@ -1170,7 +1164,6 @@ mod tests {
             allow_single_node_dev: false,
         };
         assert_eq!(validate_cluster_layout(&valid_3, &constraint), Ok(()));
-
         let rf_zero = LayoutConstraint {
             replication_factor: 0,
             ..constraint.clone()
@@ -1179,7 +1172,6 @@ mod tests {
             validate_cluster_layout(&valid_3, &rf_zero),
             Err(LayoutRejection::ZeroReplicationFactor)
         );
-
         let two_data_one_witness = vec![
             data_voter("n1", 5001, "zone=z1,host=h1,disk=d1"),
             data_voter("n2", 5002, "zone=z2,host=h2,disk=d2"),
@@ -1192,7 +1184,6 @@ mod tests {
                 available: 2,
             })
         );
-
         let two_zones = vec![
             data_voter("n1", 5001, "zone=z1,host=h1,disk=d1"),
             data_voter("n2", 5002, "zone=z1,host=h2,disk=d2"),
@@ -1206,7 +1197,6 @@ mod tests {
                 available: 2,
             })
         );
-
         let rf2_distinct_voters = LayoutConstraint {
             replication_factor: 2,
             ..constraint.clone()
@@ -1219,7 +1209,6 @@ mod tests {
                 nodes: vec!["n1".to_owned(), "n2".to_owned()],
             })
         );
-
         let shared_disk = vec![
             data_voter("n1", 5001, "zone=z1,host=h1,disk=san0"),
             data_voter("n2", 5002, "zone=z2,host=h2,disk=san0"),
@@ -1232,7 +1221,6 @@ mod tests {
                 hosts: vec!["h1".to_owned(), "h2".to_owned()],
             })
         );
-
         let two_voters = vec![
             data_voter("n1", 5001, "zone=z1,host=h1"),
             data_voter("n2", 5002, "zone=z2,host=h2"),
@@ -1269,7 +1257,6 @@ mod tests {
             ..rf1_prod
         };
         assert_eq!(validate_cluster_layout(&single_node, &rf1_dev), Ok(()));
-
         let dup_id = vec![
             data_voter("n1", 5001, "zone=z1,host=h1"),
             data_voter("n1", 5002, "zone=z2,host=h2"),
@@ -1293,7 +1280,6 @@ mod tests {
                 grpc_addr: "10.0.0.1:5001".to_owned(),
             })
         );
-
         let missing_label = vec![
             data_voter("n1", 5001, "zone=z1,host=h1"),
             data_voter("n2", 5002, "host=h2"),
@@ -1330,7 +1316,6 @@ mod tests {
                 available: 1,
             })
         );
-
         let clustered_eu = vec![
             data_voter("eu-1", 5001, "region=eu-west,zone=eu-a,host=h1"),
             data_voter("eu-2", 5002, "region=eu-west,zone=eu-a,host=h2"),
@@ -1354,7 +1339,6 @@ mod tests {
             data_voter("n2", 5002, "zone=z2,host=h2,disk=d2"),
             data_voter("n3", 5003, "zone=z3,host=h3,disk=d3"),
         ];
-
         assert_eq!(
             validate_drain_feasibility(&members, "n3", 3, Some("zone")),
             Err(LayoutRejection::DrainWouldViolateReplication {
@@ -1363,7 +1347,6 @@ mod tests {
                 remaining_data_members: 2,
             })
         );
-
         assert_eq!(
             validate_drain_feasibility(&members, "n3", 2, Some("zone")),
             Err(LayoutRejection::DrainWouldBreakVoterQuorum {
@@ -1371,7 +1354,6 @@ mod tests {
                 remaining_voters: 2,
             })
         );
-
         let mut wrong_zone_replacement = members.clone();
         wrong_zone_replacement.push(data_voter("n4", 5004, "zone=z1,host=h4,disk=d4"));
         assert_eq!(
@@ -1383,7 +1365,6 @@ mod tests {
                 remaining_domains: 2,
             })
         );
-
         members.push(data_voter("n4", 5004, "zone=z3,host=h4,disk=d4"));
         assert_eq!(
             validate_drain_feasibility(&members, "n3", 3, Some("zone")),
@@ -1406,11 +1387,9 @@ mod tests {
             data_voter("eu-1", 5007, "region=eu-west,zone=z5,host=h7,disk=d7"),
         ];
         let us_only: BTreeSet<String> = ["us-east".to_owned()].into_iter().collect();
-
         let mirrors = select_strict_spread_mirrors("n1", &members, 3, Some("zone"), Some(&us_only))
             .expect("invariant: 3 distinct us-east zones available");
         assert_eq!(mirrors, vec!["n3".to_owned(), "n5".to_owned()]);
-
         assert_eq!(
             select_strict_spread_mirrors("n1", &members, 4, Some("zone"), Some(&us_only)),
             Err(LayoutRejection::InsufficientDistinctDomains {
@@ -1419,7 +1398,6 @@ mod tests {
                 available: 3,
             })
         );
-
         let witness_cannot_substitute = vec![
             data_voter("n1", 5001, "zone=z1,host=h1"),
             data_voter("n2", 5002, "zone=z2,host=h2"),
@@ -1461,7 +1439,6 @@ mod tests {
                 .expect("invariant: mirrors exist before kill"),
             vec!["n3".to_owned(), "n4".to_owned()]
         );
-
         members[3].is_active = false;
 
         assert_eq!(
@@ -1484,7 +1461,6 @@ mod tests {
                 available: 2,
             })
         );
-
         members.push(witness_voter(
             "w3",
             5005,

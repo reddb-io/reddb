@@ -153,7 +153,6 @@ fn one_row_of_an_open_transaction_does_not_copy_the_collection() {
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     assert_eq!(notes(&runtime, 1, all), committed);
     assert_eq!(notes(&runtime, 2, all), writer);
-
     run(&runtime, 2, "COMMIT");
     assert_eq!(notes(&runtime, 1, all), writer);
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
@@ -218,7 +217,6 @@ fn one_row_replaced_by_an_open_transaction_does_not_copy_the_collection() {
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     assert_eq!(notes(&runtime, 1, all), committed);
     assert_eq!(notes(&runtime, 2, all), writer);
-
     run(&runtime, 2, "COMMIT");
     assert_eq!(notes(&runtime, 1, all), writer);
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());

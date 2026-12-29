@@ -73,7 +73,6 @@ pub fn tool_capability(tool_name: &str) -> McpCapability {
         | "reddb_explain_connection"
         | "reddb_vcs_status"
         | "reddb_vcs_branches" => McpCapability::ReadOnly,
-
         "reddb_insert_row"
         | "reddb_insert_node"
         | "reddb_insert_edge"
@@ -90,7 +89,6 @@ pub fn tool_capability(tool_name: &str) -> McpCapability {
         | "reddb_vcs_checkout"
         | "reddb_vcs_checkpoint"
         | "reddb_vcs_merge" => McpCapability::Write,
-
         "reddb_config_resolve"
         | "reddb_vault_get"
         | "reddb_vault_put"
@@ -101,7 +99,6 @@ pub fn tool_capability(tool_name: &str) -> McpCapability {
         | "reddb_auth_login"
         | "reddb_auth_create_api_key"
         | "reddb_auth_list_users" => McpCapability::Admin,
-
         _ => McpCapability::Admin,
     }
 }
@@ -120,7 +117,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
     let mut words = upper.split_whitespace();
     let first = words.next().unwrap_or("");
     let second = words.next().unwrap_or("");
-
     if matches!(first, "VAULT" | "GRANT" | "REVOKE")
         || matches!(second, "VAULT" | "SECRET" | "SECRETS" | "USER" | "POLICY")
         || (first == "SHOW" && matches!(second, "SECRET" | "SECRETS" | "POLICIES" | "USERS"))
@@ -129,7 +125,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
     {
         return McpCapability::Admin;
     }
-
     let single_stmt = trimmed
         .trim_end()
         .strip_suffix(';')
@@ -138,7 +133,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
     if let Ok(parsed) = reddb_rql::parser::parse(single_stmt) {
         return query_expr_capability(&parsed.query);
     }
-
     match reddb_rql::modes::detect_mode(single_stmt) {
         reddb_rql::modes::QueryMode::Gremlin
             if reddb_rql::modes::GremlinParser::parse(single_stmt).is_ok() =>
@@ -152,7 +146,6 @@ pub fn statement_capability(sql: &str) -> McpCapability {
         }
         _ => {}
     }
-
     if !single_stmt.contains(';') {
         match first {
             "SHOW" | "DESCRIBE" | "DESC" | "LIST" | "GET" | "HISTORY" => {
@@ -194,7 +187,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
         | QueryExpr::RankOf(_)
         | QueryExpr::ApproxRankOf(_)
         | QueryExpr::RankRange(_) => McpCapability::ReadOnly,
-
         QueryExpr::Explain(explain) => {
             if query_expr_capability(&explain.inner) == McpCapability::Admin {
                 McpCapability::Admin
@@ -202,7 +194,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
                 McpCapability::ReadOnly
             }
         }
-
         QueryExpr::Function(cmd) => match cmd.as_ref() {
             FunctionCommand::Show { .. } => McpCapability::ReadOnly,
             FunctionCommand::Create { .. }
@@ -299,7 +290,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
             | TreeCommand::Delete { .. }
             | TreeCommand::Rebalance { dry_run: false, .. } => McpCapability::Write,
         },
-
         QueryExpr::SetSecret { .. }
         | QueryExpr::DeleteSecret { .. }
         | QueryExpr::ShowSecrets { .. }
@@ -318,7 +308,6 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
         | QueryExpr::SimulatePolicy { .. }
         | QueryExpr::LintPolicy { .. }
         | QueryExpr::MigratePolicyMode { .. } => McpCapability::Admin,
-
         QueryExpr::Insert(_)
         | QueryExpr::Update(_)
         | QueryExpr::Delete(_)

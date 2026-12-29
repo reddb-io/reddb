@@ -227,7 +227,6 @@ mod tests {
             "redwire_command_id binds commands without a real dispatch arm: {missing:?}"
         );
     }
-
     const STDIO_LOCAL_METHODS: [&str; 30] = [
         "tx.begin",
         "tx.commit",

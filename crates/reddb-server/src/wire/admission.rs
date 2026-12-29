@@ -108,7 +108,6 @@ mod tests {
         let first = admission.try_admit().expect("first connection admitted");
         let second = admission.try_admit().expect("second connection admitted");
         assert!(admission.try_admit().is_none(), "listener is at capacity");
-
         drop(first);
         assert!(admission.try_admit().is_some(), "slot reused after close");
         drop(second);

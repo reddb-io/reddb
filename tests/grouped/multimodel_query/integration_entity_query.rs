@@ -46,7 +46,6 @@ fn test_row_create_and_query() {
         );
         ids.push(out.unwrap().id);
     }
-
     let unique_count = {
         let mut set = std::collections::HashSet::new();
         ids.iter().for_each(|id| {
@@ -55,7 +54,6 @@ fn test_row_create_and_query() {
         set.len()
     };
     assert_eq!(unique_count, 5, "all IDs should be unique");
-
     let result = query.execute(ExecuteQueryInput {
         query: "SELECT * FROM users_create".into(),
     });
@@ -66,7 +64,6 @@ fn test_row_create_and_query() {
         5,
         "SELECT should return all 5 rows"
     );
-
     assert!(
         result.result.columns.contains(&"name".to_string()),
         "columns should include 'name', got {:?}",
@@ -97,7 +94,6 @@ fn test_row_patch_set() {
             vector_links: vec![],
         })
         .expect("create_row should succeed");
-
     let patched = entity.patch(PatchEntityInput {
         collection: "patch_set".into(),
         id: out.id,
@@ -109,7 +105,6 @@ fn test_row_patch_set() {
         }],
     });
     assert!(patched.is_ok(), "patch should succeed: {:?}", patched.err());
-
     let result = query
         .execute(ExecuteQueryInput {
             query: "SELECT * FROM patch_set".into(),
@@ -150,7 +145,6 @@ fn test_row_patch_unset() {
             vector_links: vec![],
         })
         .expect("create_row should succeed");
-
     let patched = entity.patch(PatchEntityInput {
         collection: "patch_unset".into(),
         id: out.id,
@@ -166,7 +160,6 @@ fn test_row_patch_unset() {
         "unset patch should succeed: {:?}",
         patched.err()
     );
-
     let result = query
         .execute(ExecuteQueryInput {
             query: "SELECT * FROM patch_unset".into(),
@@ -175,14 +168,12 @@ fn test_row_patch_unset() {
 
     assert_eq!(result.result.records.len(), 1);
     let record = &result.result.records[0];
-
     let phone_val = record.get("phone");
     assert!(
         phone_val.is_none() || matches!(phone_val, Some(Value::Null)),
         "phone should be unset, got {:?}",
         phone_val
     );
-
     assert!(record.contains_column("name"), "name should still exist");
     assert!(record.contains_column("email"), "email should still exist");
 }
@@ -214,7 +205,6 @@ fn test_select_by_entity_id_sees_latest_updated_row_image() {
             ),
         })
         .expect("UPDATE by rid should succeed");
-
     let result = query
         .execute(ExecuteQueryInput {
             query: format!(
@@ -244,7 +234,6 @@ fn test_table_row_logical_identity_compatibility() {
 
     let rt = rt();
     let query = &rt;
-
     query
         .execute(ExecuteQueryInput {
             query: "CREATE TABLE logical_identity_rows (name TEXT, seen INT)".into(),
@@ -325,7 +314,6 @@ fn test_table_row_logical_identity_compatibility() {
         selected.result.records[0].get("name"),
         Some(&Value::text("versioned"))
     );
-
     query
         .execute(ExecuteQueryInput {
             query: "UPDATE logical_identity_rows SET seen = 2 WHERE rid = 100".into(),
@@ -340,7 +328,6 @@ fn test_table_row_logical_identity_compatibility() {
         updated.result.records[0].get("seen"),
         Some(&Value::Integer(2))
     );
-
     query
         .execute(ExecuteQueryInput {
             query: "DELETE FROM logical_identity_rows WHERE rid = 100".into(),
@@ -387,7 +374,6 @@ fn test_row_patch_top_level_ttl_payload_expires_entity() {
     native
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
-
     let result = query
         .execute(ExecuteQueryInput {
             query: "SELECT * FROM patch_ttl_payload".into(),
@@ -433,7 +419,6 @@ fn test_row_patch_public_ttl_operation_expires_entity() {
     native
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
-
     let result = query
         .execute(ExecuteQueryInput {
             query: "SELECT * FROM patch_ttl_operation".into(),
@@ -461,7 +446,6 @@ fn test_row_delete() {
             vector_links: vec![],
         })
         .expect("create_row should succeed");
-
     let result = query
         .execute(ExecuteQueryInput {
             query: "SELECT * FROM delete_test".into(),
@@ -472,7 +456,6 @@ fn test_row_delete() {
         1,
         "row should exist before delete"
     );
-
     let deleted = entity.delete(DeleteEntityInput {
         collection: "delete_test".into(),
         id: out.id,
@@ -486,7 +469,6 @@ fn test_row_delete() {
         deleted.unwrap().deleted,
         "delete should report deleted=true"
     );
-
     let result = query
         .execute(ExecuteQueryInput {
             query: "SELECT * FROM delete_test".into(),
@@ -591,7 +573,6 @@ fn test_document_multiple() {
 fn test_kv_set_get_delete() {
     let rt = rt();
     let uc = EntityUseCases::new(&rt);
-
     for i in 0..5 {
         let out = uc.create_kv(CreateKvInput {
             collection: "kv_crud".into(),
@@ -606,7 +587,6 @@ fn test_kv_set_get_delete() {
             out.err()
         );
     }
-
     for i in 0..5 {
         let val = uc
             .get_kv("kv_crud", &format!("key_{}", i))
@@ -617,7 +597,6 @@ fn test_kv_set_get_delete() {
             other => panic!("expected Text, got {:?}", other),
         }
     }
-
     let deleted = uc
         .delete_kv("kv_crud", "key_0")
         .expect("delete_kv for overwrite should succeed");
@@ -629,7 +608,6 @@ fn test_kv_set_get_delete() {
         metadata: vec![],
     })
     .expect("re-create with new value should succeed");
-
     let val = uc
         .get_kv("kv_crud", "key_0")
         .expect("get_kv should succeed")
@@ -638,24 +616,20 @@ fn test_kv_set_get_delete() {
         Value::Text(s) => assert_eq!(s.as_ref(), "overwritten", "value should be overwritten"),
         other => panic!("expected Text('overwritten'), got {:?}", other),
     }
-
     let deleted = uc
         .delete_kv("kv_crud", "key_0")
         .expect("delete_kv should succeed");
     assert!(deleted, "should have deleted key_0");
-
     let val = uc
         .get_kv("kv_crud", "key_0")
         .expect("get_kv should succeed");
     assert!(val.is_none(), "key_0 should be gone after delete");
-
     for i in 1..5 {
         let val = uc
             .get_kv("kv_crud", &format!("key_{}", i))
             .expect("get_kv should succeed");
         assert!(val.is_some(), "key_{} should still exist", i);
     }
-
     let deleted = uc
         .delete_kv("kv_crud", "nonexistent")
         .expect("delete_kv should succeed");
@@ -667,7 +641,6 @@ fn test_kv_list_all() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     for i in 0..10 {
         entity
             .create_kv(CreateKvInput {
@@ -678,7 +651,6 @@ fn test_kv_list_all() {
             })
             .expect("create_kv should succeed");
     }
-
     let page = query.scan(ScanCollectionInput {
         collection: "kv_list".into(),
         offset: 0,
@@ -761,7 +733,6 @@ fn test_edge_create_bidirectional() {
             node_links: vec![],
         })
         .expect("create node_b should succeed");
-
     let edge_ab = entity.create_edge(CreateEdgeInput {
         collection: "edge_net".into(),
         label: "connects".into(),
@@ -776,7 +747,6 @@ fn test_edge_create_bidirectional() {
         "edge A->B should succeed: {:?}",
         edge_ab.err()
     );
-
     let edge_ba = entity.create_edge(CreateEdgeInput {
         collection: "edge_net".into(),
         label: "connects".into(),
@@ -791,7 +761,6 @@ fn test_edge_create_bidirectional() {
         "edge B->A should succeed: {:?}",
         edge_ba.err()
     );
-
     let query = &rt;
     let page = query
         .scan(ScanCollectionInput {
@@ -865,7 +834,6 @@ fn test_vector_create_and_search() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     for i in 0..50 {
         let angle = (i as f32) * std::f32::consts::PI * 2.0 / 50.0;
         entity
@@ -879,7 +847,6 @@ fn test_vector_create_and_search() {
             })
             .unwrap_or_else(|e| panic!("create_vector {} failed: {:?}", i, e));
     }
-
     let results = query.search_similar_input(SearchSimilarInput {
         collection: "vec_search".into(),
         vector: vec![1.0, 0.0, 0.0],
@@ -897,7 +864,6 @@ fn test_vector_create_and_search() {
 
     assert!(!results.is_empty(), "should find similar vectors");
     assert!(results.len() <= 5, "should return at most k=5 results");
-
     for window in results.windows(2) {
         assert!(
             window[0].score >= window[1].score,
@@ -906,7 +872,6 @@ fn test_vector_create_and_search() {
             window[1].score
         );
     }
-
     assert!(
         results[0].score > 0.9,
         "closest vector should have score > 0.9, got {}",
@@ -943,7 +908,6 @@ fn test_select_with_filter() {
             })
             .expect("create_row should succeed");
     }
-
     let result = query.execute(ExecuteQueryInput {
         query: "SELECT * FROM filter_test WHERE dept = 'engineering'".into(),
     });
@@ -990,7 +954,6 @@ fn test_select_with_order_by() {
             })
             .expect("create_row should succeed");
     }
-
     let result = query.execute(ExecuteQueryInput {
         query: "SELECT * FROM order_test ORDER BY age ASC".into(),
     });
@@ -1043,7 +1006,6 @@ fn test_select_with_limit_offset() {
             })
             .expect("create_row should succeed");
     }
-
     let result = query.execute(ExecuteQueryInput {
         query: "SELECT * FROM paginate LIMIT 5 OFFSET 3".into(),
     });
@@ -1059,7 +1021,6 @@ fn test_select_with_limit_offset() {
         "LIMIT 5 should return at most 5 rows, got {}",
         result.result.records.len()
     );
-
     let result_limit = query
         .execute(ExecuteQueryInput {
             query: "SELECT * FROM paginate LIMIT 3".into(),
@@ -1077,7 +1038,6 @@ fn test_select_universal_from_any() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     entity
         .create_row(CreateRowInput {
             collection: "universal_mix".into(),
@@ -1175,7 +1135,6 @@ fn test_select_universal_with_filter() {
             })
             .expect("create row in univ_b");
     }
-
     let result = query.execute(ExecuteQueryInput {
         query: "SELECT * FROM any WHERE red_collection = 'univ_a'".into(),
     });
@@ -1214,7 +1173,6 @@ fn test_explain_query() {
         "statement should be 'table' for SELECT queries"
     );
     assert!(!explain.query.is_empty(), "query field should be populated");
-
     let explain2 = query.explain(ExplainQueryInput {
         query: "SELECT * FROM some_table".into(),
     });
@@ -1251,7 +1209,6 @@ fn test_scan_collection() {
             })
             .expect("create_row should succeed");
     }
-
     let page1 = query
         .scan(ScanCollectionInput {
             collection: "scan_test".into(),
@@ -1262,7 +1219,6 @@ fn test_scan_collection() {
     assert_eq!(page1.items.len(), 5, "first page should have 5 items");
     assert_eq!(page1.total, 15, "total should be 15");
     assert!(page1.next.is_some(), "should have a next cursor");
-
     let page2 = query
         .scan(ScanCollectionInput {
             collection: "scan_test".into(),
@@ -1271,7 +1227,6 @@ fn test_scan_collection() {
         })
         .expect("scan page 2 should succeed");
     assert_eq!(page2.items.len(), 5, "second page should have 5 items");
-
     let page3 = query
         .scan(ScanCollectionInput {
             collection: "scan_test".into(),
@@ -1280,7 +1235,6 @@ fn test_scan_collection() {
         })
         .expect("scan page 3 should succeed");
     assert_eq!(page3.items.len(), 5, "third page should have 5 items");
-
     let page_last = query
         .scan(ScanCollectionInput {
             collection: "scan_test".into(),
@@ -1289,7 +1243,6 @@ fn test_scan_collection() {
         })
         .expect("scan last page should succeed");
     assert_eq!(page_last.items.len(), 1, "last page should have 1 item");
-
     let total_scanned = page1.items.len() + page2.items.len() + page3.items.len();
     assert_eq!(total_scanned, 15, "all pages should sum to 15 items");
 }
@@ -1341,7 +1294,6 @@ fn test_search_similar() {
         "exact match should have score ~1.0, got {}",
         results[0].score
     );
-
     let results_filtered = query
         .search_similar_input(SearchSimilarInput {
             collection: "sim_search".into(),
@@ -1427,7 +1379,6 @@ fn test_search_text() {
         "should find at least 2 database-related entries, got {}",
         result.matches.len()
     );
-
     let fuzzy_result = query.search_text_input(SearchTextInput {
         query: "databse".into(),
         collections: Some(vec!["text_search".into()]),
@@ -1525,7 +1476,6 @@ fn test_row_linked_to_node() {
             vector_links: vec![],
         })
         .expect("create_row should succeed");
-
     let page = query
         .scan(ScanCollectionInput {
             collection: "linked".into(),
@@ -1962,7 +1912,6 @@ fn test_create_table_with_ttl_applies_default_to_api_insert() {
 fn test_password_hash_and_verify() {
     let rt = rt();
     let query = &rt;
-
     let insert = query.execute(ExecuteQueryInput {
         query: "INSERT INTO accounts (username, pw) VALUES ('alice', PASSWORD('MyP@ss123'))".into(),
     });
@@ -1971,7 +1920,6 @@ fn test_password_hash_and_verify() {
         "INSERT with PASSWORD() literal should succeed: {:?}",
         insert.err()
     );
-
     let matching = query
         .execute(ExecuteQueryInput {
             query: "SELECT VERIFY_PASSWORD(pw, 'MyP@ss123') AS ok FROM accounts".into(),
@@ -2005,7 +1953,6 @@ fn test_password_hash_and_verify() {
         Value::Boolean(false),
         "wrong password must return Boolean(false), got {ok:?}"
     );
-
     let raw = query
         .execute(ExecuteQueryInput {
             query: "SELECT pw FROM accounts".into(),
@@ -2077,12 +2024,10 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
     use std::sync::Arc;
 
     let rt = rt();
-
     let without_vault = &rt.execute(ExecuteQueryInput {
         query: "INSERT INTO creds (name, token) VALUES ('stripe', SECRET('sk_live_abc'))".into(),
     });
     assert!(without_vault.is_err(), "SECRET() without a vault must fail");
-
     let auth = Arc::new(reddb::prelude::AuthStore::new(
         reddb::prelude::AuthConfig::default(),
     ));
@@ -2090,7 +2035,6 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
     rt.set_auth_store(Arc::clone(&auth));
 
     let query = &rt;
-
     query
         .execute(ExecuteQueryInput {
             query: "INSERT INTO creds (name, token) VALUES ('stripe', SECRET('sk_live_abc'))"
@@ -2109,7 +2053,6 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
         matches!(tok_val, Value::Secret(_)),
         "SELECT keeps secrets masked: {tok_val:?}"
     );
-
     query
         .execute(ExecuteQueryInput {
             query: "SET CONFIG secret.auto_decrypt = false".into(),
@@ -2165,7 +2108,6 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
             .len(),
         1
     );
-
     query
         .execute(ExecuteQueryInput {
             query: "SET CONFIG secret.auto_decrypt = false".into(),
@@ -2234,7 +2176,6 @@ fn test_fast_entity_id_lookup_persistent() {
 fn test_rid_filter_with_bloom_probe_keeps_row_sets() {
     let rt = rt();
     let query = &rt;
-
     query
         .execute(ExecuteQueryInput {
             query: "INSERT INTO rid_bloom_probe (name, dept) VALUES ('alice', 'engineering')"
@@ -2372,7 +2313,6 @@ fn test_primary_key_enforcement_rejects_duplicates() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     query
         .execute(ExecuteQueryInput {
             query: "CREATE TABLE pk_users (id TEXT PRIMARY KEY, name TEXT)".into(),
@@ -2415,7 +2355,6 @@ fn test_unique_constraint_rejects_duplicates_allows_null() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     query
         .execute(ExecuteQueryInput {
             query: "CREATE TABLE uq_users (id TEXT, email TEXT UNIQUE)".into(),
@@ -2483,7 +2422,6 @@ fn test_patch_respects_unique_but_allows_self_update() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     query
         .execute(ExecuteQueryInput {
             query: "CREATE TABLE patch_uq (id TEXT, email TEXT UNIQUE)".into(),
@@ -2610,7 +2548,6 @@ fn test_with_timestamps_auto_populates_on_insert_and_update() {
         created_ms > 0 && (created_ms as i128 - updated_ms as i128).abs() <= 1,
         "created_at/updated_at should be equal within 1 ms on insert (got {created_ms} vs {updated_ms})"
     );
-
     std::thread::sleep(std::time::Duration::from_millis(50));
 
     let _patched = entity
@@ -2625,7 +2562,6 @@ fn test_with_timestamps_auto_populates_on_insert_and_update() {
             }],
         })
         .expect("patch must succeed");
-
     let select_after = query
         .execute(ExecuteQueryInput {
             query: "SELECT * FROM ts_auto".into(),
@@ -2726,7 +2662,6 @@ fn finding_1_select_after_bulk_insert_same_process_in_memory() {
         N,
         "SELECT * must return all {N} inserted rows in the same process"
     );
-
     let ranged = query
         .execute(ExecuteQueryInput {
             query: "SELECT * FROM f1_mem WHERE age BETWEEN 20 AND 40".into(),
@@ -2773,7 +2708,6 @@ fn finding_1_select_after_bulk_insert_persistent_reopen() {
         }
         rt.checkpoint().expect("checkpoint before drop");
     }
-
     std::thread::sleep(std::time::Duration::from_millis(50));
 
     let rt2 = reddb::RedDBRuntime::with_options(reddb::api::RedDBOptions::persistent(&path_str))
@@ -2954,7 +2888,6 @@ fn test_direct_patch_rejects_reserved_tree_metadata() {
 fn test_select_config_function_accepts_bare_path_and_default() {
     let rt = rt();
     let query = &rt;
-
     query
         .execute(ExecuteQueryInput {
             query: "SET CONFIG ai.default.provider = 'groq'".into(),
@@ -2991,7 +2924,6 @@ fn test_kv_function_filters_rows_and_uses_bare_default() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     entity
         .create_kv(CreateKvInput {
             collection: "cfg_lookup".into(),
@@ -3057,7 +2989,6 @@ fn test_update_accepts_config_assignment_and_kv_filter() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     entity
         .create_kv(CreateKvInput {
             collection: "cfg_update".into(),
@@ -3094,7 +3025,6 @@ fn test_update_accepts_config_assignment_and_kv_filter() {
             query: "UPDATE kv_update_users SET tier = CONFIG(app.users.default.tier, free) WHERE role = KV(cfg_update, default.role, guest)".into(),
         })
         .expect("UPDATE with CONFIG()/KV() should succeed");
-
     let result = query
         .execute(ExecuteQueryInput {
             query: "SELECT name, tier FROM kv_update_users ORDER BY name ASC".into(),

@@ -243,7 +243,6 @@ fn a_transaction_reads_the_table_when_others_changed_it() {
             server.checkpoint();
             unchanged("after a checkpoint");
             server.run(1, "COMMIT");
-
             server.run(1, "BEGIN");
             let now = if commits {
                 without(first_rows(5), &[5])
@@ -256,7 +255,6 @@ fn a_transaction_reads_the_table_when_others_changed_it() {
             server.run(3, end);
             assert_eq!(server.with_value(1, 5), (now, false));
             server.run(1, "COMMIT");
-
             server.run(1, "BEGIN");
             assert!(server.with_value(1, 9).1);
             server.run(2, "INSERT INTO items (id, v, owner) VALUES (2000, 9, 1)");
@@ -283,7 +281,6 @@ fn an_index_built_later_does_not_answer_for_an_older_transaction() {
             server.run(2, &format!("CREATE {how} items_v ON items (v) USING BTREE"));
             assert_eq!(server.with_value(1, 5), (first_rows(5), false), "{how}");
             server.run(1, "COMMIT");
-
             server.run(1, "BEGIN");
             assert!(server.with_value(1, 6).1);
             server.run(2, "DROP INDEX items_v ON items");

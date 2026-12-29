@@ -44,7 +44,6 @@ impl StoreCommitCoordinator {
         if header.version < reddb_file::file_format::PAGE_CHECKPOINT_UNDO_FILE_VERSION {
             return Ok(());
         }
-
         let mut journal = Vec::new();
         let mut active_epoch = None;
         let mut images = roaring::RoaringBitmap::new();

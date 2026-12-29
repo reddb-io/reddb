@@ -838,7 +838,6 @@ impl VolumeDeltaCoordinator {
         state.cur_sparse_data_ms = 0;
         state.cur_sparse_postings_ms = 0;
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_checkpoint_phases(
         &self,
@@ -2584,7 +2583,6 @@ impl UnifiedStore {
         if missing.is_empty() {
             return None;
         }
-
         let excluded = self
             .snapshot_manager
             .get()
@@ -2972,7 +2970,6 @@ impl UnifiedStore {
             .primary_changes
             .take()
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse_checkpoint_tree(
         &self,
@@ -3035,7 +3032,6 @@ impl UnifiedStore {
             None,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_sparse_checkpoint_tree_with(
         &self,
@@ -4060,11 +4056,9 @@ mod tests {
     fn first_publication_tracker_busy_backoff_hysteresis_and_attempt_cap() {
         let mut tracker = FirstPublicationTracker::default();
         let t0 = 1_000_000u64;
-
         assert_eq!(tracker.try_claim("accounts", t0), Some((0, 0)));
         assert_eq!(tracker.try_claim("accounts", t0), None);
         assert_eq!(tracker.telemetry.asked, 1);
-
         let expected_backoffs = [50u64, 100, 200, 400, 500, 500];
         let mut now = t0;
         for (idx, &expected) in expected_backoffs.iter().enumerate() {
@@ -4080,11 +4074,9 @@ mod tests {
             );
         }
         assert_eq!(tracker.telemetry.busy, expected_backoffs.len() as u64);
-
         assert_eq!(tracker.note_started("accounts", now), 1);
         let after_first = tracker.note_finished("accounts", false);
         assert_eq!(after_first.installed, 0);
-
         assert_eq!(tracker.try_claim("accounts", now + 500), None);
         assert_eq!(
             tracker.try_claim("accounts", now + VOLUME_CHECKPOINT_WARNING_MS - 1),
@@ -4095,7 +4087,6 @@ mod tests {
         assert_eq!(tracker.note_started("accounts", t2), 2);
         let after_second = tracker.note_finished("accounts", true);
         assert_eq!(after_second.installed, 1);
-
         assert_eq!(
             tracker.try_claim("accounts", t2 + VOLUME_CHECKPOINT_WARNING_MS * 2),
             None
@@ -4132,11 +4123,9 @@ mod tests {
         let manager = store.get_collection("items").expect("items");
         let rev_500 = manager.checkpoint_revisions();
         let guard1 = store.claim_staging_first_publication("items", &manager, rev_500.clone());
-
         insert_range(501, 1_501);
         let rev_1500 = manager.checkpoint_revisions();
         let guard2 = store.claim_staging_first_publication("items", &manager, rev_1500.clone());
-
         let (mut ids2, _) = guard2
             .collect_mutations(&rev_1500, &manager)
             .expect("guard2 collect");
@@ -4150,13 +4139,11 @@ mod tests {
         assert_eq!(ids1.len(), 1_000, "guard1 must retain all 1,000 rows");
         assert_eq!(ids1[0], EntityId::new(501));
         assert_eq!(ids1[999], EntityId::new(1_500));
-
         drop(guard2);
         let (ids1_after, _) = guard1
             .collect_mutations(&rev_500, &manager)
             .expect("guard1 survives guard2 drop");
         assert_eq!(ids1_after.len(), 1_000);
-
         assert!(guard1.collect_mutations(&rev_1500, &manager).is_none());
 
         drop(guard1);
@@ -4233,7 +4220,6 @@ mod tests {
                 .expect("create table");
             b114b2_insert_blobs(&rt, 1..41);
             rt.checkpoint().expect("seed checkpoint");
-
             b114b2_insert_blobs(&rt, 41..641);
             rt.checkpoint().expect("delta checkpoint");
 
@@ -4263,7 +4249,6 @@ mod tests {
             );
             rt.graceful_shutdown(false).expect("shutdown");
         }
-
         {
             let rt = b114b2_open_runtime(&path);
             let cnt = rt
@@ -4300,7 +4285,6 @@ mod tests {
                 .expect("create table");
             b114b2_insert_blobs(&rt, 1..41);
             rt.checkpoint().expect("seed checkpoint");
-
             b114b2_insert_blobs(&rt, 41..641);
             let store = rt.db().store();
             let prepared = store
@@ -4344,7 +4328,6 @@ mod tests {
                 tel_a
             );
             assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
-
             b114b2_insert_blobs(&rt, 646..1246);
             let prepared_b = store
                 .prepare_paced_primary(16 * 1024 * 1024)
@@ -4354,7 +4337,6 @@ mod tests {
                 .volume_delta_telemetry()
                 .off_lock_overflow_pages_prewritten;
             assert!(prewritten_b_total >= prewritten_a + 600);
-
             store.flush_paged_registry().expect("flush_paged_registry");
             let tel_after_ddl = store.volume_delta_telemetry();
             assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
@@ -4364,7 +4346,6 @@ mod tests {
                 "expected flush_paged_registry to reclaim >= 600 prewritten pages: {:?}",
                 tel_after_ddl
             );
-
             store
                 .persist_checkpoint(
                     false,
@@ -4377,7 +4358,6 @@ mod tests {
             rt.checkpoint().expect("final clean checkpoint");
             rt.graceful_shutdown(false).expect("shutdown");
         }
-
         {
             let rt = b114b2_open_runtime(&path);
             let cnt = rt
@@ -4564,7 +4544,6 @@ mod tests {
                 .expect("create table");
             b114b2_insert_blobs(&rt, 1..41);
             rt.checkpoint().expect("seed checkpoint");
-
             b114b2_insert_blobs(&rt, 41..641);
             let store = rt.db().store();
             let _prepared = store
@@ -4584,7 +4563,6 @@ mod tests {
                 "prewrite ownership epoch must be active before simulated crash"
             );
         }
-
         {
             let rt = b114b2_open_runtime(&path);
             let cnt = rt

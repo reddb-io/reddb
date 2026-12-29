@@ -159,7 +159,6 @@ mod tests {
     #[test]
     fn test_query_builder() {
         let db = RedDB::new();
-
         let _ = db
             .node("hosts", "Host")
             .property("ip", "192.168.1.1")

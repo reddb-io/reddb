@@ -58,7 +58,6 @@ fn truth_01_memory_layout_and_cell_footprint() {
         entity_sz <= 144,
         "UnifiedEntity regressed above 144 bytes (got {entity_sz} B; baseline before Wave 5B was 216 B)"
     );
-
     let shrunk_samples = [
         Value::money("BRL", -12_345, 2),
         Value::key_ref("settings", "theme:dark"),
@@ -126,7 +125,6 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
         index.insert_slice(EntityId::new(i as u64 + 1), &vec);
         raw_vectors.push(vec);
     }
-
     let raw_fp32_bytes = N * DIM * std::mem::size_of::<f32>();
     let resident_bytes = index.estimated_memory_bytes();
     let ram_ratio = resident_bytes as f64 / raw_fp32_bytes as f64;
@@ -140,7 +138,6 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
         ram_ratio < 0.35,
         "TurboQuantIndex RAM ratio regressed to {ram_ratio:.3}x ({resident_bytes} B vs {raw_fp32_bytes} B raw FP32)"
     );
-
     let mut total_recall = 0.0f64;
     let mut total_cosine_retention = 0.0f64;
     const NUM_QUERIES: usize = 16;
@@ -195,7 +192,6 @@ fn truth_02_turboquant_ram_ceiling_real_recall_and_concurrency() {
         avg_recall_at_20 >= 0.60,
         "quantized recall@10-in-top20 dropped to {avg_recall_at_20:.3} (< 0.60)"
     );
-
     let query = Arc::new(synth_clustered_vector(7, DIM));
     let expected_ids: Vec<u64> = index
         .search(&query, K, DistanceMetric::Cosine)
@@ -266,7 +262,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     let regions = ["us-east-1", "us-west-2", "eu-west-1", "sa-east-1"];
     let plans = ["free", "pro", "team", "enterprise"];
     let statuses = ["paid", "pending", "refunded"];
-
     const EMBEDDED_LOG_CAP: u64 = 8 * 1024 * 1024;
 
     let seed_and_verify = |label: &str, paged: bool| -> (u64, f64, usize, usize) {
@@ -397,7 +392,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
             bytes_per_row,
             dict_pages
         );
-
         let rt = RedDBRuntime::with_options(make_opts()).expect("cold reopen");
         let count_res = rt
             .execute_query("SELECT COUNT(*) AS n FROM orders")
@@ -469,7 +463,6 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     let (_paged_bytes, paged_bpr, paged_dict_pages, _) = seed_and_verify("paged", true);
     let (_emb_bytes, emb_bpr, emb_rer3_hits, emb_snap_bytes) = seed_and_verify("embedded", false);
     let emb_snap_bpr = emb_snap_bytes as f64 / N as f64;
-
     assert!(
         paged_dict_pages > 0,
         "paged B-tree leaves must actually share RER2 table/column vocabularies (got 0 dictionary pages)"
@@ -541,7 +534,6 @@ fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
         "WHERE rid IN regressed to scan {} rows instead of O(k)<=6!",
         res.result.stats.rows_scanned
     );
-
     let schema = Arc::new(vec!["id".to_string(), "score".to_string()]);
     let batch: Vec<UnifiedEntity> = (0..10_001usize)
         .map(|i| {
@@ -568,7 +560,6 @@ fn truth_04_asymptotic_scan_count_flat_seal_and_sealed_hypertable() {
         seg.should_seal(&cfg),
         "GrowingSegment::should_seal regressed on flat bulk_insert (must be true at 10,001 > 10,000)"
     );
-
     const HOUR_NS: u64 = 3_600_000_000_000;
     let dir = tempfile::tempdir().expect("tempdir");
     let opts = RedDBOptions::persistent(dir.path().join("sealed.rdb"))
@@ -708,7 +699,6 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
     assert_eq!(rows[0]["values"]["active"], serde_json::json!(true));
     assert_eq!(rows[999]["values"]["id"], serde_json::json!(999));
     assert_eq!(rows[999]["values"]["active"], serde_json::json!(false));
-
     let cache = Arc::new(EntityCache::new());
     let schema = Arc::new(vec!["id".to_string(), "name".to_string()]);
     for i in 1..=10_000u64 {
@@ -753,7 +743,6 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
     let mt_hits: usize = handles.into_iter().map(|h| h.join().expect("join")).sum();
     let multi_elapsed = t6.elapsed();
     assert_eq!(mt_hits, 6 * 80_000, "all concurrent lookups must hit");
-
     if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_none() {
         return;
     }
@@ -880,7 +869,6 @@ fn truth_06_guarded_dwb_fsync_budget_and_crash_recovery() {
         .with_file(|f| f.durable.borrow().clone())
         .expect("baseline bytes");
     drop(pager);
-
     let updated = [(home, make_leaf_page(home, b"after_truth"))];
     let mut counted = CountingMemoryFile::from_bytes(baseline.clone());
     pager_io::write_pages(&mut counted, &updated, true).expect("guarded write");
@@ -890,7 +878,6 @@ fn truth_06_guarded_dwb_fsync_budget_and_crash_recovery() {
         fsyncs <= 8,
         "guarded DWB fsync budget regressed to {fsyncs} (expected <= 8; pre-Phase-4 was 9)"
     );
-
     let mut crashed = CountingMemoryFile::from_bytes(baseline);
     crashed.fail_at_sync = Some(5);
     assert!(pager_io::write_pages(&mut crashed, &updated, true).is_err());
@@ -960,12 +947,10 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
     let mut reader = BufReader::new(stream.try_clone().expect("clone"));
 
     let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"truth-agent","version":"1.0"}}}"#;
-
     for path in ["/mcp", "/v1/mcp"] {
         let (status, _) = http_post_raw(&mut stream, &mut reader, path, init_req, None);
         assert_eq!(status, 401, "unauthenticated POST {path} must return 401");
     }
-
     let (status, body) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -1014,7 +999,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
             "Role::Read tools/list leaked privileged tool {forbidden}"
         );
     }
-
     let (q_status, q_body) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -1025,7 +1009,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
     assert_eq!(q_status, 200);
     let q_json: serde_json::Value = serde_json::from_slice(&q_body).expect("q json");
     assert!(q_json["error"].is_null(), "SELECT must succeed: {q_json}");
-
     for (label, call_body) in [
         (
             "block-comment DROP",
@@ -1052,7 +1035,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         let denied = !j["error"].is_null() || j["result"]["isError"] == serde_json::json!(true);
         assert!(denied, "Role::Read MUST refuse {label}, got: {j}");
     }
-
     let (_, upd_resp) = http_post_raw(
         &mut stream,
         &mut reader,
@@ -1065,7 +1047,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
         !upd_json["error"].is_null() || upd_json["result"]["isError"] == serde_json::json!(true),
         "unguarded reddb_update without where_filter or allow_all=true must be refused: {upd_json}"
     );
-
     for (step, payload) in [
         (
             "initial_checkpoint",
@@ -1117,7 +1098,6 @@ fn truth_07_live_tcp_mcp_security_vcs_and_instant_revocation() {
             "VCS step {step} failed: {j}"
         );
     }
-
     std::thread::sleep(Duration::from_millis(65));
     let (pre_status, _) = http_post_raw(
         &mut stream,
@@ -1150,13 +1130,11 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable result cache");
-
     let bad_tbl = rt.execute_query("CREATE TABLE bad_r (rkind TEXT)");
     assert!(
         bad_tbl.is_err(),
         "canonical r* system field `rkind` must remain reserved in SQL tables"
     );
-
     rt.execute_query(
         "CREATE TABLE orders_v2 (\
             id UUID PRIMARY KEY, \
@@ -1167,7 +1145,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
          )",
     )
     .expect("table with user tenant/kind/collection and UUID PRIMARY KEY must succeed");
-
     let pk_idx = rt
         .index_store_ref()
         .list_indices("orders_v2")
@@ -1185,20 +1162,17 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
          ('{u2}', 'globex', 'one_time', 'smb', 250)"
     ))
     .expect("insert with UUID PK and user tenant/kind/collection");
-
     let dup = rt.execute_query(&format!(
         "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
          ('{u1}', 'acme', 'dup', 'dup', 50)"
     ));
     assert!(dup.is_err(), "duplicate UUID PRIMARY KEY must be rejected");
-
     rt.execute_query(&format!(
         "INSERT INTO orders_v2 (id, tenant, kind, collection, amount) VALUES \
          ('{u1}', 'acme', 'subscription', 'enterprise', 999) \
          ON CONFLICT (id) DO UPDATE SET amount = 999"
     ))
     .expect("ON CONFLICT (id) DO UPDATE on UUID PRIMARY KEY");
-
     let explain = rt
         .execute_query(&format!(
             "EXPLAIN SELECT amount FROM orders_v2 WHERE id = '{u1}'"
@@ -1217,7 +1191,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         ops.iter().any(|op| *op == "index_seek"),
         "UUID PRIMARY KEY lookup must use auto-created index_seek, got {ops:?}"
     );
-
     let q = rt
         .execute_query(
             "SELECT id, tenant, kind, collection, amount, rid, rkind, rcollection \
@@ -1258,7 +1231,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         q.result.records[1].get("kind"),
         Some(&Value::text("subscription"))
     );
-
     rt.execute_query("CREATE DOCUMENT docs_v2")
         .expect("create document collection");
     rt.execute_query(
@@ -1267,7 +1239,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
     .expect("document with user kind/collection/tenant must succeed");
     let spoof = rt.execute_query(r#"INSERT INTO docs_v2 DOCUMENT VALUES ({"rkind":"spoof"})"#);
     assert!(spoof.is_err(), "document with reserved rkind must fail");
-
     rt.execute_query("CREATE TABLE events_p6 (user_id BIGINT, amount BIGINT)")
         .expect("create events_p6");
     let mut oracle: BTreeMap<i64, (u64, i64)> = BTreeMap::new();
@@ -1341,7 +1312,6 @@ fn truth_08_cache_resident_groupby_join_r_envelope_and_auto_pk_index() {
         seen_groups += 1;
     }
     assert_eq!(seen_groups, GROUPS);
-
     rt.execute_query("CREATE TABLE users_p6 (id BIGINT, tier TEXT)")
         .expect("create users_p6");
     rt.execute_query("CREATE TABLE orders_p6 (order_id BIGINT, user_id BIGINT, amount BIGINT)")
@@ -1478,7 +1448,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         .expect("create orders_vac");
         rt.execute_query("CREATE TABLE keep_tbl (id BIGINT, note TEXT)")
             .expect("create keep_tbl");
-
         const TOTAL: usize = 6_000;
         const BATCH: usize = 250;
         for base in (0..TOTAL).step_by(BATCH) {
@@ -1512,7 +1481,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         size_before = std::fs::metadata(&db_path)
             .expect("stat before vacuum")
             .len();
-
         rt.execute_query("DELETE FROM orders_vac WHERE id >= 900")
             .expect("delete 85% rows");
         let vac = rt.execute_query("VACUUM FULL").expect("VACUUM FULL");
@@ -1537,7 +1505,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
             "expected >= 20% real on-disk shrink after deleting 85% of 6k rows + VACUUM FULL, got {saved_pct:.1}%"
         );
     }
-
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("cold reopen after VACUUM FULL");
         let cnt_orders = rt
@@ -1565,7 +1532,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
             cnt_keep.result.records[0].get("n"),
             Some(&Value::Integer(200))
         );
-
         let vac2 = rt
             .execute_query("VACUUM FULL")
             .expect("second VACUUM FULL on clean reopened db");
@@ -1582,7 +1548,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
             size_after / 1024,
             size_after_vac2 / 1024
         );
-
         rt.execute_query(
             "INSERT INTO orders_vac (id, region, payload, amount) VALUES \
              (9001, 'r1', 'post-vacuum-1', 11), \
@@ -1604,7 +1569,6 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
         Some(&Value::Integer(905))
     );
     println!("[truth_09] Cold reopen + 2-pass repack + post-VACUUM writes verified cleanly PASSED");
-
     let mem_rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
     mem_rt
         .execute_query("CREATE TABLE mem_vac (id BIGINT PRIMARY KEY, body TEXT)")

@@ -51,7 +51,6 @@ fn json(record: &UnifiedRecord, col: &str) -> reddb::json::Value {
 #[test]
 fn factual_ask_generates_executes_and_cites_over_executed_rows() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"tool\":{\"name\":\"reddb_query\",\"arguments\":{\"sql\":\"SELECT * FROM travelers WHERE passport = $1\",\"params\":[\"FDD-1\"],\"purpose\":\"answer who owns the passport\",\"phase\":\"final\"}},\"rationale\":\"passport lookup\"}".to_string(),
         "Passport FDD-1 belongs to Alice [^1]".to_string(),
@@ -90,7 +89,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         .records
         .first()
         .expect("ASK returns one canonical row");
-
     let answer = text(record, "answer").expect("answer column");
     assert!(
         answer.contains("Alice"),
@@ -112,13 +110,11 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         other => panic!("sources_count must be Integer, got {other:?}"),
     };
     assert_eq!(sources_count, 1, "one executed row → one source");
-
     assert!(
         stub.request_count() >= 2,
         "planner + synthesis calls expected, got {}",
         stub.request_count()
     );
-
     let bodies = stub.chat_bodies();
     let planner_body = &bodies[0];
     assert!(
@@ -129,7 +125,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         !planner_body.contains("orders"),
         "planner prompt must NOT include a collection the funnel did not select: {planner_body}"
     );
-
     assert!(
         planner_body.contains("planner-mini"),
         "planner call must use ai.ask.planner_model"
@@ -139,7 +134,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         synth_body.contains("synth-main"),
         "synthesis call must use the synthesis model, not the planner model"
     );
-
     let audit = rt
         .execute_query("SELECT * FROM red.ask.audit")
         .expect("read audit rows");
@@ -164,7 +158,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
 #[test]
 fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":null,\"tool\":{\"name\":\"reddb_find_field\",\"arguments\":{\"field\":\"passport_number\"}},\"rationale\":\"discover the owning collection\"}".to_string(),
         "{\"intent\":\"factual\",\"tool\":{\"name\":\"reddb_query\",\"arguments\":{\"sql\":\"SELECT id, internal_note FROM travelers WHERE passport_number = $1 LIMIT 5\",\"params\":[\"PT-9\"],\"purpose\":\"resolve the person id\",\"phase\":\"explore\"}},\"rationale\":\"inspect the match\"}".to_string(),
@@ -188,7 +181,6 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
          VALUES ('t1', 'PT-9', 'Alice', 'EXPLORATION_ONLY')",
     );
     configure_planner(&rt);
-
     let result = rt
         .execute_query("ASK 'who owns passport_number PT-9?' STEPS 3 STRICT OFF")
         .unwrap_or_else(|err| {
@@ -237,7 +229,6 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
         summary.contains("steps=[reddb_find_field,reddb_query_explore,query]"),
         "{summary}"
     );
-
     let bodies = stub.chat_bodies();
     assert_eq!(
         bodies.len(),
@@ -377,7 +368,6 @@ fn thread_followup_uses_prior_question_and_fresh_ranking() {
 #[test]
 fn a_large_exploratory_result_leaves_room_for_the_final_query() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = ScriptedStub::start(vec![
         r#"{"intent":"factual","tool":{"name":"reddb_query","arguments":{"sql":"SELECT * FROM notes","params":[],"purpose":"look at the notes","phase":"explore"}}}"#.to_string(),
         r#"{"intent":"factual","query":"SELECT COUNT(*) AS total FROM notes"}"#.to_string(),
@@ -403,7 +393,6 @@ fn a_large_exploratory_result_leaves_room_for_the_final_query() {
         );
     }
     configure_planner(&rt);
-
     let result = rt
         .execute_query("ASK 'how many notes are there?' STRICT OFF")
         .expect("40 KB of explored rows must not fail the question");
@@ -421,7 +410,6 @@ fn a_large_exploratory_result_leaves_room_for_the_final_query() {
 #[test]
 fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":null,\"tool\":{\"name\":\"reddb_find_field\",\"arguments\":{\"field\":\"passport_number\"}},\"rationale\":\"discover schema\"}".to_string(),
     ]);
@@ -441,7 +429,6 @@ fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
         "INSERT INTO travelers (id, passport_number) VALUES ('t1', 'PT-9')",
     );
     configure_planner(&rt);
-
     let result = rt
         .execute_query("ASK 'find passport_number PT-9' STEPS 1 STRICT OFF")
         .expect("budget exhaustion is a structured result");
@@ -463,7 +450,6 @@ fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
 #[test]
 fn multi_collection_question_executes_global_any_candidate() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":\"SELECT * WHERE passport = 'FDD-9'\",\"rationale\":\"cross-collection passport lookup\"}".to_string(),
         "The passport appears in travelers and trips [^1][^2]".to_string(),
@@ -494,7 +480,6 @@ fn multi_collection_question_executes_global_any_candidate() {
     );
 
     configure_planner(&rt);
-
     let result = rt
         .execute_query("ASK 'what records mention passport FDD-9?' STRICT OFF LIMIT 10")
         .expect("multi-collection ASK should succeed");
@@ -524,7 +509,6 @@ fn multi_collection_question_executes_global_any_candidate() {
 #[test]
 fn mutating_candidate_is_refused_and_never_executed() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":\"DELETE FROM travelers WHERE passport = 'FDD-1'\",\"rationale\":\"oops\"}".to_string(),
     ]);
@@ -545,20 +529,17 @@ fn mutating_candidate_is_refused_and_never_executed() {
     );
 
     configure_planner(&rt);
-
     let result = rt
         .execute_query("ASK 'delete traveler passport FDD-1' STRICT OFF")
         .expect("refusal is a structured result, not an error");
     let record = result.result.records.first().expect("one row");
     assert_eq!(record.get("refused"), Some(&Value::Boolean(true)));
     assert_eq!(text(record, "candidate_type").as_deref(), Some("delete"));
-
     assert_eq!(
         stub.chat_bodies().len(),
         1,
         "mutating plan must not synthesize"
     );
-
     let survivors = rt
         .execute_query("SELECT * FROM travelers WHERE passport = 'FDD-1'")
         .expect("select survivors");
@@ -572,7 +553,6 @@ fn mutating_candidate_is_refused_and_never_executed() {
 #[test]
 fn ungrounded_synthesis_stops_after_planning() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = ScriptedStub::start(vec![
         r#"{"intent":"synthesis","query":null,"rationale":"summarize retrieved rows"}"#.to_string(),
     ]);
@@ -593,7 +573,6 @@ fn ungrounded_synthesis_stops_after_planning() {
     );
 
     configure_planner(&rt);
-
     let result = rt
         .execute_query("ASK 'quantum dragons volcano wibble' STRICT OFF")
         .expect("ungrounded ASK is a structured outcome, not an error");
@@ -616,7 +595,6 @@ fn ungrounded_synthesis_stops_after_planning() {
 #[test]
 fn synthesis_question_routes_to_rag_and_audit_records_intent() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"synthesis\",\"query\":null,\"rationale\":\"summarise incidents\"}"
             .to_string(),
@@ -640,7 +618,6 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
     );
 
     configure_planner(&rt);
-
     let result = rt
         .execute_query("ASK 'summarise the incidents from yesterday' STRICT OFF LIMIT 5")
         .expect("synthesis ASK should route to RAG and succeed");
@@ -649,7 +626,6 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
         .records
         .first()
         .expect("RAG ASK returns one canonical row");
-
     assert!(
         record.get("intent").is_none(),
         "RAG result contract must be unchanged: no `intent` column"
@@ -667,13 +643,11 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
         record.get("citations").is_some(),
         "RAG cited-answer contract must be preserved"
     );
-
     assert!(
         stub.request_count() >= 2,
         "planner classification + RAG synthesis calls expected, got {}",
         stub.request_count()
     );
-
     let audit = rt
         .execute_query("SELECT * FROM red.ask.audit")
         .expect("read audit rows");
@@ -692,7 +666,6 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
 #[test]
 fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
     let _env = env_lock().lock().expect("env lock");
-
     let plan_json = "{\"intent\":\"how_to\",\
         \"answer\":\"To capture events from orders into a queue, create a work queue and backfill the existing rows into it.\",\
         \"suggestion\":[\
@@ -718,12 +691,10 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
     );
 
     configure_planner(&rt);
-
     let result = rt
         .execute_query("ASK 'how would I capture events from orders into a queue?' STRICT OFF")
         .expect("how-to ASK returns a structured suggestion envelope, not an error");
     let record = result.result.records.first().expect("one canonical row");
-
     let answer = text(record, "answer").expect("answer column");
     assert!(
         answer.contains("queue"),
@@ -732,7 +703,6 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
     assert_eq!(text(record, "intent").as_deref(), Some("how_to"));
     assert_eq!(record.get("executed"), Some(&Value::Boolean(false)));
     assert_eq!(record.get("advisory"), Some(&Value::Boolean(true)));
-
     let suggestion = match record.get("suggestion") {
         Some(Value::Json(bytes)) => String::from_utf8_lossy(bytes).to_string(),
         Some(Value::Text(s)) => s.to_string(),
@@ -761,13 +731,11 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
         !suggestion.contains("capture the orders somehow"),
         "unparseable statement text must never survive: {suggestion}"
     );
-
     assert_eq!(
         stub.chat_bodies().len(),
         1,
         "a how-to question makes only the planner call, never a synthesis call"
     );
-
     let orders = rt
         .execute_query("SELECT * FROM orders")
         .expect("select orders");
@@ -780,7 +748,6 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
         rt.execute_query("QUEUE LEN events_q").is_err(),
         "the suggested CREATE QUEUE must never execute — the queue does not exist"
     );
-
     let audit = rt
         .execute_query("SELECT * FROM red.ask.audit")
         .expect("read audit rows");
@@ -806,7 +773,6 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
 #[test]
 fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":\"SELECT * FROM travelers WHERE passport = 'FDD-1'\",\"rationale\":\"passport lookup\"}".to_string(),
     ]);
@@ -827,7 +793,6 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
     );
 
     configure_planner(&rt);
-
     let result = rt
         .execute_query("ASK 'who owns passport FDD-1?' PLAN STRICT OFF")
         .expect("ASK ... PLAN should return the typed plan");
@@ -836,7 +801,6 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
         .records
         .first()
         .expect("plan-only returns one canonical row");
-
     assert_eq!(record.get("plan_only"), Some(&Value::Boolean(true)));
     assert_eq!(text(record, "intent").as_deref(), Some("factual"));
     assert_eq!(
@@ -850,13 +814,11 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
         record.get("answer").is_none() && record.get("name").is_none(),
         "plan-only must not execute the candidate or synthesize an answer"
     );
-
     assert_eq!(
         stub.chat_bodies().len(),
         1,
         "plan-only must call the planner once and never synthesize"
     );
-
     let audit = rt
         .execute_query("SELECT * FROM red.ask.audit")
         .expect("read audit rows");
@@ -875,7 +837,6 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
 #[test]
 fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":\"SELECT * FROM travelers WHERE passport = 'FDD-1'\",\"rationale\":\"passport lookup\"}".to_string(),
     ]);
@@ -896,7 +857,6 @@ fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
     );
 
     configure_planner(&rt);
-
     let result = rt
         .execute_query("EXPLAIN ASK 'who owns passport FDD-1?' STRICT OFF")
         .expect("EXPLAIN ASK should return the plan");
@@ -905,7 +865,6 @@ fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
         .records
         .first()
         .expect("EXPLAIN ASK returns one canonical row");
-
     assert!(
         record.get("plan").is_some(),
         "EXPLAIN ASK must still carry the retrieval/provider/cost plan"
@@ -916,7 +875,6 @@ fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
         Some("SELECT * FROM travelers WHERE passport = 'FDD-1'"),
         "EXPLAIN ASK must surface the candidate query"
     );
-
     assert_eq!(
         stub.chat_bodies().len(),
         1,
@@ -1113,7 +1071,6 @@ fn write_response_and_close(stream: &mut TcpStream, response: &[u8]) {
     stream
         .shutdown(Shutdown::Write)
         .expect("stub closes response half");
-
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut drain = [0u8; 256];
     loop {

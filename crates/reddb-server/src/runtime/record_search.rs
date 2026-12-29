@@ -162,7 +162,6 @@ pub(super) fn scan_runtime_table_source_records_limited(
         return scan_runtime_table_source_records_window(db, table, 0, usize::MAX);
     }
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-
     use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
     let entity_count = manager.count();
     let go_parallel = !crate::runtime::function_budget::stored_function_active()
@@ -221,7 +220,6 @@ pub(super) fn scan_runtime_table_source_records_limited(
         record_document_scan(db, table, records.len(), 0);
         return Ok(records);
     }
-
     let records = stream_runtime_table_source_scan(
         db,
         table,
@@ -312,7 +310,6 @@ pub(super) fn scan_runtime_universal_source_records_limited(
     limit: Option<usize>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     use crate::runtime::impl_core::capture_current_snapshot;
-
     let snapshot = capture_current_snapshot();
     let runtime = super::execution_context::begin_universal_source_read().ok_or_else(|| {
         RedDBError::Query("the universal source can only be read inside a statement".into())
@@ -486,7 +483,6 @@ pub(crate) fn stream_runtime_table_source_scan(
             true
         },
     )?;
-
     let columns: Vec<String> = entities
         .first()
         .and_then(|entity| {
@@ -648,10 +644,8 @@ fn embed_runtime_vector_text(runtime: &RedDBRuntime, text: &str) -> RedDBResult<
             None => Ok(None),
         }
     };
-
     let provider = crate::ai::resolve_embeddings_provider(&kv_getter)?;
     let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
-
     if matches!(provider, crate::ai::AiProvider::Local) {
         let response = crate::runtime::ai::local_embedding::embed_local_with_db(
             db,

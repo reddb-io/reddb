@@ -43,7 +43,6 @@ pub(super) fn try_execute_pushdown_aggregate(
     let Some(plan_pieces) = lower_projections(&projections, group_column) else {
         return Ok(None);
     };
-
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
 
@@ -73,12 +72,10 @@ pub(super) fn try_execute_pushdown_aggregate(
         }
         aggregates.push(piece.expr);
     }
-
     let ast = AggregateQueryAst {
         group_by_output_name: group_column.to_owned(),
         aggregates,
     };
-
     let manager = db
         .store()
         .get_collection(query.table.as_str())
@@ -98,7 +95,6 @@ pub(super) fn try_execute_pushdown_aggregate(
     let mut planner = AggregateQueryPlanner::new(&ast, groups_max).map_err(planner_error)?;
     let mut agg_inputs = Vec::with_capacity(input_kinds.len());
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-
     let mut elastic_handled = false;
     if manager.has_backing()
         && compiled_filter.is_none()
@@ -246,13 +242,11 @@ pub(super) fn try_execute_pushdown_aggregate(
             },
         )?;
     }
-
     let mut columns: Vec<String> = Vec::with_capacity(1 + ast.aggregates.len());
     columns.push(group_column.to_owned());
     for agg in &ast.aggregates {
         columns.push(agg.output_name.clone());
     }
-
     let key_shadowed = columns[1..].iter().any(|column| column == group_column);
     let schema = Arc::new(
         columns[usize::from(key_shadowed)..]
@@ -268,7 +262,6 @@ pub(super) fn try_execute_pushdown_aggregate(
         values.extend(aggregates);
         UnifiedRecord::with_schema(Arc::clone(&schema), values)
     });
-
     if let Some(offset) = query.offset {
         let offset = offset as usize;
         if offset >= records.len() {

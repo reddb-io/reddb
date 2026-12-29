@@ -1152,7 +1152,6 @@ impl ShardOwnershipCatalog {
 
     pub fn apply_update(&mut self, entry: RangeOwnership) -> Result<UpdateOutcome, CatalogError> {
         entry.validate_replica_roles()?;
-
         match self.collections.get(entry.collection()) {
             Some(&declared) if declared != entry.shard_key_mode() => {
                 return Err(CatalogError::ShardKeyModeMismatch {
@@ -1509,7 +1508,6 @@ mod tests {
     fn hash_range_entry_routes_to_owner() {
         let mut catalog = ShardOwnershipCatalog::new();
         let orders = collection("orders");
-
         catalog
             .apply_update(hash_range(
                 &orders,
@@ -1526,7 +1524,6 @@ mod tests {
                 "CN=node-b",
             ))
             .unwrap();
-
         assert_eq!(
             catalog.route(&orders, &[0x10]).unwrap().owner(),
             &ident("CN=node-a")
@@ -1572,7 +1569,6 @@ mod tests {
             .declare_collection(events.clone(), ShardKeyMode::Ordered)
             .unwrap();
         assert_eq!(catalog.shard_key_mode(&events), Some(ShardKeyMode::Ordered));
-
         catalog
             .apply_update(RangeOwnership::establish(
                 events.clone(),
@@ -1595,7 +1591,6 @@ mod tests {
                 PlacementMetadata::with_replication_factor(3),
             ))
             .unwrap();
-
         assert_eq!(
             catalog.route(&events, b"alpha").unwrap().owner(),
             &ident("CN=node-a")
@@ -1645,7 +1640,6 @@ mod tests {
         let current = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(current.version(), CatalogVersion::initial());
         assert_eq!(current.epoch(), OwnershipEpoch::initial());
-
         let moved = current.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]);
         let outcome = catalog.apply_update(moved).unwrap();
         assert_eq!(outcome, UpdateOutcome::Updated);
@@ -1654,7 +1648,6 @@ mod tests {
         assert_eq!(after.owner(), &ident("CN=node-b"));
         assert_eq!(after.version().value(), 2);
         assert_eq!(after.epoch().value(), 2);
-
         let replicas_changed = after.update_replicas([ident("CN=node-c")]);
         catalog.apply_update(replicas_changed).unwrap();
         let after2 = catalog.range(&orders, RangeId::new(1)).unwrap();
@@ -1679,7 +1672,6 @@ mod tests {
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
             &ident("CN=node-b")
         );
-
         let err = catalog.apply_update(v1.clone()).unwrap_err();
         assert_eq!(
             err,
@@ -1780,19 +1772,16 @@ mod tests {
         let orders = collection("orders");
         let mut leader = ShardOwnershipCatalog::new();
         let mut data_member = ShardOwnershipCatalog::new();
-
         let create = hash_range(&orders, 1, RangeBounds::full(), "CN=node-a");
         leader.apply_update(create.clone()).unwrap();
         assert_eq!(
             data_member.apply_update(create).unwrap(),
             UpdateOutcome::Created
         );
-
         assert_eq!(
             data_member.route(&orders, b"any-key").unwrap().owner(),
             &ident("CN=node-a")
         );
-
         let v2 = leader
             .range(&orders, RangeId::new(1))
             .unwrap()
@@ -1806,7 +1795,6 @@ mod tests {
             data_member.route(&orders, b"any-key").unwrap().owner(),
             &ident("CN=node-b")
         );
-
         let err = data_member.apply_update(v2).unwrap_err();
         assert!(matches!(err, CatalogError::StaleVersion { .. }));
         assert_eq!(
@@ -1871,7 +1859,6 @@ mod tests {
         let events = collection("events");
         let tickets = collection("tickets");
         let mut catalog = PlacementAuthorityCatalog::new();
-
         catalog
             .assign(
                 CollectionGroupAuthority::new(
@@ -1886,7 +1873,6 @@ mod tests {
             catalog.authority_for_collection(&orders).unwrap().group(),
             &commerce
         );
-
         catalog
             .assign(
                 CollectionGroupAuthority::new(
@@ -1941,7 +1927,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-
         let err = catalog
             .assign(
                 CollectionGroupAuthority::with_slices(
@@ -1982,7 +1967,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-
         let err = catalog
             .split_collection_group_slice(
                 &commerce,
@@ -2051,7 +2035,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-
         let err = catalog
             .merge_collection_group_slices(
                 [&commerce, &archive],
@@ -2103,7 +2086,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-
         let err = catalog
             .reassign_collection_group_slice(
                 &commerce,
@@ -2162,7 +2144,6 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-
         let err = catalog
             .force_replace_assignments(
                 [&commerce],
@@ -2374,7 +2355,6 @@ mod tests {
                 &["CN=node-b"],
             ))
             .unwrap();
-
         let err = catalog
             .admit_public_write(
                 &ident("CN=node-b"),
@@ -2408,7 +2388,6 @@ mod tests {
                 &["CN=node-b"],
             ))
             .unwrap();
-
         let err = catalog
             .admit_public_write(
                 &ident("CN=node-c"),
@@ -2435,7 +2414,6 @@ mod tests {
         catalog.apply_update(v2.clone()).unwrap();
         let v3 = v2.transfer_to(ident("CN=node-a"), [ident("CN=node-b")]);
         catalog.apply_update(v3.clone()).unwrap();
-
         assert_ne!(original_epoch, v3.epoch());
         let err = catalog
             .admit_public_write(&ident("CN=node-a"), &orders, b"k", original_epoch)
@@ -2484,7 +2462,6 @@ mod tests {
                 &["CN=node-b"],
             ))
             .unwrap();
-
         assert!(matches!(
             catalog
                 .admit_public_write(
@@ -2499,7 +2476,6 @@ mod tests {
                 ..
             }
         ));
-
         let record = ChangeRecord {
             term: 1,
             lsn: 1,
@@ -2537,7 +2513,6 @@ mod tests {
         let events = collection("events");
         let range_count: u16 = 1_024;
         let width: u16 = PRODUCTION_HASH_SLOT_COUNT / range_count;
-
         for idx in (0..range_count).rev() {
             let start = idx * width;
             let end = start + width;
@@ -2583,7 +2558,6 @@ mod tests {
         assert_eq!(catalog.range_count(), 1_024 + 128);
         assert_eq!(catalog.ranges_for(&orders).count(), 1_024);
         assert_eq!(catalog.ranges_for(&events).count(), 128);
-
         for slot_val in [
             0u16,
             1,
@@ -2618,7 +2592,6 @@ mod tests {
                 .expect("linear must route");
             assert_eq!(binary.range_id(), linear.range_id());
         }
-
         let target_id = RangeId::new(513);
         let original = catalog.range(&orders, target_id).unwrap().clone();
         let split_key = HashSlot::new(8_200).unwrap().range_key();
@@ -2657,7 +2630,6 @@ mod tests {
                 .range_id(),
             RangeId::new(514)
         );
-
         let overlap_new = hash_range(
             &orders,
             9_999,
@@ -2691,7 +2663,6 @@ mod tests {
                 ..
             }) if existing == RangeId::new(5_000) && attempted == target_id
         ));
-
         let order_ids: Vec<u64> = catalog
             .ranges_for(&orders)
             .map(|r| r.range_id().value())

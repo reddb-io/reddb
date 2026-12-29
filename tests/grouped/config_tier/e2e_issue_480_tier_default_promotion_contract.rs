@@ -36,7 +36,6 @@ fn adr_0018_documents_four_objective_promotion_gates() {
         adr.contains(section_anchor),
         "ADR-0018 must carry the gh-480 promotion criteria section"
     );
-
     assert!(
         adr.contains("One full release"),
         "gate 1 (release-count) must be documented"

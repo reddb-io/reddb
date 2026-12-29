@@ -57,7 +57,6 @@ impl LiveClusterCoordinator {
                 return Some(proof);
             }
         }
-
         let mut rows = Vec::new();
         self.scan_snapshot_range(&coll, wire, |entity| rows.push(entity.clone()))
             .ok()?;
@@ -642,7 +641,6 @@ mod tests {
             slots.values().filter(|(_, h)| h.is_some()).count()
         };
         assert_eq!(count(), 4);
-
         let old = peer.mirror_base.lock().take().unwrap();
         let id = EntityId::new(*lower_hashes.first_key_value().unwrap().0);
         let mut metadata = Metadata::new();

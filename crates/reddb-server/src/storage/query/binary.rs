@@ -372,7 +372,6 @@ impl BinarySerializer {
         for inst in &bc.sources {
             Self::write_instruction(buf, inst);
         }
-
         buf.extend(&(bc.steps.len() as u32).to_le_bytes());
         for inst in &bc.steps {
             Self::write_instruction(buf, inst);
@@ -402,7 +401,6 @@ impl BinaryDeserializer {
 
         let type_code = TypeCode::from_byte(data[0])?;
         let flag = ValueFlag::from_byte(data[1]);
-
         if flag == ValueFlag::Null {
             return Some((BinaryValue::Null, 2));
         }
@@ -548,7 +546,6 @@ impl BinaryDeserializer {
 
     fn read_bytecode(data: &[u8]) -> Option<(Bytecode, usize)> {
         let mut offset = 0;
-
         if data.len() < 4 {
             return None;
         }
@@ -561,7 +558,6 @@ impl BinaryDeserializer {
             offset += len;
             sources.push(inst);
         }
-
         if data.len() < offset + 4 {
             return None;
         }

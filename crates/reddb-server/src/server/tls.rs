@@ -70,7 +70,6 @@ pub(crate) fn build_server_config_with_profile(
         HttpTlsProfile::Hybrid | HttpTlsProfile::HybridRequired => {
             use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
             use rustls::version::TLS13;
-
             let mut provider = rustls::crypto::ring::default_provider();
             if profile == HttpTlsProfile::HybridRequired {
                 provider.kx_groups.clear();
@@ -102,7 +101,6 @@ pub(crate) fn build_server_config_with_profile(
     let key = rustls_pemfile::private_key(&mut BufReader::new(&key_pem[..]))
         .map_err(|err| format!("decode key PEM: {err}"))?
         .ok_or("TLS key PEM contained no private key")?;
-
     let fingerprint = sha256_fingerprint_hex(&certs[0]);
     tracing::info!(
         target: "reddb::http_tls",
@@ -147,7 +145,6 @@ pub(crate) fn build_server_config_with_profile(
             .with_single_cert(certs, key)
             .map_err(|err| format!("install TLS cert/key: {err}"))?
     };
-
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     Ok(Arc::new(server_config))
@@ -299,7 +296,6 @@ mod tests {
                 response.headers()["Sec-WebSocket-Protocol"],
                 REDWIRE_WS_SUBPROTOCOL
             );
-
             let hello =
                 build_client_hello_frame(1, ["anonymous"], 0, Some("wss-test")).expect("Hello");
             let mut bytes = vec![REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION];

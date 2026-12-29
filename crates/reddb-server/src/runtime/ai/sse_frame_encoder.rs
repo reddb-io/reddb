@@ -123,12 +123,10 @@ impl Frame {
 pub fn encode(frame: &Frame) -> String {
     let event = frame.event_name();
     let payload = frame.payload_json();
-
     let mut out = String::with_capacity(event.len() + payload.len() + 16);
     out.push_str("event: ");
     out.push_str(event);
     out.push('\n');
-
     for line in payload.split('\n') {
         out.push_str("data: ");
         out.push_str(line);

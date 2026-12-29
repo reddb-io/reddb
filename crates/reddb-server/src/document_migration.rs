@@ -43,9 +43,7 @@ pub fn migrate_store_to_binary_body(store_dir: &Path) -> RedDBResult<MigrationRe
             store_dir.display()
         )));
     }
-
     let collections = read_source_collections(store_dir)?;
-
     let migrating_dir = sibling_dir(store_dir, MIGRATING_SUFFIX)?;
     let outcome = build_migrated_store(&migrating_dir, &collections);
     let report_collections = match outcome {
@@ -55,7 +53,6 @@ pub fn migrate_store_to_binary_body(store_dir: &Path) -> RedDBResult<MigrationRe
             return Err(err);
         }
     };
-
     let backup_dir = swap_in_migrated_store(store_dir, &migrating_dir)?;
 
     let total_documents = report_collections
@@ -150,7 +147,6 @@ fn build_migrated_store(
                 vector_links: Vec::new(),
             })?;
         }
-
         for field in &collection.legacy_fields {
             target.execute_query(&format!(
                 "CREATE INDEX {index} ON {collection} ({field}) USING BTREE",
@@ -159,7 +155,6 @@ fn build_migrated_store(
                 field = field,
             ))?;
         }
-
         let migrated = target.scan_collection(&collection.name, None, 1)?.total;
         let source = collection.bodies.len();
         ensure_counts_match(&collection.name, source, migrated)?;
@@ -171,7 +166,6 @@ fn build_migrated_store(
             auto_indexed_fields: collection.legacy_fields.clone(),
         });
     }
-
     target.flush()?;
     target.checkpoint()?;
     drop(target);
@@ -203,7 +197,6 @@ fn rename_when_released(
 
 fn swap_in_migrated_store(store_dir: &Path, migrating_dir: &Path) -> RedDBResult<PathBuf> {
     let backup_dir = sibling_dir(store_dir, BACKUP_SUFFIX)?;
-
     rename_store_dir(store_dir, &backup_dir).map_err(RedDBError::Io)?;
     if let Err(err) = rename_store_dir(migrating_dir, store_dir) {
         if let Err(rollback) = rename_store_dir(&backup_dir, store_dir) {
@@ -354,13 +347,11 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-
         let sib = sibling_dir(&base, "migrating").unwrap();
         assert!(sib
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.ends_with(".migrating")));
-
         std::fs::create_dir_all(&sib).unwrap();
         assert!(sibling_dir(&base, "migrating").is_err());
 

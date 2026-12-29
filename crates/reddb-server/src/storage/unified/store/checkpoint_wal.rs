@@ -678,7 +678,6 @@ impl<'a> CheckpointWalReader<'a> {
             }
             return Ok(bytes_match);
         }
-
         let (checksum_ok, bytes_match, truncated) = {
             let Some(open) = self.ensure_lane(lane_id, reference.generation, end)? else {
                 return Ok(false);
@@ -1240,7 +1239,6 @@ mod tests {
                     Decision::Continue
                 );
             });
-
             ctrl.expect_and_decide(Step::new(0, Point::ProofReady, 0), Decision::Continue)
                 .expect("a ProofReady");
             ctrl.wait_for_parked(Step::new(0, Point::BeforeRemember, 0))
@@ -1328,7 +1326,6 @@ mod tests {
                 .spawn(|| {
                     const LIMIT: usize = 1024 * 1024;
                     let row_id = EntityId::new(7);
-
                     {
                         let dir = tempfile::tempdir().expect("tempdir");
                         let coordinator = StoreCommitCoordinator::open(
@@ -1374,7 +1371,6 @@ mod tests {
                             "same-gen reversed B then A",
                         )
                         .expect("oracle: same-gen reversed B then A");
-
                         let replay = ReplaySchedule::from_trace(&trace);
                         for (step, decision) in &trace.decisions {
                             assert_eq!(replay.arrive(*step), *decision);
@@ -1383,7 +1379,6 @@ mod tests {
                             .verify_complete()
                             .expect("B-33a trace replay must succeed");
                     }
-
                     {
                         let dir = tempfile::tempdir().expect("tempdir");
                         let coordinator = StoreCommitCoordinator::open(
@@ -1412,7 +1407,6 @@ mod tests {
                             bytes: batch_a_rev.bytes,
                             unlisted: Unlisted::Nothing,
                         };
-
                         coordinator.truncate().expect("generation cut truncate");
 
                         let (action_b, bytes_b) = table_row_action("rows", 7, 200, 48);
@@ -1443,7 +1437,6 @@ mod tests {
                                 .expect("check invalidated A"),
                             "generation cut must invalidate old-generation proof A"
                         );
-
                         let refs_rev = Arc::new(Mutex::new(WalRowReferences::default()));
                         let _trace = deliver_two_batches_reversed(
                             "b33a_gen_cut_reversed",
@@ -1462,7 +1455,6 @@ mod tests {
                             "gen-cut reversed B(G1,low) then A(G0,high)",
                         )
                         .expect("oracle: gen-cut reversed");
-
                         let mut refs_ord = WalRowReferences::default();
                         refs_ord.remember(batch_a_ord, LIMIT);
                         refs_ord.remember(batch_b_ord, LIMIT);
@@ -1476,7 +1468,6 @@ mod tests {
                         )
                         .expect("oracle: gen-cut ordered");
                     }
-
                     {
                         let dir = tempfile::tempdir().expect("tempdir");
                         let coordinator = StoreCommitCoordinator::open_with_options(
@@ -1487,7 +1478,6 @@ mod tests {
                             None,
                         )
                         .expect("open 2-lane coordinator");
-
                         let mut lane1_id = None;
                         for candidate in 1..=64u64 {
                             let (probe_act, _) = table_row_action("rows", candidate, 1, 16);
@@ -1501,7 +1491,6 @@ mod tests {
                         }
                         let target_raw = lane1_id.expect("2-lane striping must hit lane 1");
                         let target_id = EntityId::new(target_raw);
-
                         for pad in 0..10u64 {
                             let (p1, _) = table_row_action("pad_a", 500 + pad, pad as i64, 300);
                             let (p2, _) = table_row_action("pad_b", 600 + pad, pad as i64, 300);
@@ -1509,7 +1498,6 @@ mod tests {
                                 .append_checkpoint_actions(&[p1, p2])
                                 .expect("pad lane 0");
                         }
-
                         let (pad_other, _) = table_row_action("other", 999, 1, 64);
                         let (action_a, bytes_a) = table_row_action("rows", target_raw, 111, 24);
                         let batch_a_full = coordinator
@@ -1521,7 +1509,6 @@ mod tests {
                             .find(|r| r.collection.as_ref() == "rows" && r.id == target_id)
                             .expect("rows ref A")
                             .reference;
-
                         let (action_b, bytes_b) = table_row_action("rows", target_raw, 222, 36);
                         let batch_b = coordinator
                             .append_checkpoint_actions(&[action_b])
@@ -1550,7 +1537,6 @@ mod tests {
                         )
                         .expect("oracle: cross-lane must never compare offsets globally");
                     }
-
                     {
                         let dir = tempfile::tempdir().expect("tempdir");
                         let path = dir.path().join("b33a_snapshot_sparse.rdb");
@@ -1576,7 +1562,6 @@ mod tests {
                         }
                         rt.checkpoint().expect("baseline checkpoint");
                         let _ = take_republished_collections();
-
                         let (old_snap, old_guard) =
                             rt.snapshot_manager().fresh_retained_snapshot();
                         let old_rows_before = visible_rows_for_snapshot(&rt, "b33a_items", &old_snap);
@@ -1588,7 +1573,6 @@ mod tests {
                             .clone();
                         assert_eq!(old_row3_before.4, 103);
                         assert_eq!(old_row3_before.5, "v1");
-
                         rt.execute_query(
                             "UPDATE b33a_items SET val = 203, tag = 'v2' WHERE id = 3",
                         )
@@ -1598,7 +1582,6 @@ mod tests {
                              ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, tag = EXCLUDED.tag",
                         )
                         .expect("upsert v3");
-
                         for _ in 0..4 {
                             rt.try_reclaim_history_burst_for_test();
                         }
@@ -1610,7 +1593,6 @@ mod tests {
                             "checkpoint with held old snapshot",
                         )
                         .expect("oracle: no unintended republish while snapshot held");
-
                         let old_rows_after_ckpt =
                             visible_rows_for_snapshot(&rt, "b33a_items", &old_snap);
                         assert_eq!(old_rows_after_ckpt.len(), 8);
@@ -1637,7 +1619,6 @@ mod tests {
                             old_row3_after_ckpt.2 != 0,
                             "superseded v1 row must carry committed xmax while still visible to old_snap"
                         );
-
                         let (live_snap, live_guard) =
                             rt.snapshot_manager().fresh_retained_snapshot();
                         let live_rows = visible_rows_for_snapshot(&rt, "b33a_items", &live_snap);
@@ -1650,7 +1631,6 @@ mod tests {
                         assert_ne!(live_row3.0, old_row3_before.0);
                         assert!(live_row3.1 > old_row3_before.1);
                         drop(live_guard);
-
                         drop(old_guard);
                         for _ in 0..8 {
                             rt.try_reclaim_history_burst_for_test();
@@ -1688,7 +1668,6 @@ mod tests {
                             visible_rows_for_snapshot(&rt, "b33a_items", &pre_reopen_snap);
                         drop(pre_reopen_guard);
                         drop(rt);
-
                         let mut reopened =
                             RedDBRuntime::with_options(options).expect("reopen runtime");
                         reopened.stop_background_tasks_for_test();
@@ -1731,7 +1710,6 @@ mod tests {
         #[test]
         fn m18_b33a_negative_control_reversed_ordering_and_cross_lane_clock_trip_oracle() {
             let row_id = EntityId::new(7);
-
             {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let coordinator = StoreCommitCoordinator::open(
@@ -1767,7 +1745,6 @@ mod tests {
                     "unexpected oracle error: {err}"
                 );
             }
-
             {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let coordinator = StoreCommitCoordinator::open(
@@ -1808,7 +1785,6 @@ mod tests {
                     "unexpected oracle error: {err}"
                 );
             }
-
             {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let coordinator = StoreCommitCoordinator::open_with_options(
@@ -1994,7 +1970,6 @@ mod tests {
             let generation = 3u64;
             let start_lsn = 4096u64;
             let lane = 0u8;
-
             let encoded_actions = vec![prepared.action_bytes().to_vec()];
             let (legacy_blob, mut legacy_batch) =
                 CheckpointWalBatch::encode(tx_id, &encoded_actions, generation)
@@ -2002,7 +1977,6 @@ mod tests {
             legacy_batch
                 .relocate_on_lane(start_lsn, lane)
                 .expect("relocate legacy");
-
             let mut fast_blob = Vec::new();
             let primary_offset = reddb_file::encode_preframed_tx_commit_batch_into(
                 tx_id,
@@ -2053,7 +2027,6 @@ mod tests {
         let store = UnifiedStore::open_with_config(&path, config).expect("open store");
         store.create_collection("rows").expect("create rows");
         let commit = store.commit.as_ref().expect("commit coordinator");
-
         let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next_ascii = |len: usize| -> String {
             let mut out = String::with_capacity(len);
@@ -2094,7 +2067,6 @@ mod tests {
                 > CHECKPOINT_WAL_WINDOW_BYTES as u64,
             "expected multi-window WAL span > 64 KiB"
         );
-
         let big_payload = next_ascii(90_000);
         let mut big_entity = UnifiedEntity::table_row(EntityId::new(999), "rows", 999, vec![]);
         big_entity.data = EntityData::Row(RowData::with_names(
@@ -2116,7 +2088,6 @@ mod tests {
             .expect("append big row");
         let big_ref = big_batch.rows[0].reference;
         commit.force_sync().expect("force sync");
-
         for verify_after_read in [false, true] {
             let mut reader = CheckpointWalReader::new(&store, verify_after_read);
             for (reference, bytes) in &expected_rows {
@@ -2150,13 +2121,11 @@ mod tests {
                     .expect("oversized bytes"),
                 big_record
             );
-
             let mut wrong = expected_rows[0].1.clone();
             wrong[0] ^= 0xff;
             assert!(!reader
                 .checkpoint_row_matches(expected_rows[0].0, &wrong)
                 .expect("mismatch returns Ok(false)"));
-
             let mut bad_crc = expected_rows[0].0;
             bad_crc.checksum ^= 0xdead_beef;
             let err = reader
@@ -2164,7 +2133,6 @@ mod tests {
                 .expect_err("bad checksum must error");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         }
-
         let mut reader = CheckpointWalReader::new(&store, true);
         assert!(reader
             .checkpoint_row_matches(expected_rows[0].0, &expected_rows[0].1)
@@ -2176,7 +2144,6 @@ mod tests {
                 .expect("stale generation returns Ok(false)"),
             "reader must reject stale WAL generation after rotation"
         );
-
         let mut fresh_entity = UnifiedEntity::table_row(EntityId::new(1001), "rows", 1001, vec![]);
         fresh_entity.data = EntityData::Row(RowData::with_names(
             vec![Value::Integer(1001), Value::Text(Arc::from("after-rotate"))],

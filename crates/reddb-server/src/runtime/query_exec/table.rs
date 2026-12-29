@@ -520,7 +520,6 @@ fn try_scan_hypertable_filtered_top_k_records(
         }
 
         let mut seen = 0u32;
-
         let resident_ids = view.resident_identities();
         let mut resident_set: HashSet<crate::storage::EntityId> =
             HashSet::with_capacity(resident_ids.len());
@@ -582,7 +581,6 @@ fn try_scan_hypertable_filtered_top_k_records(
                 return Ok(None);
             }
         }
-
         let total_blocks = fence.blocks.len();
         let mut blocks_skipped = 0usize;
         let mut early_stopped = false;
@@ -774,7 +772,6 @@ fn try_scan_unfiltered_top_k_records(
             return Ok(None);
         }
     }
-
     let order_col = match &clause.field {
         FieldRef::TableColumn { table, column }
             if table.is_empty() || table == table_name || table == table_alias =>
@@ -891,7 +888,6 @@ fn try_scan_unfiltered_top_k_records(
         }
         Ok(Some(heap.into_sorted_vec()))
     };
-
     let mut ordered_entries: Option<Vec<StreamingTopKEntry>> = None;
     if manager.has_backing() && !effective_nulls_first {
         if let (Some(col), Some(spec)) = (order_col, db.hypertables().get(table_name)) {
@@ -1573,7 +1569,6 @@ fn finish_ordered_index_records(
             Some(table_alias),
         )?;
     }
-
     if let Some(offset) = query.offset {
         let offset = offset as usize;
         if offset < records.len() {
@@ -2474,7 +2469,6 @@ fn execute_runtime_canonical_table_query_inner(
         }
         return finish_derived_rows(db, query, records, &effective_projections);
     }
-
     let spec = db.hypertables().get(&query.table);
     if let Some(spec) = spec.filter(|spec| spec.chunks_complete) {
         let chunks = db.hypertables().show_chunks(&query.table);
@@ -2490,7 +2484,6 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
     }
-
     if let Some(reddb_rql::ast::TableSource::Subquery(inner)) = &query.source {
         match inner.as_ref() {
             reddb_rql::ast::QueryExpr::Table(inner_table) => {
@@ -2507,7 +2500,6 @@ fn execute_runtime_canonical_table_query_inner(
                         *record = UnifiedRecord::with_schema(schema.clone(), values);
                     }
                 }
-
                 let outer_alias = query.alias.as_deref();
                 if let Some(ref outer_filter) = effective_filter {
                     records = filter_records_result(records, |record| {
@@ -2532,7 +2524,6 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
     }
-
     if !requires_runtime_projection {
         if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
             if query.limit == Some(0) || query.offset.unwrap_or(0) > 0 {
@@ -2573,7 +2564,6 @@ fn execute_runtime_canonical_table_query_inner(
             return Ok(Vec::new());
         }
     }
-
     if !is_universal_query_source(&query.table) {
         if let Some(candidate_ids) =
             super::helpers::extract_entity_ids_in_from_filter(&effective_filter)
@@ -2624,7 +2614,6 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
     }
-
     if let (false, Some(store), Some(filter)) = (
         requires_mvcc_index_fallback,
         index_store,
@@ -2655,7 +2644,6 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
     }
-
     if let (false, Some(_), Some(ref filter)) =
         (requires_mvcc_index_fallback, index_store, &effective_filter)
     {
@@ -2682,9 +2670,7 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
     }
-
     let equality_index = std::cell::OnceCell::new();
-
     let has_cross_index_candidate = index_store
         .zip(effective_filter.as_ref())
         .and_then(|(idx_store, filter)| {
@@ -2764,7 +2750,6 @@ fn execute_runtime_canonical_table_query_inner(
             cluster_scatter_read_record_sorted_probe(&query.table);
             let mut explicit_cols = extract_select_column_names(&effective_projections);
             let has_added_order_by_columns = append_order_by_columns(&mut explicit_cols, query);
-
             let table_name = query.table.as_str();
             let table_alias = query.alias.as_deref().unwrap_or(table_name);
             let schema_arc = db
@@ -2854,7 +2839,6 @@ fn execute_runtime_canonical_table_query_inner(
             );
         }
     }
-
     if let (false, false, Some(idx_store), Some(ref filter), false) = (
         requires_mvcc_index_fallback,
         requires_runtime_projection,
@@ -2971,7 +2955,6 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
     }
-
     if let (false, false, Some(idx_store), Some(ref filter), false) = (
         requires_mvcc_index_fallback,
         requires_runtime_projection,
@@ -3022,7 +3005,6 @@ fn execute_runtime_canonical_table_query_inner(
                     }
                 }
             }
-
             if candidate_lists.len() >= 2 {
                 cluster_scatter_read_record_hash_probe(&query.table);
                 let intersected = idx_store.intersect_candidates(candidate_lists)?;
@@ -3124,7 +3106,6 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
     }
-
     if let (false, false, Some(idx_store), Some(ref filter), false) = (
         requires_mvcc_index_fallback,
         requires_runtime_projection,
@@ -3155,7 +3136,6 @@ fn execute_runtime_canonical_table_query_inner(
                 }
                 let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
                     .unwrap_or(usize::MAX);
-
                 let is_simple_eq = matches!(
                     effective_filter.as_ref(),
                     Some(Filter::Compare {
@@ -3365,7 +3345,6 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
     }
-
     if effective_filter.is_some() && global_attribute_scan_shape(query, &effective_projections) {
         let filter = effective_filter.as_ref().ok_or_else(|| {
             RedDBError::Internal("global attribute scan selected without a WHERE clause".into())
@@ -3408,7 +3387,6 @@ fn execute_runtime_canonical_table_query_inner(
                     Some(table_alias),
                 )?;
             }
-
             if let Some(offset) = query.offset {
                 let offset = offset as usize;
                 if offset < records.len() {
@@ -3441,7 +3419,6 @@ fn execute_runtime_canonical_table_query_inner(
             return Ok(records);
         }
     }
-
     if effective_group_by.is_empty()
         && effective_having.is_none()
         && query.expand.is_none()
@@ -3468,7 +3445,6 @@ fn execute_runtime_canonical_table_query_inner(
             return Ok(records);
         }
     }
-
     let tag_series_candidates_for_filter = db
         .collection_contract(&query.table)
         .filter(|contract| {
@@ -3527,13 +3503,11 @@ fn execute_runtime_canonical_table_query_inner(
             (None, Some(lim)) => lim as usize,
             _ => usize::MAX,
         };
-
         let residual_filter = if tag_series_candidates.is_some() {
             super::super::impl_timeseries::strip_indexed_timeseries_tag_filter(filter)
         } else {
             Some(filter.clone())
         };
-
         let mut zone_raw: Vec<(
             String,
             reddb_types::Value,
@@ -3558,10 +3532,8 @@ fn execute_runtime_canonical_table_query_inner(
                 (col.as_str(), pred)
             })
             .collect();
-
         let mut select_cols = extract_select_column_names(&effective_projections);
         let has_added_order_by_columns = append_order_by_columns(&mut select_cols, query);
-
         let schema_arc = manager.column_schema();
         let compiled = residual_filter
             .as_ref()
@@ -3589,7 +3561,6 @@ fn execute_runtime_canonical_table_query_inner(
         } else {
             None
         };
-
         let entity_count = manager.count();
         let filter_requires_statement_context = residual_filter.as_ref().is_some_and(|filter| {
             if crate::runtime::where_subquery::reads_as_caller(filter) {
@@ -3623,7 +3594,6 @@ fn execute_runtime_canonical_table_query_inner(
             && !filter_requires_statement_context
             && explicit_limit.is_none()
             && entity_count >= crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
-
         let lean_select_star = select_cols.is_empty();
 
         let mut records: Vec<UnifiedRecord> = Vec::new();
@@ -3998,7 +3968,6 @@ fn execute_runtime_canonical_table_query_inner(
                 record_segment_scan_stats(scan_stats);
             }
         }
-
         if !query.order_by.is_empty() {
             crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
             let resolved_order_by = resolve_order_by_projection_aliases(
@@ -4017,7 +3986,6 @@ fn execute_runtime_canonical_table_query_inner(
                 Some(table_alias),
             )?;
         }
-
         if let Some(offset) = query.offset {
             let offset = offset as usize;
             if offset < records.len() {
@@ -4040,7 +4008,6 @@ fn execute_runtime_canonical_table_query_inner(
             has_added_order_by_columns,
         );
     }
-
     if effective_filter.is_none()
         && effective_group_by.is_empty()
         && effective_having.is_none()
@@ -4148,7 +4115,6 @@ fn execute_runtime_canonical_table_query_inner(
                 records.truncate(limit as usize);
             }
         }
-
         if query.sessionize.is_none()
             && !matches!(effective_projections.as_slice(), [Projection::All])
         {
@@ -4547,7 +4513,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 return Ok(Vec::new());
             }
         }
-
         if effective_filter.is_some()
                 && !effective_filter
                     .as_ref()
@@ -4740,7 +4705,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 cluster_scatter_read_mark_enforced(table_name);
                 return Ok(records);
             }
-
         let scan_cap = if effective_filter.is_none() {
             reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
         } else {
@@ -5287,7 +5251,6 @@ fn is_universal_runtime_field(field: &str) -> bool {
 
 fn universal_collection_may_have_fields(db: &RedDB, collection: &str, fields: &[String]) -> bool {
     use crate::catalog::{CollectionModel, SchemaMode};
-
     let Some(contract) = db.collection_contract_arc(collection) else {
         return true;
     };
@@ -6953,7 +6916,6 @@ mod tests {
         ] {
             assert!(keeps_indexes(sql), "{sql}");
         }
-
         let sql = "SELECT * FROM unrelated WHERE code = 'seven'";
         let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
             panic!("expected table query");
@@ -6978,7 +6940,6 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get("id"), Some(&Value::Integer(7)));
         }
-
         exec(&runtime, "CREATE TABLE mixed (id INT, marker TEXT)");
         exec(
             &runtime,
@@ -7094,7 +7055,6 @@ mod tests {
         assert_eq!(by_index(&snapshot().0), Some(1), "nothing changed yet");
         transaction("UPDATE others SET marker = 'changed' WHERE id = 1");
         assert_eq!(by_index(&snapshot().0), Some(1), "another table changed");
-
         let earlier = snapshot();
         transaction("SAVEPOINT s");
         transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
@@ -7104,7 +7064,6 @@ mod tests {
         transaction("ROLLBACK TO SAVEPOINT s");
         assert_eq!(by_index(&earlier.0), None);
         assert_eq!(by_index(&snapshot().0), Some(1), "the change is undone");
-
         let running = snapshot();
         let change = std::sync::Mutex::new(Some(transaction.clone()));
         *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
@@ -7226,7 +7185,6 @@ mod tests {
                 "{sql}"
             );
         }
-
         transaction("BEGIN");
         transaction("UPDATE items SET marker = 'open' WHERE id = 2");
         std::thread::sleep(super::TABLE_WRITERS_WAIT);
@@ -7662,7 +7620,6 @@ mod tests {
             &rt,
             &format!("INSERT INTO pk_big (id, label) VALUES {values}"),
         );
-
         let key = super::super::helpers::hash_lookup_key(&Value::BigInt(12))
             .expect("BIGINT must produce a hash lookup key");
         assert_eq!(key.as_ref(), &12_i64.to_le_bytes());
@@ -7675,7 +7632,6 @@ mod tests {
             .hash_lookup("pk_big", idx.hash_lookup_name().as_ref(), key.as_ref())
             .expect("hash lookup");
         assert_eq!(hits.len(), 1, "BIGINT PK hash lookup must find exact row");
-
         let hit = rt
             .execute_query("SELECT id, label FROM pk_big WHERE id = 12")
             .expect("pk eq");
@@ -7689,7 +7645,6 @@ mod tests {
             .execute_query("SELECT id, label FROM pk_big WHERE id = 999999")
             .expect("pk eq miss");
         assert!(miss.result.records.is_empty());
-
         let in_hit = rt
             .execute_query(
                 "SELECT id, label FROM pk_big WHERE id IN (3, 7, 3, 15, 999) ORDER BY id",
@@ -7763,7 +7718,6 @@ mod tests {
             assert_eq!(a.get("id"), b.get("id"));
             assert_eq!(a.get("score"), b.get("score"));
         }
-
         let null_between = rt
             .execute_query_with_params(
                 "SELECT id FROM page_items WHERE org_id = $1 AND score BETWEEN $2 AND $3",
@@ -7771,7 +7725,6 @@ mod tests {
             )
             .expect("null between");
         assert!(null_between.result.records.is_empty());
-
         let param_in = rt
             .execute_query_with_params(
                 "SELECT id, title FROM page_items WHERE id IN ($1, $2, $3) ORDER BY id",
@@ -7804,7 +7757,6 @@ mod tests {
         ] {
             rt.execute_query(sql).expect("ddl");
         }
-
         for batch in (0..1024i64).step_by(128) {
             let vals: Vec<String> = (batch..batch + 128)
                 .map(|id| {
@@ -7835,7 +7787,6 @@ mod tests {
                 })
                 .collect()
         };
-
         let r1 = rt
             .execute_query(
                 "SELECT id FROM skew_and WHERE rare = 1 AND common = 1 AND tag = 'keep' \
@@ -7843,19 +7794,16 @@ mod tests {
             )
             .expect("skewed eq");
         assert_eq!(extract_ids(&r1), vec![700, 600, 500]);
-
         let empty = rt
             .execute_query("SELECT id FROM skew_and WHERE rare = 9999 AND common = 1")
             .expect("empty eq");
         assert!(empty.result.records.is_empty());
-
         rt.execute_query("DELETE FROM skew_and WHERE id IN (5, 50, 200, 350)")
             .expect("delete to disorder postings");
         let r2 = rt
             .execute_query("SELECT id FROM skew_and WHERE rare = 1 AND common = 1 ORDER BY id ASC")
             .expect("disordered eq");
         assert_eq!(extract_ids(&r2), vec![100, 300, 400, 500, 600, 700, 800]);
-
         let r3 = rt
             .execute_query(
                 "SELECT id FROM skew_and \
@@ -7876,7 +7824,6 @@ mod tests {
     #[test]
     fn b152_filtered_topk_requires_complete_non_null_timestamps() {
         use crate::runtime::impl_timeseries::hypertable_block_cache as ht_cache;
-
         if crate::ran_with_test_env(&[]) {
             return;
         }
@@ -7948,7 +7895,6 @@ mod tests {
         assert_eq!(after.topk_admitted - before.topk_admitted, 16);
         assert_eq!(after.topk_blocks_skipped - before.topk_blocks_skipped, 144);
         assert_eq!(after.topk_blocks_total - before.topk_blocks_total, 176);
-
         exec(
             &rt,
             "INSERT INTO ht_chrono (ts,device_id,metric_val) VALUES (NULL,7,999555)",
@@ -7970,7 +7916,6 @@ mod tests {
                 after.topk_admitted
             );
         }
-
         let manager = rt
             .db()
             .store()
@@ -8024,7 +7969,6 @@ mod tests {
                     .map(|r| r.get(col).cloned().unwrap_or(Value::Null))
                     .collect()
             };
-
             assert_eq!(
                 single(
                     "SELECT amount FROM b107_orders ORDER BY amount DESC NULLS LAST LIMIT 1",
@@ -8099,7 +8043,6 @@ mod tests {
                 ],
                 "{phase}: full DESC NULLS FIRST"
             );
-
             assert_eq!(
                 col_vals(
                     "SELECT amount FROM b107_big ORDER BY amount DESC NULLS LAST LIMIT 2",
@@ -8132,7 +8075,6 @@ mod tests {
                 vec![Value::Null, Value::Null],
                 "{phase}: big Top-K ASC NULLS FIRST"
             );
-
             let grp_last = rt
                 .execute_query(
                     "SELECT bucket, SUM(amount) AS s FROM b107_orders \
@@ -8177,7 +8119,6 @@ mod tests {
                 (Some(&Value::Integer(1)), Some(&Value::Null)),
                 "{phase}: GROUP BY SUM DESC NULLS FIRST"
             );
-
             assert_eq!(
                 col_vals(
                     "SELECT grp, COUNT(*) AS c FROM b107_null_grp \
@@ -8196,7 +8137,6 @@ mod tests {
                 vec![Value::Null, Value::Integer(20), Value::Integer(10)],
                 "{phase}: GROUP BY key DESC NULLS FIRST"
             );
-
             let win_last = rt
                 .execute_query(
                     "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS LAST) AS rn \
@@ -8242,7 +8182,6 @@ mod tests {
                 "{phase}: window DESC NULLS FIRST"
             );
         };
-
         {
             let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("open");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -8294,7 +8233,6 @@ mod tests {
             rt.checkpoint().expect("checkpoint");
             verify_all(&rt, "backed_btree");
         }
-
         {
             let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("reopen");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -8326,7 +8264,6 @@ mod tests {
                     })
                     .collect()
             };
-
             assert_eq!(
                 doc_ids(
                     "SELECT doc_id, score FROM b107_docs ORDER BY score DESC, doc_id ASC LIMIT 2"
@@ -8339,7 +8276,6 @@ mod tests {
                 vec![2, 4],
                 "{phase}: non-projected ORDER BY score DESC"
             );
-
             let src_res = rt
                 .execute_query(
                     "SELECT doc_id, score AS ord_score FROM b107_docs \
@@ -8362,7 +8298,6 @@ mod tests {
                 Some(&Value::Integer(4)),
                 "{phase}: source col row 1"
             );
-
             let alias_res = rt
                 .execute_query(
                     "SELECT doc_id, score AS ord_score FROM b107_docs \
@@ -8390,7 +8325,6 @@ mod tests {
                 Some(&Value::Integer(30)),
                 "{phase}: output alias ord_score 1"
             );
-
             let filt_res = rt
                 .execute_query(
                     "SELECT doc_id, score AS ord_score FROM b107_docs \
@@ -8408,7 +8342,6 @@ mod tests {
                 Some(&Value::Integer(4)),
                 "{phase}: filtered output alias row 1"
             );
-
             let null_alias_res = rt
                 .execute_query(
                     "SELECT doc_id, amount AS ord_amt FROM b107_docs \
@@ -8425,7 +8358,6 @@ mod tests {
                 Some(&Value::BigInt(23)),
                 "{phase}: nullable output alias value"
             );
-
             let expr_res = rt
                 .execute_query(
                     "SELECT doc_id, score + 1 AS ord_score FROM b107_docs \
@@ -8443,7 +8375,6 @@ mod tests {
                 "{phase}: computed alias row 1"
             );
         };
-
         {
             let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("open");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -8467,7 +8398,6 @@ mod tests {
             rt.checkpoint().expect("checkpoint");
             verify_alias_queries(&rt, "backed_btree");
         }
-
         {
             let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("reopen");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")

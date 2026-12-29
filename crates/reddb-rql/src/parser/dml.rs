@@ -66,7 +66,6 @@ impl<'a> Parser<'a> {
             ));
         }
         let table = self.parse_collection_name()?;
-
         let entity_type = match self.peek().clone() {
             Token::Node => {
                 self.advance()?;
@@ -90,7 +89,6 @@ impl<'a> Parser<'a> {
             }
             _ => InsertEntityType::Row,
         };
-
         let mut keyword_names = Vec::new();
         let columns = if matches!(entity_type, InsertEntityType::Document) {
             self.parse_document_insert_columns()?
@@ -153,11 +151,9 @@ impl<'a> Parser<'a> {
         }
         all_value_exprs.truncate(row);
         all_values.truncate(row);
-
         if matches!(entity_type, InsertEntityType::Document) {
             self.reject_document_string_body(&all_value_exprs)?;
         }
-
         let (ttl_ms, expires_at_ms, with_metadata, auto_embed) = self.parse_with_clauses()?;
 
         let mut later_names = Vec::new();
@@ -516,7 +512,6 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-
         let limit = if self.consume(&Token::Limit)? {
             Some(self.parse_integer()? as u64)
         } else {
@@ -894,7 +889,6 @@ impl<'a> Parser<'a> {
         let mut effort = None;
         let mut budget_microusd = None;
         let mut thread = None;
-
         for _ in 0..18 {
             if self.consume(&Token::Using)? {
                 provider = Some(match &self.current.token {
@@ -1180,7 +1174,6 @@ impl<'a> Parser<'a> {
             self.advance()?;
             return Ok(value);
         }
-
         if matches!(self.peek(), Token::JsonLiteral(_)) {
             let Token::JsonLiteral(raw) = self.advance()? else {
                 unreachable!("peeked a JSON literal");
@@ -1202,7 +1195,6 @@ impl<'a> Parser<'a> {
             })?;
             return Ok(Value::Json(bytes));
         }
-
         if let Token::Ident(name) = self.peek().clone() {
             let upper = name.to_uppercase();
             if upper == "PASSWORD" || upper == "SECRET" {
@@ -1756,7 +1748,6 @@ mod tests {
         assert_eq!(query.columns, vec!["body"]);
         assert_eq!(query.values.len(), 1);
         assert!(matches!(query.values[0][0], Value::Json(_)));
-
         let query = insert(
             "INSERT INTO events DOCUMENT VALUES ({\"a\": 1}), ({\"b\": 2}) \
              WITH TTL 30 s WITH METADATA (source = 'test') RETURNING *",
@@ -1779,12 +1770,10 @@ mod tests {
         assert!(query.columns.is_empty());
         assert_eq!(query.values.len(), 1);
         assert!(matches!(query.values[0][0], Value::Json(_)));
-
         let query = insert("INSERT INTO events VALUES ({\"a\": 1}), ({\"b\": 2})");
         assert!(query.columns.is_empty());
         assert_eq!(query.entity_type, InsertEntityType::Row);
         assert_eq!(query.values.len(), 2);
-
         let query = insert("INSERT INTO t (id) VALUES (1)");
         assert_eq!(query.columns, vec!["id"]);
     }
@@ -1797,14 +1786,12 @@ mod tests {
             .parse_insert_query()
             .expect_err("document column list should fail");
         assert!(err.to_string().contains("column list is removed"), "{err}");
-
         let mut parser =
             make_parser("INSERT INTO events DOCUMENT (body, _ttl) VALUES ({\"a\": 1}, 30)");
         let err = parser
             .parse_insert_query()
             .expect_err("legacy _ttl column should fail");
         assert!(err.to_string().contains("WITH TTL"), "{err}");
-
         let mut parser =
             make_parser("INSERT INTO events DOCUMENT VALUES ('{\"level\": \"info\"}')");
         let err = parser
@@ -1825,7 +1812,6 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(update(input).target, expected, "{input}");
         }
-
         for marker in ["DOCUMENTS", "ROWS", "KV"] {
             let input = format!("UPDATE docs {marker} SET count = 1");
             let mut parser = make_parser(&input);
@@ -1912,7 +1898,6 @@ mod tests {
             &query.order_by[1].field,
             FieldRef::TableColumn { column, .. } if column == "rid"
         ));
-
         let mut parser = make_parser("UPDATE docs SET status = 'reserved' CLAIM LIMIT 1");
         let err = parser
             .parse_update_query()
@@ -2030,10 +2015,8 @@ mod tests {
     #[test]
     fn ask_parses_steps_budget_clause() {
         assert_eq!(ask("ASK 'q'").steps, None);
-
         let query = ask("ASK 'q' STEPS 2 STRICT OFF");
         assert_eq!(query.steps, Some(2));
-
         let query = ask("ASK 'q' DEPTH 3 STEPS 5 LIMIT 4");
         assert_eq!(query.steps, Some(5));
         assert_eq!(query.depth, Some(3));
@@ -2170,31 +2153,26 @@ mod tests {
             parser.parse_literal_value().expect("password"),
             Value::Password(secret) if secret == "@@plain@@pw"
         ));
-
         let mut parser = make_parser("SECRET('pw')");
         assert!(matches!(
             parser.parse_literal_value().expect("secret"),
             Value::Secret(bytes) if bytes == b"@@plain@@pw"
         ));
-
         let mut parser = make_parser("SECRET_REF(vault, red.vault.api_key)");
         let value = parser.parse_literal_value().expect("secret ref");
         assert!(matches!(value, Value::Json(_)));
-
         let mut parser = make_parser("[1, 2.5]");
         assert!(matches!(
             parser.parse_literal_value().expect("array"),
             Value::Array(items)
                 if items == vec![Value::Integer(1), Value::Float(2.5)]
         ));
-
         let mut parser = make_parser("['a', 2]");
         assert!(matches!(
             parser.parse_literal_value().expect("mixed array"),
             Value::Array(items)
                 if items == vec![Value::Text("a".into()), Value::Integer(2)]
         ));
-
         let mut parser = make_parser("[1, 2, 9007199254740993]");
         assert!(matches!(
             parser.parse_literal_value().expect("lossless big-int array"),
@@ -2206,7 +2184,6 @@ mod tests {
                         Value::Integer(9007199254740993),
                     ]
         ));
-
         let mut parser = make_parser("{level = 'info', count: 2}");
         assert!(matches!(
             parser.parse_literal_value().expect("json object"),
@@ -2307,7 +2284,6 @@ mod tests {
             ])
         );
         assert_eq!(parser.peek(), &Token::Comma);
-
         let sql = r#"{"id":?} 'unfinished"#;
         let mut parser = make_parser(sql);
         let expected = make_parser(sql).advance().unwrap_err();

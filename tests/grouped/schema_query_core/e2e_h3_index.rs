@@ -102,10 +102,8 @@ fn insert_legacy_index_descriptor(rt: &RedDBRuntime, name: &str, method: &str) {
 fn h3_index_builds_and_surfaces_in_introspection() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     seed_places(&rt);
-
     rt.execute_query("CREATE INDEX idx_loc ON places (loc) USING H3")
         .unwrap();
-
     let (kind, entries) =
         show_index(&rt, "places", "idx_loc").expect("idx_loc must appear in red.show_indexes");
     assert_eq!(kind, "H3", "index kind must render as H3");
@@ -121,10 +119,8 @@ fn h3_index_builds_and_surfaces_in_introspection() {
 fn h3_index_accepts_explicit_resolution() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     seed_places(&rt);
-
     rt.execute_query("CREATE INDEX idx_loc12 ON places (loc) USING H3 (12)")
         .unwrap();
-
     let (kind, entries) =
         show_index(&rt, "places", "idx_loc12").expect("idx_loc12 must appear in introspection");
     assert_eq!(kind, "H3");
@@ -137,12 +133,10 @@ fn h3_index_write_path_is_single_btree_key_update() {
     seed_places(&rt);
     rt.execute_query("CREATE INDEX idx_loc ON places (loc) USING H3")
         .unwrap();
-
     rt.execute_query("INSERT INTO places (id, loc) VALUES (4, '40.7128,-74.0060')")
         .unwrap();
     let (_, after_insert) = show_index(&rt, "places", "idx_loc").unwrap();
     assert_eq!(after_insert, 4, "insert must add exactly one B-tree key");
-
     rt.execute_query("UPDATE places SET loc = '35.6895,139.6917' WHERE id = 1")
         .unwrap();
     let (_, after_update) = show_index(&rt, "places", "idx_loc").unwrap();
@@ -170,7 +164,6 @@ fn h3_index_survives_restart_rebuilt_from_catalog() {
         assert_eq!(kind, "H3");
         assert_eq!(entries, 3, "pre-restart sanity");
     }
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
 
     let total = rt.execute_query("SELECT * FROM places").unwrap();
@@ -1092,10 +1085,8 @@ fn h3_document_body_repro_backfills_existing_documents() {
         r#"INSERT INTO events DOCUMENT VALUES ({"gpsLocation":{"type":"Point","coordinates":[-77.15,38.76]}})"#,
     )
     .unwrap();
-
     rt.execute_query("CREATE INDEX idx_loc ON events (gpsLocation) USING H3")
         .unwrap();
-
     let (kind, entries) = show_index(&rt, "events", "idx_loc")
         .expect("document H3 index must appear in red.show_indexes");
     assert_eq!(kind, "H3");
@@ -1103,7 +1094,6 @@ fn h3_document_body_repro_backfills_existing_documents() {
         entries, 1,
         "document H3 backfill must index the existing body field"
     );
-
     let hits = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",
@@ -1250,7 +1240,6 @@ fn h3_document_body_dotted_path_backfills_and_searches() {
            ({"location":{"gps":{"lat":38.76,"lon":-77.15}}})"#,
     )
     .unwrap();
-
     rt.execute_query("CREATE INDEX idx_loc ON events (location.gps) USING H3")
         .unwrap();
 
@@ -1389,7 +1378,6 @@ fn spatial_ties_keep_one_order_at_every_limit_with_and_without_h3() {
                 &format!("SEARCH SPATIAL NEAREST 0.0 0.0 K {k} COLLECTION places COLUMN loc"),
             )
         };
-
         let mut by_distance = nearest(NEAR_ROWS + far_rows);
         assert_eq!(by_distance.len(), NEAR_ROWS + far_rows);
         by_distance.sort_by(|left, right| {
@@ -1712,7 +1700,6 @@ fn geo_within_predicate_composes_over_documents_with_keyword_column() {
         ["ada", "bo"],
         "indexed document route must match the full scan"
     );
-
     let home_only = names(
         &rt,
         &format!("SELECT name FROM couriers WHERE GEO_WITHIN(home, {GEOFENCE_POLYGON})"),
@@ -1816,7 +1803,6 @@ fn geo_within_explain_distinguishes_accelerated_from_scan_plans() {
         indexed_ops.iter().any(|op| op == "geo_h3_index_seek"),
         "an indexed constant polygon must explain the H3 route: {indexed_ops:?}"
     );
-
     let non_constant_ops = explain_ops(
         &indexed,
         "EXPLAIN SELECT id FROM couriers \
@@ -1826,7 +1812,6 @@ fn geo_within_explain_distinguishes_accelerated_from_scan_plans() {
         non_constant_ops.iter().all(|op| op != "geo_h3_index_seek"),
         "a non-constant polygon must keep the scan path: {non_constant_ops:?}"
     );
-
     let negated_ops = explain_ops(
         &indexed,
         &format!("EXPLAIN SELECT id FROM couriers WHERE NOT GEO_WITHIN(loc, {GEOFENCE_POLYGON})"),
@@ -1862,10 +1847,8 @@ fn geo_within_predicate_rejects_degenerate_and_antimeridian_polygons() {
 fn bare_spatial_index_defaults_to_h3() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     seed_places(&rt);
-
     rt.execute_query("CREATE INDEX idx_loc ON places (loc) USING SPATIAL")
         .unwrap();
-
     let (kind, entries) = show_index(&rt, "places", "idx_loc")
         .expect("generic spatial index must appear in red.show_indexes");
     assert_eq!(
@@ -1881,7 +1864,6 @@ fn bare_spatial_index_defaults_to_h3() {
         !show_index_kinds(&rt).iter().any(|kind| kind == "RTREE"),
         "the default spatial index must not advertise the retired RTREE method"
     );
-
     let hits = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 48.8566 2.3522 5.0 COLLECTION places COLUMN loc",
@@ -2213,7 +2195,6 @@ fn retired_rtree_descriptors_are_dropped_on_load() {
         insert_legacy_index_descriptor(&rt, "idx_legacy_spatial", "spatial");
         insert_legacy_index_descriptor(&rt, "idx_legacy_rtree", "rtree");
     }
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
     assert!(
         show_index(&rt, "places", "idx_legacy_spatial").is_none(),

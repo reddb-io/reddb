@@ -208,7 +208,6 @@ impl Drop for RedDB {
                 let _ = self.write_embedded_snapshot(path, "drop");
             }
         }
-
         let handles: Vec<_> = self.turbo_rebuild_workers.lock().drain(..).collect();
         for h in handles {
             let _ = h.join();
@@ -406,7 +405,6 @@ fn fnv1a_hash_value<T: Debug>(hash: &mut u64, value: &T) {
             Ok(())
         }
     }
-
     write!(HashWriter(hash), "{value:?}")
         .expect("Debug must format into an infallible hash writer");
 }

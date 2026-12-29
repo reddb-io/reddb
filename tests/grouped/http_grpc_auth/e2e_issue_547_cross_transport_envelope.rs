@@ -109,12 +109,10 @@ async fn cross_transport_select_envelope_matches() {
             "INSERT INTO {TABLE} (id, name) VALUES (1, 'alice')"
         ))
         .expect("insert row");
-
     let http_runtime = runtime.clone();
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");
     RedDBServer::new(http_runtime).serve_in_background_on(http_listener);
-
     let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
     let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_bind = format!("127.0.0.1:{grpc_port}");
@@ -134,7 +132,6 @@ async fn cross_transport_select_envelope_matches() {
             .await
             .expect("gRPC server");
     });
-
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("redwire bind");
@@ -143,16 +140,13 @@ async fn cross_transport_select_envelope_matches() {
     tokio::spawn(async move {
         let _ = start_redwire_listener_on(wire_listener, wire_runtime).await;
     });
-
     let http_body = http_post_json(
         http_addr,
         "/query",
         &json!({ "query": SQL, "params": [1] }).to_string(),
     );
     let http_result = QueryResult::from_envelope(http_body);
-
     let grpc_result = drive_grpc(grpc_port).await;
-
     let mut wire = RedWireClient::connect(
         ConnectOptions::new(wire_addr.ip().to_string(), wire_addr.port())
             .with_auth(Auth::Anonymous),
@@ -164,7 +158,6 @@ async fn cross_transport_select_envelope_matches() {
         .await
         .expect("redwire query_with");
     let _ = wire.close().await;
-
     let triples = [
         ("http", &http_result),
         ("grpc", &grpc_result),
@@ -196,7 +189,6 @@ async fn cross_transport_select_envelope_matches() {
             );
         }
     }
-
     assert_eq!(
         http_result.columns,
         vec!["id".to_string(), "name".to_string()],

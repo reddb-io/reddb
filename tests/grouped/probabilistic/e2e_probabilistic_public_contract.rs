@@ -395,7 +395,6 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
             "new sketches must not pollute red.config ({legacy_key})"
         );
     }
-
     let sketches = exec(
         &rt,
         "SELECT name, kind, estimate, memory_bytes, parameters FROM red.sketches ORDER BY name",
@@ -510,7 +509,6 @@ fn probabilistic_legacy_hex_state_migrates_once_to_raw_blob() {
     let reopened = path.open_runtime();
     let hll_command = exec(&reopened, "HLL COUNT visitors");
     assert_eq!(uint_value(only_record(&hll_command), "count"), 2);
-
     exec(&reopened, "HLL ADD visitors 'carol'");
     reopened.checkpoint().expect("checkpoint migrated sketch");
     let values = sketch_state_values(&reopened, "visitors");

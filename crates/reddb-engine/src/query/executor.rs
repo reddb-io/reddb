@@ -280,7 +280,6 @@ impl Default for MemoryExecutor {
 impl QueryExecutor for MemoryExecutor {
     fn execute(&self, plan: &QueryPlan) -> Result<QueryResult, QueryError> {
         let start = crate::clock::Instant::now();
-
         let (columns, rows) = self
             .tables
             .get(&plan.table)
@@ -290,12 +289,10 @@ impl QueryExecutor for MemoryExecutor {
             rows_scanned: rows.len(),
             ..Default::default()
         };
-
         let compiled_filter = plan.filter.as_ref().and_then(|f| {
             let schema = build_schema_index(columns);
             CompiledFilter::compile(f, &schema).ok()
         });
-
         let mut matched_rows: Vec<Row> = rows
             .iter()
             .filter(|row| match (&compiled_filter, &plan.filter) {
@@ -318,16 +315,13 @@ impl QueryExecutor for MemoryExecutor {
         } else {
             None
         };
-
         if !plan.order_by.is_empty() {
             plan.order_by.sort_rows(&mut matched_rows, |row, col| {
                 self.get_row_value(row, columns, col)
             });
         }
-
         let result_rows = plan.limits.apply(matched_rows);
         stats.rows_returned = result_rows.len();
-
         let result_columns = if plan.columns.is_empty() {
             columns.clone()
         } else {
@@ -336,7 +330,6 @@ impl QueryExecutor for MemoryExecutor {
                     return Err(QueryError::ColumnNotFound(col.clone()));
                 }
             }
-
             let col_indices: Vec<usize> = plan
                 .columns
                 .iter()
@@ -380,7 +373,6 @@ impl QueryExecutor for MemoryExecutor {
             .tables
             .get(table)
             .ok_or_else(|| QueryError::TableNotFound(table.to_string()))?;
-
         let compiled = filter.and_then(|f| {
             let schema = build_schema_index(columns);
             CompiledFilter::compile(f, &schema).ok()
@@ -535,7 +527,6 @@ mod tests {
         let plan = QueryPlan::new("employees").order_by(OrderBy::new().asc("age"));
 
         let result = executor.execute(&plan).unwrap();
-
         assert_eq!(
             result.get_value(0, "name"),
             Some(&Value::text("Bob".to_string()))
@@ -553,7 +544,6 @@ mod tests {
         let plan = QueryPlan::new("employees").order_by(OrderBy::new().desc("age"));
 
         let result = executor.execute(&plan).unwrap();
-
         assert_eq!(
             result.get_value(0, "name"),
             Some(&Value::text("Charlie".to_string()))

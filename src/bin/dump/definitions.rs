@@ -231,7 +231,6 @@ impl Contents {
                 join(&tables)
             ));
         }
-
         let mut parsed = Vec::new();
         for definition in &definitions.collections {
             let statements = definition

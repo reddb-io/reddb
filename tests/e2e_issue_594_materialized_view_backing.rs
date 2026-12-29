@@ -40,14 +40,12 @@ fn create_materialized_view_provisions_empty_backing_collection_impl() {
         "CREATE MATERIALIZED VIEW paid_orders AS \
          SELECT * FROM orders WHERE status = 'paid'",
     );
-
     let result = exec(&rt, "SELECT * FROM paid_orders");
     assert_eq!(
         result.result.records.len(),
         0,
         "empty backing collection must return 0 rows, not the body's filtered rows"
     );
-
     let result = exec(&rt, "REFRESH MATERIALIZED VIEW paid_orders");
     assert_eq!(result.statement_type, "refresh_materialized_view");
     let count = rt
@@ -78,7 +76,6 @@ fn drop_materialized_view_drops_backing_collection_impl() {
     assert_eq!(result.result.records.len(), 0);
 
     exec(&rt, "DROP MATERIALIZED VIEW mv");
-
     let res = rt.execute_query("SELECT * FROM mv");
     match res {
         Err(_) => {}

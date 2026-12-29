@@ -244,7 +244,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
         let mut uri = url::Url::parse(&primary).expect("test URI");
         uri.query_pairs_mut().append_pair("token", "test-token");
         let db = Reddb::connect(uri.as_str()).await.expect(protocol);
-
         let bounded = QueryOptions::bounded_staleness(Duration::from_millis(50));
         let valid_kv_reads = [
             "KV GET bench_kv.k000001",
@@ -292,7 +291,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
             max_run <= 20,
             "{protocol}: smooth RR must avoid long burst runs (max_run={max_run}, r1={c1}, r2={c2})"
         );
-
         let before_primary = primary_q.load(Ordering::SeqCst);
         for sql in ["KV GET bench_kv.k1", "KV LIST bench_kv LIMIT 5"] {
             let res = db
@@ -307,7 +305,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
         }
         assert_eq!(primary_q.load(Ordering::SeqCst), before_primary);
         assert_eq!(r4_q.load(Ordering::SeqCst), 0);
-
         let r1_before = r1_q.load(Ordering::SeqCst);
         let r2_before = r2_q.load(Ordering::SeqCst);
         let r3_before = r3_q.load(Ordering::SeqCst);
@@ -331,7 +328,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
         assert_eq!(r1_q.load(Ordering::SeqCst), r1_before);
         assert_eq!(r2_q.load(Ordering::SeqCst), r2_before);
         assert_eq!(r3_q.load(Ordering::SeqCst), r3_before);
-
         let must_stay_primary = [
             "KV PUT bench_kv.k1 = 'v1'",
             "KV SET bench_kv.k1 = 'v1'",
@@ -376,7 +372,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
         assert_eq!(r1_q.load(Ordering::SeqCst), r1_before);
         assert_eq!(r2_q.load(Ordering::SeqCst), r2_before);
         assert_eq!(r3_q.load(Ordering::SeqCst), r3_before);
-
         db.query("BEGIN").await.expect("begin");
         for sql in ["KV GET bench_kv.k1", "KV LIST bench_kv LIMIT 5"] {
             let res = db
@@ -389,7 +384,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
         assert_eq!(r1_q.load(Ordering::SeqCst), r1_before);
         assert_eq!(r2_q.load(Ordering::SeqCst), r2_before);
         assert_eq!(r3_q.load(Ordering::SeqCst), r3_before);
-
         for sql in ["KV GET bench_kv.k1", "KV LIST bench_kv LIMIT 5"] {
             let err = db
                 .query_with_options(
@@ -407,7 +401,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
                 "{protocol} `{sql}`"
             );
         }
-
         let mut force_uri = url::Url::parse(&primary).expect("force URI");
         force_uri
             .query_pairs_mut()
@@ -430,7 +423,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
         assert_eq!(r1_q.load(Ordering::SeqCst), r1_before);
         assert_eq!(r2_q.load(Ordering::SeqCst), r2_before);
         assert_eq!(r3_q.load(Ordering::SeqCst), r3_before);
-
         let multi = db
             .query_with_options(
                 "KV GET bench_kv.k1; DROP TABLE users",
@@ -445,7 +437,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
 
         pinned.close().await.expect("close pinned");
         db.close().await.expect("close db");
-
         let drop_topo = Arc::new(RwLock::new(Topology {
             epoch: 1,
             primary: Endpoint {
@@ -931,7 +922,6 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
     let db = Reddb::connect(&format!("grpc://{p_addr}"))
         .await
         .expect("connect grpc");
-
     let bookmark = CausalBookmark::new(3, 100);
     let causal_opts = QueryOptions::causal(
         bookmark,
@@ -956,7 +946,6 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
     assert_eq!(r1.plain_queries.load(Ordering::SeqCst), 0);
     assert_eq!(primary.causal_queries.load(Ordering::SeqCst), 0);
     assert_eq!(r2_lagging.causal_queries.load(Ordering::SeqCst), 0);
-
     let stale_term_opts = QueryOptions::causal(
         CausalBookmark::new(2, 100),
         CausalReadOptions::with_deadline(Duration::from_millis(100))
@@ -970,7 +959,6 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
         err.message.contains("term mismatch"),
         "expected term mismatch error, got {err:?}"
     );
-
     let future_lsn_opts = QueryOptions::causal(
         CausalBookmark::new(3, 200),
         CausalReadOptions::with_deadline(Duration::from_millis(100))
@@ -984,7 +972,6 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
         err.message.contains("timed out") || err.message.contains("target lsn"),
         "expected causal deadline error, got {err:?}"
     );
-
     let primary_before = primary.causal_queries.load(Ordering::SeqCst);
     let res = db
         .query_with_options("KV PUT bench_kv.k1 = 'v1'", causal_opts)

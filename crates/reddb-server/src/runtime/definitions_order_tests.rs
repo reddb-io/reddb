@@ -131,7 +131,6 @@ fn open_transactions_beside_definitions(server: Server) {
                 panic!("{old:?}")
             };
             run(&rt, 2, &format!("CREATE TABLE {table} (id INTEGER)"));
-
             let first = 100 + expected.len() as u64;
             run(&rt, first, "BEGIN");
             for sql in *statements {
@@ -197,7 +196,6 @@ fn open_transactions_beside_definitions(server: Server) {
             2,
             &format!("INSERT INTO t_{name} (id, extra) VALUES (1, 2)"),
         );
-
         let committed = end == "COMMIT";
         let has = |part: &str| statements.iter().any(|sql| sql.contains(part));
         if has("CREATE TREE mine") {

@@ -484,7 +484,6 @@ fn check_open_transaction(saved: bool) {
         check_near_centers(&runtime, &new);
     });
     as_connection(reader, || check_near_centers(&runtime, &old));
-
     let moved = *old
         .iter()
         .find(|(n, place)| {

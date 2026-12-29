@@ -627,7 +627,6 @@ mod tests {
         let exec_calls = Arc::new(AtomicUsize::new(0));
         let wave1_started = Arc::new(Barrier::new(2));
         let wave1_release = Arc::new(Barrier::new(2));
-
         let c0 = Arc::clone(&coalescer);
         let v0 = Arc::clone(&version);
         let e0 = Arc::clone(&exec_calls);
@@ -644,9 +643,7 @@ mod tests {
             .expect("t0 ok")
             .expect("t0 some")
         });
-
         wave1_started.wait();
-
         version.store(2, Ordering::SeqCst);
 
         let mut followers = Vec::new();
@@ -664,7 +661,6 @@ mod tests {
                 .expect("follower some")
             }));
         }
-
         coalescer
             .wait_for_next_wave_readers(&sample_key("SELECT v FROM accounts WHERE id = 1"), 32);
         wave1_release.wait();
@@ -699,7 +695,6 @@ mod tests {
         let coalescer = Arc::new(SingleFlightReadCoalescer::new());
         let wave1_started = Arc::new(Barrier::new(2));
         let wave1_release = Arc::new(Barrier::new(2));
-
         let c0 = Arc::clone(&coalescer);
         let s0 = Arc::clone(&wave1_started);
         let r0 = Arc::clone(&wave1_release);
@@ -711,7 +706,6 @@ mod tests {
             })
         });
         wave1_started.wait();
-
         let key = sample_key("SELECT 1");
         let c1 = Arc::clone(&coalescer);
         let t1 = thread::spawn(move || {
@@ -758,7 +752,6 @@ mod tests {
         let coalescer = Arc::new(SingleFlightReadCoalescer::new());
         assert!(!coalescer.local_coalescing_enabled());
         assert!(!coalescer.telemetry().local_coalescing_enabled);
-
         let barrier = Arc::new(Barrier::new(8));
         let mut workers = Vec::new();
         for tid in 0..8usize {
@@ -788,7 +781,6 @@ mod tests {
         assert_eq!(t_local.local_reads_coalesced, 0);
         assert_eq!(t_local.forward_waves_executed, 0);
         assert_eq!(t_local.forward_reads_coalesced, 0);
-
         let version = Arc::new(AtomicU64::new(10));
         let wave1_started = Arc::new(Barrier::new(2));
         let wave1_release = Arc::new(Barrier::new(2));
@@ -869,7 +861,6 @@ mod tests {
             coalescer.metrics(),
             (t_fwd.forward_waves_executed, t_fwd.forward_reads_coalesced)
         );
-
         coalescer.set_local_coalescing_override(Some(true));
         assert!(coalescer.local_coalescing_enabled());
         assert!(coalescer.telemetry().local_coalescing_enabled);

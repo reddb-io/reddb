@@ -79,7 +79,6 @@ fn run_quickstart(file: &str) {
         !fences.is_empty(),
         "{file}: no ```sql fences found — a quickstart must be executable"
     );
-
     let needs_connection = markdown.contains("CHECKPOINT") || markdown.contains("AS OF");
     if needs_connection {
         set_current_connection_id(1);

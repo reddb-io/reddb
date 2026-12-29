@@ -76,7 +76,6 @@ pub fn run_wal_workload_on<V: Vfs>(vfs: &V, dir: &Path, seed: u64) -> io::Result
             checkpoints += 1;
         }
     }
-
     write_superblock(vfs, &sb_path, generation, last_committed_lsn)?;
     write_manifest_atomic(vfs, dir, generation, last_committed_lsn)?;
     checkpoints += 1;

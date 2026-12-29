@@ -945,7 +945,6 @@ impl RoutePattern {
             }
             return Some(params);
         }
-
         let mut rest = (path != "/").then_some(&path[1..]);
         let mut params = BTreeMap::new();
 
@@ -1500,14 +1499,12 @@ mod tests {
             ..spec("health.get", RouteMethod::Get, "/health")
         }])
         .expect("command catalog");
-
         let no_policies: Vec<Arc<Policy>> = vec![];
         let open_engine = IamCommandPolicyEngine::new(&no_policies);
         let anon = OperationContext::read_only("request-1");
         assert!(CommandAuthorizer::new(&catalog, &open_engine)
             .authorize(&anon, "health.get")
             .is_ok());
-
         let deny_policies = vec![deny];
         let deny_engine = IamCommandPolicyEngine::new(&deny_policies);
         assert!(matches!(

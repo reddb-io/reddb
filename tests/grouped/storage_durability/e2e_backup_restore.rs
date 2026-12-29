@@ -52,7 +52,6 @@ fn pitr_restore_succeeds_from_clean_snapshot() {
     let snapshot_dir = work.join("snapshots");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     let restore_path = work.join("restore").join("data.rdb");
-
     let snapshot = snapshot_dir.join("000001-100.snapshot");
     reddb::storage::RedDB::open(&snapshot)
         .unwrap()
@@ -93,13 +92,11 @@ fn pitr_restore_fails_closed_when_snapshot_bytes_corrupted() {
     let snapshot_dir = work.join("snapshots");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     let restore_path = work.join("restore").join("data.rdb");
-
     let snapshot = snapshot_dir.join("000001-100.snapshot");
     reddb::storage::RedDB::open(&snapshot)
         .unwrap()
         .flush()
         .unwrap();
-
     let original_hash = SnapshotManifest::compute_snapshot_sha256(&snapshot).unwrap();
     publish_snapshot_manifest(
         &LocalBackend,
@@ -154,7 +151,6 @@ fn pitr_restore_proceeds_when_manifest_predates_checksum_field() {
     let snapshot_dir = work.join("snapshots");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     let restore_path = work.join("restore").join("data.rdb");
-
     let snapshot = snapshot_dir.join("000001-100.snapshot");
     reddb::storage::RedDB::open(&snapshot)
         .unwrap()

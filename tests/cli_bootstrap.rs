@@ -76,7 +76,6 @@ fn bootstrap_fails_when_already_bootstrapped() {
     let dir = support::temp_data_dir("cli-bootstrap-rerun");
     let path = dir.join("x.rdb");
     let path_str = path.display().to_string();
-
     let (code1, _, _) = run_bootstrap(
         &[
             "bootstrap",
@@ -91,7 +90,6 @@ fn bootstrap_fails_when_already_bootstrapped() {
         Some("hunter2"),
     );
     assert_eq!(code1, 0);
-
     let (code2, _, stderr2) = run_bootstrap(
         &[
             "bootstrap",

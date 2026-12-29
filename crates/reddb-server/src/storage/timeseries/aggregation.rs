@@ -34,7 +34,6 @@ pub fn time_bucket(
     if points.is_empty() || bucket_ns == 0 {
         return Vec::new();
     }
-
     let mut buckets: Vec<(u64, Vec<f64>)> = Vec::new();
     let mut current_bucket_start = (points[0].timestamp_ns / bucket_ns) * bucket_ns;
     let mut current_values = Vec::new();
@@ -52,7 +51,6 @@ pub fn time_bucket(
     if !current_values.is_empty() {
         buckets.push((current_bucket_start, current_values));
     }
-
     buckets
         .into_iter()
         .map(|(ts, values)| (ts, aggregate(&values, agg)))

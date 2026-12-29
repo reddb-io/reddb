@@ -95,7 +95,6 @@ fn explicit_true_observable_behaviour_matches_default() {
             rt.execute_query(&format!("INSERT INTO docs DOCUMENT VALUES ({doc})"))
                 .expect("insert");
         }
-
         let rows = rt
             .execute_query(
                 "SELECT level, body.level, json_extract(body, '$.level') \
@@ -114,7 +113,6 @@ fn explicit_true_observable_behaviour_matches_default() {
                 rows.result.records.len(),
             ));
         }
-
         let contains = rt
             .execute_query("SELECT seq FROM docs WHERE body.tags CONTAINS 'checkout' ORDER BY seq")
             .expect("contains");
@@ -146,7 +144,6 @@ fn rich_types_survive_write_then_read() {
 
     let bytes = body_bytes(&rt, "assets");
     assert_eq!(&bytes[..4], RDOC_MAGIC, "stored binary");
-
     for (field, expected) in [
         ("email", "user@example.com"),
         ("ipv4", "127.0.0.1"),
@@ -171,9 +168,7 @@ fn update_set_keeps_binary_body_in_sync() {
 
     rt.execute_query("UPDATE users SET tier = 'pro' WHERE name = 'Alice'")
         .expect("update");
-
     assert_eq!(&body_bytes(&rt, "users")[..4], RDOC_MAGIC);
-
     let col = rt
         .execute_query("SELECT tier FROM users")
         .expect("select tier");

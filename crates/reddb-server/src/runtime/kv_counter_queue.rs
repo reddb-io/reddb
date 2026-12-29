@@ -375,7 +375,6 @@ mod tests {
                 false,
             )
             .expect("seed counter");
-
             let lock = runtime.inner.rmw_locks.lock_for("counters", "hot");
             for fail in [true, false] {
                 let gate = lock.lock();

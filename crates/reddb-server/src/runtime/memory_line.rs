@@ -136,7 +136,6 @@ impl RedDBRuntime {
         }
         !self.is_replica()
     }
-
     #[inline]
     pub(crate) fn check_memory_line(&self, collection: &str, growth: u64) -> RedDBResult<()> {
         let line = &self.inner.memory_line;

@@ -51,7 +51,6 @@ fn betweenness_tvf_ranks_hub_highest() {
     let db = PersistentDbPath::new("issue_797_betweenness_tvf");
     let rt = db.open_runtime();
     let (hub, leaves) = build_graph(&rt);
-
     let map = run_centrality(&rt, "SELECT * FROM betweenness(g)");
     assert_eq!(map.len(), 4, "all nodes scored: {map:?}");
     for leaf in &leaves {
@@ -68,7 +67,6 @@ fn betweenness_tvf_ranks_hub_highest() {
         map[&leaves[2]].abs() < 1e-9,
         "pure-spoke leaf3 has zero betweenness"
     );
-
     assert_eq!(map, run_centrality(&rt, "SELECT * FROM betweenness(g)"));
 }
 
@@ -77,7 +75,6 @@ fn eigenvector_tvf_ranks_hub_highest_and_is_normalised() {
     let db = PersistentDbPath::new("issue_797_eigenvector_tvf");
     let rt = db.open_runtime();
     let (hub, leaves) = build_graph(&rt);
-
     let map = run_centrality(
         &rt,
         "SELECT * FROM eigenvector(g, max_iterations => 200, tolerance => 0.0000001)",
@@ -103,7 +100,6 @@ fn pagerank_tvf_ranks_hub_highest_and_sums_to_one() {
     let db = PersistentDbPath::new("issue_797_pagerank_tvf");
     let rt = db.open_runtime();
     let (hub, leaves) = build_graph(&rt);
-
     let map = run_centrality(&rt, "SELECT * FROM pagerank(g)");
     assert_eq!(map.len(), 4);
     for leaf in &leaves {
@@ -111,7 +107,6 @@ fn pagerank_tvf_ranks_hub_highest_and_sums_to_one() {
     }
     let sum: f64 = map.values().sum();
     assert!((sum - 1.0).abs() < 1e-9, "PageRank sums to 1, got {sum}");
-
     let map2 = run_centrality(
         &rt,
         "SELECT * FROM pagerank(g, damping => 0.85, max_iterations => 100)",
@@ -130,7 +125,6 @@ fn centrality_family_produces_distinct_sensible_rankings() {
     let bet = run_centrality(&rt, "SELECT * FROM betweenness(g)");
     let eig = run_centrality(&rt, "SELECT * FROM eigenvector(g)");
     let pr = run_centrality(&rt, "SELECT * FROM pagerank(g)");
-
     let top = |m: &BTreeMap<String, f64>| -> String {
         m.iter()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
@@ -140,7 +134,6 @@ fn centrality_family_produces_distinct_sensible_rankings() {
     assert_eq!(top(&bet), hub);
     assert_eq!(top(&eig), hub);
     assert_eq!(top(&pr), hub);
-
     assert_ne!(
         bet.values().cloned().collect::<Vec<_>>(),
         pr.values().cloned().collect::<Vec<_>>(),

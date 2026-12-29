@@ -484,7 +484,6 @@ impl QueueVolatileRegistry {
             stripe.sync_head(&st);
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_batch(
         &self,
@@ -504,7 +503,6 @@ impl QueueVolatileRegistry {
 
         let mut skipped = [false; 16];
         let mut any_skipped = false;
-
         for (idx, stripe) in pool.stripes.iter().enumerate() {
             if stripe.earliest_deadline_ns.load(Ordering::Relaxed) <= now_ns {
                 if let Some(mut st) = stripe.state.try_lock() {
@@ -526,7 +524,6 @@ impl QueueVolatileRegistry {
 
         let mut claims = Vec::with_capacity(count);
         let max_iters = count.saturating_mul(4).max(s * 4);
-
         for _ in 0..max_iters {
             if claims.len() >= count {
                 break;
@@ -578,7 +575,6 @@ impl QueueVolatileRegistry {
             stripe.sync_head(&st);
             heads[idx] = st.head_pos();
         }
-
         if claims.len() < count && any_skipped {
             for (idx, slot) in heads.iter_mut().enumerate().take(s) {
                 if skipped[idx] {
@@ -643,7 +639,6 @@ impl QueueVolatileRegistry {
                 heads[idx] = st.head_pos();
             }
         }
-
         if claims.len() > 1 {
             claims.sort_unstable_by_key(|c| (c.position, c.message_id));
         }
@@ -896,7 +891,6 @@ impl QueueVolatileRegistry {
         stripe.sync_head(&st);
         st.leases.contains_key(&message_id)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fanout_claim_with<F, T>(
         &self,
@@ -1278,7 +1272,6 @@ mod tests {
         let reg = QueueVolatileRegistry::new(3 * GIB, 3.0, DeployProfile::Embedded);
         let ordered: Vec<(u64, u64)> = (1..=8).map(|i| (i, 100 + i)).collect();
         reg.seed_queue("q", ordered, false, false);
-
         let c1 = reg.claim_batch("q", "g", "c0", 1, 1_000, 10_000).unwrap();
         assert_eq!(c1.claims.len(), 1);
         assert_eq!(c1.claims[0].message_id, 1);
@@ -1286,7 +1279,6 @@ mod tests {
 
         let c2 = reg.claim_batch("q", "g", "c0", 1, 1_000, 10_000).unwrap();
         assert_eq!(c2.claims[0].message_id, 2);
-
         let rest = reg.claim_batch("q", "g", "c1", 10, 1_000, 10_000).unwrap();
         let ids: Vec<u64> = rest.claims.iter().map(|c| c.message_id).collect();
         assert_eq!(ids, vec![3, 4, 5, 6, 7, 8]);
@@ -1301,7 +1293,6 @@ mod tests {
         assert_eq!(b1.claims.len(), 2);
         let d10 = b1.claims[0].delivery_id.clone();
         let d11 = b1.claims[1].delivery_id.clone();
-
         let ext = reg.extend_delivery("q", &d10, 1_200, 200).unwrap();
         assert_eq!(ext.lock_deadline_ns, 1_200);
 
@@ -1312,10 +1303,8 @@ mod tests {
         assert_eq!(reclaimed.claims[0].message_id, 11);
         assert_eq!(reclaimed.claims[0].attempts, 2);
         let d11_v2 = reclaimed.claims[0].delivery_id.clone();
-
         assert!(reg.resolve_delivery("q", &d11, 601).is_none());
         assert!(reg.resolve_delivery("q", &d11_v2, 601).is_some());
-
         let nack = reg.nack_delivery("q", &d11_v2, 2, 602, false).unwrap();
         assert!(matches!(
             nack,
@@ -1328,7 +1317,6 @@ mod tests {
 
         assert!(reg.resolve_delivery("q", &d11_v2, 603).is_some());
         reg.commit_ack_by_keys("q", &[11]);
-
         reg.validate_ack_by_keys("q", "workers", &[10], 605)
             .expect("valid ack");
         reg.commit_ack_by_keys("q", &[10]);

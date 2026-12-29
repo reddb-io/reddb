@@ -91,7 +91,6 @@ async fn wait_returns_empty_after_budget_over_redwire() {
         .query("QUEUE GROUP CREATE qrw_empty workers")
         .await
         .expect("create group");
-
     let started = Instant::now();
     let result = client
         .query("QUEUE READ qrw_empty GROUP workers CONSUMER c1 COUNT 1 WAIT 1s")
@@ -134,7 +133,6 @@ async fn enqueue_wakes_legacy_query_waiter_over_redwire() {
 
 async fn assert_enqueue_wakes_waiter(legacy_query: bool) {
     let (addr, runtime, _server) = start_server().await;
-
     let mut setup = connect(addr).await;
     setup
         .query("CREATE QUEUE qrw_wake")
@@ -148,7 +146,6 @@ async fn assert_enqueue_wakes_waiter(legacy_query: bool) {
 
     let mut waiter = connect(addr).await;
     let mut producer = connect(addr).await;
-
     let rt_for_producer = runtime.clone();
     let producer_task = tokio::spawn(async move {
         let parked =
@@ -202,7 +199,6 @@ async fn wait_above_server_cap_is_rejected_over_redwire() {
         .query("QUEUE GROUP CREATE qrw_cap workers")
         .await
         .expect("create group");
-
     let started = Instant::now();
     let err = client
         .query("QUEUE READ qrw_cap GROUP workers CONSUMER c1 COUNT 1 WAIT 999h")
@@ -250,7 +246,6 @@ async fn server_cancellation_reaches_legacy_query_waiter_over_redwire() {
 
 async fn assert_server_cancellation(legacy_query: bool) {
     let (addr, runtime, _server) = start_server().await;
-
     let mut setup = connect(addr).await;
     setup
         .query("CREATE QUEUE qrw_cancel")
@@ -263,7 +258,6 @@ async fn assert_server_cancellation(legacy_query: bool) {
     setup.close().await.ok();
 
     let mut waiter = connect(addr).await;
-
     let cancel_rt = runtime.clone();
     let cancel_task = tokio::spawn(async move {
         let parked = wait_for_started(&cancel_rt, "qrw_cancel", 1, Duration::from_secs(3)).await;
@@ -304,7 +298,6 @@ async fn assert_server_cancellation(legacy_query: bool) {
         "cancellation must not be misclassified as Timeout"
     );
     assert_eq!(woken, 0, "cancellation must not be misclassified as Woken");
-
     runtime.queue_wait_registry().reset_cancelled();
 }
 

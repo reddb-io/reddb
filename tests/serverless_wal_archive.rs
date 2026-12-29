@@ -1049,7 +1049,6 @@ fn lease_takeover_fences_the_stale_writer() {
     let successor = epochs.last().unwrap();
     let successor_start = successor["start_lsn"].as_u64().unwrap();
     assert!(successor["epoch"].as_u64().unwrap() > epoch_a);
-
     a.signal("CONT");
     cluster.s3.release_puts();
     let deadline = Instant::now() + Duration::from_secs(20);

@@ -99,11 +99,9 @@ fn assert_recent_sql_rows(rt: &RedDBRuntime, collection: &str, start_ns: u64, wa
 #[test]
 fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
-
     rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR")
         .expect("create hypertable");
     insert(&rt, "cpu", OLD_ROW);
-
     assert_eq!(
         rt.seal_hypertable_chunks("cpu").expect("seal row"),
         0,
@@ -114,16 +112,13 @@ fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
         0,
         "pre-upgrade chunk is row-stored"
     );
-
     enable_columnar(&rt, "cpu", "ts");
-
     insert(&rt, "cpu", NEW_PROJECTED);
     assert_eq!(
         rt.seal_hypertable_chunks("cpu").expect("seal columnar"),
         1,
         "the new chunk seals columnar; the pre-existing row chunk is skipped"
     );
-
     let chunks = rt.db().hypertables().show_chunks("cpu");
     assert_eq!(chunks.len(), 2, "two chunks: one row, one columnar");
     let row_chunks = chunks.iter().filter(|c| !c.is_columnar()).count();
@@ -131,13 +126,11 @@ fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
     assert_eq!(row_chunks, 1, "pre-existing chunk stays row-stored");
     assert_eq!(col_chunks, 1, "new chunk is columnar (RDCC)");
     assert_eq!(rt.columnar_chunk_count("cpu"), 1);
-
     let old = chunks.iter().find(|c| c.id.start_ns == 0).unwrap();
     assert!(
         old.columnar_page.is_none(),
         "enabling columnar must NOT rewrite the pre-existing row chunk"
     );
-
     let all = rt
         .read_bridge_points("cpu", 0, u64::MAX)
         .expect("read bridge");
@@ -160,12 +153,10 @@ fn read_bridge_prunes_chunks_outside_the_query_range() {
     enable_columnar(&rt, "cpu", "ts");
     insert(&rt, "cpu", NEW_PROJECTED);
     rt.seal_hypertable_chunks("cpu").expect("seal columnar");
-
     let only_row = rt
         .read_bridge_points("cpu", 0, HOUR_NS - 1)
         .expect("read bridge");
     assert_eq!(only_row, want(OLD_ROW), "row chunk served alone");
-
     let only_col = rt
         .read_bridge_points("cpu", HOUR_NS, u64::MAX)
         .expect("read bridge");

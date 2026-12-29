@@ -133,9 +133,7 @@ impl HnswIndex {
             self.dimension,
             vector.len()
         );
-
         let node_layer = self.random_layer();
-
         let node = HnswNode::new(id, vector, node_layer);
 
         if self.entry_point.is_none() {
@@ -146,40 +144,31 @@ impl HnswIndex {
         }
 
         let entry_point = self.entry_point.unwrap();
-
         let vector = node.vector.clone();
         self.nodes.insert(id, node);
         let query = PreparedQuery::new(&vector, self.config.metric);
-
         let mut current = entry_point;
-
         for layer in (node_layer + 1..=self.max_layer).rev() {
             current = self.search_layer_single(&query, current, layer);
         }
-
         for layer in (0..=node_layer.min(self.max_layer)).rev() {
             let neighbors = self.search_layer(&query, current, self.config.ef_construction, layer);
-
             let m = if layer == 0 {
                 self.config.m_max0
             } else {
                 self.config.m
             };
             let selected: Vec<NodeId> = neighbors.into_iter().take(m).map(|r| r.id).collect();
-
             if let Some(node) = self.nodes.get_mut(&id) {
                 node.connections[layer] = selected.clone();
             }
-
             for &neighbor_id in &selected {
                 self.add_connection(neighbor_id, id, layer);
             }
-
             if let Some(&first) = selected.first() {
                 current = first;
             }
         }
-
         if node_layer > self.max_layer {
             self.entry_point = Some(id);
             self.max_layer = node_layer;
@@ -198,13 +187,10 @@ impl HnswIndex {
         let query = PreparedQuery::new(query, self.config.metric);
         let entry_point = self.entry_point.unwrap();
         let mut current = entry_point;
-
         for layer in (1..=self.max_layer).rev() {
             current = self.search_layer_single(&query, current, layer);
         }
-
         let candidates = self.search_layer(&query, current, ef.max(k), 0);
-
         candidates.into_iter().take(k).collect()
     }
 
@@ -231,14 +217,11 @@ impl HnswIndex {
         let query = PreparedQuery::new(query, self.config.metric);
         let entry_point = self.entry_point.unwrap();
         let mut current = entry_point;
-
         for layer in (1..=self.max_layer).rev() {
             current = self.search_layer_single(&query, current, layer);
         }
-
         let expanded_ef = (ef * 2).max(k * 4);
         let candidates = self.search_layer(&query, current, expanded_ef, 0);
-
         candidates
             .into_iter()
             .filter(|r| filter.contains(&r.id))
@@ -250,9 +233,7 @@ impl HnswIndex {
         self.rng_state ^= self.rng_state << 13;
         self.rng_state ^= self.rng_state >> 7;
         self.rng_state ^= self.rng_state << 17;
-
         let uniform = (self.rng_state as f64) / (u64::MAX as f64);
-
         (-uniform.ln() * self.config.ml).floor() as usize
     }
 
@@ -297,25 +278,20 @@ impl HnswIndex {
         layer: usize,
     ) -> Vec<DistanceResult> {
         let entry_dist = self.compute_distance(query, entry);
-
         let mut candidates: BinaryHeap<Reverse<DistanceResult>> = BinaryHeap::new();
         candidates.push(Reverse(DistanceResult::new(entry, entry_dist)));
-
         let mut results: BinaryHeap<ReverseDistanceResult> = BinaryHeap::new();
         results.push(ReverseDistanceResult(DistanceResult::new(
             entry, entry_dist,
         )));
-
         let mut visited: HashSet<NodeId> = HashSet::new();
         visited.insert(entry);
 
         while let Some(Reverse(current)) = candidates.pop() {
             let furthest_dist = results.peek().map(|r| r.0.distance).unwrap_or(f32::MAX);
-
             if current.distance > furthest_dist {
                 break;
             }
-
             if let Some(node) = self.nodes.get(&current.id) {
                 if layer < node.connections.len() {
                     for &neighbor_id in &node.connections[layer] {
@@ -327,14 +303,12 @@ impl HnswIndex {
                         let dist = self.compute_distance(query, neighbor_id);
                         let furthest_dist =
                             results.peek().map(|r| r.0.distance).unwrap_or(f32::MAX);
-
                         if dist < furthest_dist || results.len() < ef {
                             candidates.push(Reverse(DistanceResult::new(neighbor_id, dist)));
                             results.push(ReverseDistanceResult(DistanceResult::new(
                                 neighbor_id,
                                 dist,
                             )));
-
                             while results.len() > ef {
                                 results.pop();
                             }
@@ -343,7 +317,6 @@ impl HnswIndex {
                 }
             }
         }
-
         let mut result_vec: Vec<DistanceResult> = results.into_iter().map(|r| r.0).collect();
         result_vec.sort_by(|a, b| cmp_f32(a.distance, b.distance).then_with(|| a.id.cmp(&b.id)));
         result_vec
@@ -360,10 +333,8 @@ impl HnswIndex {
             while node.connections.len() <= layer {
                 node.connections.push(Vec::new());
             }
-
             if !node.connections[layer].contains(&to) {
                 node.connections[layer].push(to);
-
                 if node.connections[layer].len() > max_connections {
                     self.prune_connections(from, layer, max_connections);
                 }
@@ -383,9 +354,7 @@ impl HnswIndex {
                 DistanceResult::new(neighbor_id, dist)
             })
             .collect();
-
         scored.sort_by(|a, b| cmp_f32(a.distance, b.distance).then_with(|| a.id.cmp(&b.id)));
-
         let kept: Vec<NodeId> = scored
             .into_iter()
             .take(max_connections)
@@ -418,17 +387,14 @@ impl HnswIndex {
         if self.nodes.remove(&id).is_none() {
             return false;
         }
-
         if self.entry_point == Some(id) {
             self.entry_point = self.nodes.keys().next().copied();
-
             if let Some(ep) = self.entry_point {
                 self.max_layer = self.nodes.get(&ep).map(|n| n.max_layer).unwrap_or(0);
             } else {
                 self.max_layer = 0;
             }
         }
-
         for node in self.nodes.values_mut() {
             for layer_connections in node.connections.iter_mut() {
                 layer_connections.retain(|&neighbor| neighbor != id);
@@ -605,7 +571,6 @@ impl Bitset {
     pub fn all(n: usize) -> Self {
         let num_words = n.div_ceil(64);
         let mut bits = vec![u64::MAX; num_words];
-
         if !n.is_multiple_of(64) {
             let last_idx = num_words - 1;
             let valid_bits = n % 64;
@@ -693,7 +658,6 @@ mod tests {
         index.insert(vec![1.0, 0.0, 0.0]);
         index.insert(vec![0.0, 1.0, 0.0]);
         index.insert(vec![0.0, 0.0, 1.0]);
-
         let results = index.search(&[1.0, 0.0, 0.0], 1);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].distance, 0.0);
@@ -706,7 +670,6 @@ mod tests {
         index.insert_with_id(1, vec![1.0, 0.0]);
         index.insert_with_id(2, vec![2.0, 0.0]);
         index.insert_with_id(3, vec![3.0, 0.0]);
-
         let results = index.search(&[0.9, 0.0], 1);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, 1);
@@ -718,10 +681,8 @@ mod tests {
         for i in 0..10 {
             index.insert_with_id(i, vec![i as f32, 0.0]);
         }
-
         let results = index.search(&[4.5, 0.0], 3);
         assert_eq!(results.len(), 3);
-
         let ids: HashSet<_> = results.iter().map(|r| r.id).collect();
         assert!(ids.contains(&4));
         assert!(ids.contains(&5));
@@ -733,11 +694,8 @@ mod tests {
         for i in 0..10 {
             index.insert_with_id(i, vec![i as f32, 0.0]);
         }
-
         let filter: HashSet<NodeId> = [0, 2, 4, 6, 8].iter().copied().collect();
-
         let results = index.search_filtered(&[5.0, 0.0], 2, &filter);
-
         assert_eq!(results.len(), 2);
         let ids: HashSet<_> = results.iter().map(|r| r.id).collect();
         assert!(ids.contains(&4));
@@ -748,11 +706,9 @@ mod tests {
     fn test_cosine_distance() {
         let config = HnswConfig::default().with_metric(DistanceMetric::Cosine);
         let mut index = HnswIndex::new(3, config);
-
         index.insert_with_id(0, vec![1.0, 0.0, 0.0]);
         index.insert_with_id(1, vec![0.0, 1.0, 0.0]);
         index.insert_with_id(2, vec![0.707, 0.707, 0.0]);
-
         let results = index.search(&[0.707, 0.707, 0.0], 1);
         assert_eq!(results[0].id, 2);
     }
@@ -791,18 +747,15 @@ mod tests {
         let n: usize = 1000;
 
         let mut index = HnswIndex::with_dimension(dim);
-
         for i in 0..n {
             let vector = random_vector(dim, i as u64);
             index.insert_with_id(i as u64, vector);
         }
 
         assert_eq!(index.len(), n);
-
         let query = random_vector(dim, 12345);
         let results = index.search(&query, 10);
         assert_eq!(results.len(), 10);
-
         for i in 1..results.len() {
             assert!(results[i].distance >= results[i - 1].distance);
         }

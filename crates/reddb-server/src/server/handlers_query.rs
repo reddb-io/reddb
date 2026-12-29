@@ -825,7 +825,6 @@ impl RedDBServer {
             capabilities,
             ..
         } = request;
-
         let limits = self.runtime.resource_limits();
         let enabled = limits.read_execution_limits_enabled()
             || limits.max_result_bytes.is_some_and(|value| value > 0);
@@ -841,9 +840,7 @@ impl RedDBServer {
         } else {
             None
         };
-
         let resume_params = parse_resume_params(&body);
-
         let conn_id = crate::runtime::impl_core::current_connection_id();
         if self.runtime.connection_in_transaction(conn_id) {
             let err = OpenStreamError::TransactionActive;
@@ -862,14 +859,12 @@ impl RedDBServer {
             }
         };
         let resumable = output_stream::assess_resumability(&query);
-
         let snapshot_lsn = resume_params
             .as_ref()
             .map(|r| r.snapshot_lsn)
             .unwrap_or_else(|| self.runtime.cdc_current_lsn());
         let lease = output_stream::open_stream(config, snapshot_lsn, false, &clock)
             .expect("OpenStream succeeds once the in-transaction gate has passed");
-
         let query_hash = query_hash_prefix(&query);
         crate::server::output_stream::audit_stream_opened(
             &self.runtime,
@@ -892,12 +887,10 @@ impl RedDBServer {
             self.lease_registry
                 .record(snapshot_lsn, lease.opened_at_ms, config.snapshot_ttl_ms);
         }
-
         {
             let mut flush = |bytes: &[u8]| -> io::Result<()> {
                 crate::server::output_stream::write_chunk(writer, bytes)
             };
-
             {
                 let mut envelope = crate::json::Map::new();
                 let mut payload = crate::json::Map::new();
@@ -915,7 +908,6 @@ impl RedDBServer {
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
-
             if let Some(rp) = resume_params.as_ref() {
                 if !resumable {
                     stream_error = Some((
@@ -954,13 +946,11 @@ impl RedDBServer {
                             &capabilities,
                         );
                         let columns = &result.result.columns;
-
                         if resumable {
                             records
                                 .to_mut()
                                 .sort_by_key(|r| record_rid(r).unwrap_or(u64::MAX));
                         }
-
                         if let Some(rp) = resume_params.as_ref() {
                             let mut prefix_hash_check = PrefixHasher::new();
                             let mut crossed = false;
@@ -1066,7 +1056,6 @@ impl RedDBServer {
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
-
             let mut envelope = crate::json::Map::new();
             let mut payload = crate::json::Map::new();
             payload.insert(
@@ -1115,7 +1104,6 @@ impl RedDBServer {
         use crate::server::output_stream::{
             self, ChunkProducer, Clock, OpenStreamError, StreamConfig, SystemClock,
         };
-
         let conn_id = crate::runtime::impl_core::current_connection_id();
         if self.runtime.connection_in_transaction(conn_id) {
             let err = OpenStreamError::TransactionActive;
@@ -1123,7 +1111,6 @@ impl RedDBServer {
             response.write_to(writer)?;
             return writer.flush();
         }
-
         let mut lines = ndjson_split(&body);
         let open_line = match lines.next() {
             Some(b) if !b.is_empty() => b,
@@ -1162,7 +1149,6 @@ impl RedDBServer {
         let snapshot_lsn = self.runtime.cdc_current_lsn();
         let lease = output_stream::open_stream(config, snapshot_lsn, false, &clock)
             .expect("OpenStream succeeds once the in-transaction gate has passed");
-
         let open_query_repr = format!("INSERT INTO {target}");
         let query_hash = query_hash_prefix(&open_query_repr);
         crate::server::output_stream::audit_stream_opened(
@@ -1312,7 +1298,6 @@ impl RedDBServer {
                     close_reason = crate::server::output_stream::CloseReason::Error;
                 }
             }
-
             let mut integrity_ok = false;
             let mut integrity_failure: Option<(String, String)> = None;
             if stream_error.is_none() && verify_mode.is_enabled() {
@@ -1581,7 +1566,6 @@ impl RedDBServer {
                 return writer.flush();
             }
         };
-
         let resume_token = parse_cursor_token(&body);
         let (query, entity_types, capabilities, snapshot_lsn, cursor_token, expires_at_ms) =
             if let Some(token) = resume_token {
@@ -1639,7 +1623,6 @@ impl RedDBServer {
                     opened_at_ms.saturating_add(ttl_ms),
                 )
             };
-
         match reddb_rql::modes::parse_multi(&query) {
             Ok(expr) => {
                 if let Err((kind, hint)) = classify_stream_read_only(&expr) {
@@ -1665,7 +1648,6 @@ impl RedDBServer {
                 return writer.flush();
             }
         }
-
         let result = match self.runtime.execute(ExecuteQueryInput { query }) {
             Ok(result) => result,
             Err(err) => {
@@ -1699,7 +1681,6 @@ impl RedDBServer {
             &capabilities,
         );
         let columns = &result.result.columns;
-
         let cancel = self.cursor_registry.cancel_token_for(&cursor_token);
 
         output_stream::write_chunked_response_header(writer, 200, "application/x-ndjson")?;
@@ -1707,12 +1688,10 @@ impl RedDBServer {
         let mut producer = ChunkProducer::new(&config, &clock);
         let mut row_count: u64 = 0;
         let mut cancelled_midstream = false;
-
         let emit: io::Result<()> = (|| -> io::Result<()> {
             let mut flush = |bytes: &[u8]| -> io::Result<()> {
                 crate::server::output_stream::write_chunk(writer, bytes)
             };
-
             {
                 let descriptor =
                     crate::presentation::query_result_json::stream_query_descriptor_json(
@@ -1725,7 +1704,6 @@ impl RedDBServer {
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
-
             {
                 let mut cursor = crate::json::Map::new();
                 cursor.insert(
@@ -1751,7 +1729,6 @@ impl RedDBServer {
                 line.push('\n');
                 producer.push_line(line.as_bytes(), &mut flush)?;
             }
-
             for record in records.iter() {
                 if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                     cancelled_midstream = true;
@@ -1766,7 +1743,6 @@ impl RedDBServer {
                 producer.push_line(line.as_bytes(), &mut flush)?;
                 row_count += 1;
             }
-
             {
                 let mut envelope = crate::json::Map::new();
                 let mut payload = crate::json::Map::new();
@@ -4709,7 +4685,6 @@ mod tests {
         let r2 = server.handle_query(q2.into_bytes());
         assert_eq!(r2.status, 200, "{}", body_str(&r2));
         assert_eq!(server.http_prepared_cache.stats(), (2, 2));
-
         assert_eq!(
             server
                 .handle_query(
@@ -4761,7 +4736,6 @@ mod tests {
         );
 
         let select_body = br#"{"query": "SELECT id, name, note FROM users ORDER BY id"}"#.to_vec();
-
         let mut toon_headers = std::collections::BTreeMap::new();
         toon_headers.insert("content-type".to_string(), "application/json".to_string());
         toon_headers.insert(
@@ -4785,7 +4759,6 @@ mod tests {
             body_str(&toon_resp),
             "[2]{id,name,note}:\n  1,Ada,\"hello, world\"\n  2,Linus,fast\n"
         );
-
         let mut toonl_headers = std::collections::BTreeMap::new();
         toonl_headers.insert("content-type".to_string(), "application/json".to_string());
         toonl_headers.insert("accept".to_string(), "application/toonl".to_string());
@@ -4802,7 +4775,6 @@ mod tests {
             body_str(&toonl_resp),
             "[]{id,name,note}:\n  1,Ada,\"hello, world\"\n  2,Linus,fast\n"
         );
-
         let json_resp = server.handle_query(select_body);
         assert_eq!(json_resp.status, 200);
         assert_eq!(json_resp.content_type, "application/json");

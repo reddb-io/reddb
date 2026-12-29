@@ -63,14 +63,12 @@ fn reconnect_counter_increments_once_per_link_drop_and_restore() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
     let addr = listener.local_addr().expect("server addr");
     let _join = server.serve_in_background_on(listener);
-
     let metrics = poll_metrics(addr);
     assert_eq!(
         reconnects_total(&metrics),
         0,
         "counter starts at zero before any link activity"
     );
-
     handle.observe_replica_link_state("connecting");
     handle.observe_replica_link_state("healthy");
     assert_eq!(
@@ -78,7 +76,6 @@ fn reconnect_counter_increments_once_per_link_drop_and_restore() {
         0,
         "the initial connect is not a reconnect"
     );
-
     handle.observe_replica_link_state("connecting");
     handle.observe_replica_link_state("healthy");
     assert_eq!(
@@ -86,7 +83,6 @@ fn reconnect_counter_increments_once_per_link_drop_and_restore() {
         1,
         "one drop+restore increments the counter exactly once"
     );
-
     handle.observe_replica_link_state("connecting");
     handle.observe_replica_link_state("connecting");
     handle.observe_replica_link_state("healthy");
@@ -95,7 +91,6 @@ fn reconnect_counter_increments_once_per_link_drop_and_restore() {
         2,
         "a multi-poll outage counts once, not once per failed poll"
     );
-
     assert_eq!(handle.replication_reconnects_count(), 2);
 }
 

@@ -206,7 +206,6 @@ fn a_hidden_key_is_never_replaced_or_duplicated() {
                 });
                 assert_refused(result, "typed put");
             }
-
             for guess in ["a", "wrong"] {
                 let sql = format!("KV CAS cache.secret EXPECT '{guess}' SET 'x'");
                 let answer = as_clerk(&runtime, &sql).expect(&sql);

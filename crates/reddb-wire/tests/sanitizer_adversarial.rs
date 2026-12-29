@@ -116,7 +116,6 @@ fn f04_log_field_capture_no_crlf_injection() {
     assert!(!formatted.contains('\r'), "CR in {formatted:?}");
     assert!(formatted.contains("%0A"));
     assert!(formatted.contains("level=ERROR"));
-
     let helper = format!("{}", reddb_wire::audit_safe_log_field(evil));
     assert!(!helper.contains('\n'));
     assert!(!helper.contains('\r'));

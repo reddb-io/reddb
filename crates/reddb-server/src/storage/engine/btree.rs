@@ -191,7 +191,6 @@ mod tests {
             tree.insert(key.as_bytes(), &value)
                 .expect("insert() should succeed");
         }
-
         let keys: Vec<_> = (10..290u32)
             .map(|id| format!("key{id:03}").into_bytes())
             .collect();
@@ -309,14 +308,12 @@ mod tests {
 
         let pager = Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
         let tree = BTree::new(pager);
-
         for i in 0..100u32 {
             let key = format!("key{:08}", i);
             let value = format!("value{:08}", i);
             tree.insert(key.as_bytes(), value.as_bytes())
                 .expect("insert() should succeed");
         }
-
         for i in 0..100u32 {
             let key = format!("key{:08}", i);
             let expected = format!("value{:08}", i);
@@ -408,17 +405,14 @@ mod tests {
                     seed_map.insert(k, v);
                 }
                 let seed: Vec<(Vec<u8>, Vec<u8>)> = seed_map.into_iter().collect();
-
                 let (baseline, baseline_path, _baseline_pager) = populate_tree(&seed);
                 for (k, v) in &batch {
                     baseline.upsert(k, v).expect("upsert() should succeed");
                 }
-
                 let (candidate, candidate_path, _candidate_pager) = populate_tree(&seed);
                 let mut sorted = batch.clone();
                 sorted.sort_by(|a, b| a.0.cmp(&b.0));
                 candidate.upsert_batch_sorted(&sorted).expect("upsert_batch_sorted() should succeed");
-
                 let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
                 for (k, v) in &seed {
                     expected.insert(k.clone(), v.clone());
@@ -426,14 +420,12 @@ mod tests {
                 for (k, v) in &batch {
                     expected.insert(k.clone(), v.clone());
                 }
-
                 for (k, v) in &expected {
                     let baseline_got = baseline.get(k).expect("get() should succeed");
                     let candidate_got = candidate.get(k).expect("get() should succeed");
                     prop_assert_eq!(baseline_got.as_ref(), Some(v));
                     prop_assert_eq!(candidate_got.as_ref(), Some(v));
                 }
-
                 let collect = |t: &BTree| -> Vec<(Vec<u8>, Vec<u8>)> {
                     let mut out = Vec::new();
                     let mut cur = t.cursor_first().expect("cursor_first() should succeed");
@@ -445,11 +437,9 @@ mod tests {
                 let baseline_contents = collect(&baseline);
                 let candidate_contents = collect(&candidate);
                 prop_assert_eq!(&baseline_contents, &candidate_contents);
-
                 let expected_contents: Vec<(Vec<u8>, Vec<u8>)> =
                     expected.into_iter().collect();
                 prop_assert_eq!(&candidate_contents, &expected_contents);
-
                 drop(baseline);
                 drop(candidate);
                 drop(_baseline_pager);
@@ -467,14 +457,12 @@ mod tests {
 
         let pager = Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
         let tree = BTree::new(pager);
-
         let keys = vec![50, 25, 75, 10, 30, 60, 80, 5, 15, 27, 35, 55, 65, 77, 90];
         for k in &keys {
             let key = format!("{:03}", k);
             tree.insert(key.as_bytes(), key.as_bytes())
                 .expect("insert() should succeed");
         }
-
         let mut cursor = tree.cursor_first().expect("cursor_first() should succeed");
         let mut prev: Option<Vec<u8>> = None;
 
@@ -601,7 +589,6 @@ mod overflow_pipeline_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager);
-
             let snippet = "# heading\n- bullet line that says the same thing over and over\n";
             let mut value = Vec::with_capacity(44 * 1024);
             while value.len() < 44 * 1024 {
@@ -624,7 +611,6 @@ mod overflow_pipeline_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager.clone());
-
             let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
             let value: Vec<u8> = (0..5 * 1024 * 1024)
                 .map(|_| {
@@ -697,7 +683,6 @@ mod overflow_pipeline_tests {
 
             let res = tree.bulk_insert_sorted(&items);
             assert!(matches!(res, Err(BTreeError::ValueTooLarge(_))));
-
             for (k, v) in items.iter().filter(|(_, v)| v.len() <= MAX_VALUE_SIZE) {
                 assert_eq!(
                     tree.get(k).expect("get() should succeed").as_deref(),
@@ -719,7 +704,6 @@ mod overflow_pipeline_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager);
-
             for (i, size) in [
                 OVERFLOW_THRESHOLD + 1,
                 OVERFLOW_THRESHOLD * 2,
@@ -791,13 +775,10 @@ mod overflow_free_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager.clone());
-
             let v1 = incompressible(0xA11CE, 2 * 1024 * 1024);
             tree.insert(b"k", &v1).expect("insert() should succeed");
             let after_first = pager.page_count().expect("page_count() should succeed");
-
             assert!(tree.delete(b"k").expect("delete() should succeed"));
-
             let v2 = incompressible(0xB0B, 2 * 1024 * 1024);
             tree.insert(b"k", &v2).expect("insert() should succeed");
             let after_second = pager.page_count().expect("page_count() should succeed");
@@ -826,14 +807,12 @@ mod overflow_free_tests {
             let big = incompressible(0xDEAD, 2 * 1024 * 1024);
             tree.insert(b"k", &big).expect("insert() should succeed");
             let hwm = pager.page_count().expect("page_count() should succeed");
-
             let small = b"tiny".to_vec();
             tree.upsert(b"k", &small).expect("upsert() should succeed");
             assert_eq!(
                 tree.get(b"k").expect("get() should succeed").as_deref(),
                 Some(small.as_slice())
             );
-
             let big2 = incompressible(0xBEEF, 2 * 1024 * 1024);
             tree.insert(b"k2", &big2).expect("insert() should succeed");
             assert_eq!(
@@ -857,11 +836,9 @@ mod overflow_free_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager.clone());
-
             let big = incompressible(0xF00D, 3 * 1024 * 1024);
             tree.insert(b"k", &big).expect("insert() should succeed");
             let hwm_after_big = pager.page_count().expect("page_count() should succeed");
-
             let smaller = incompressible(0xCAFE, 1 * 1024 * 1024);
             tree.upsert(b"k", &smaller)
                 .expect("upsert() should succeed");
@@ -931,7 +908,6 @@ mod overflow_free_tests {
             let pager =
                 Arc::new(Pager::open_default(&path).expect("open_default() should succeed"));
             let tree = BTree::new(pager.clone());
-
             let big_a = incompressible(0x1111, 2 * 1024 * 1024);
             let big_b = incompressible(0x2222, 2 * 1024 * 1024);
             tree.insert(b"a", &big_a).expect("insert() should succeed");
@@ -952,7 +928,6 @@ mod overflow_free_tests {
                 tree.get(b"b").expect("get() should succeed").as_deref(),
                 Some(b"shrunk-b".as_slice())
             );
-
             let again_a = incompressible(0xAAAA, 2 * 1024 * 1024);
             let again_b = incompressible(0xBBBB, 2 * 1024 * 1024);
             tree.insert(b"c", &again_a)

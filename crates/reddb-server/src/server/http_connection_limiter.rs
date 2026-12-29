@@ -170,7 +170,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
     use std::thread;
-
     #[derive(Debug, Default)]
     struct FakeClock {
         nanos: AtomicU64,
@@ -292,11 +291,9 @@ mod tests {
             assert!(limiter.try_acquire().is_none());
             assert_eq!(limiter.rejected_since_last_observe(), expected);
         }
-
         let obs = limiter.observe();
         assert_eq!(obs.rejected, 4);
         assert_eq!(limiter.rejected_since_last_observe(), 0);
-
         assert!(limiter.try_acquire().is_none());
         assert_eq!(limiter.observe().rejected, 1);
         assert_eq!(limiter.observe().rejected, 0);
@@ -307,7 +304,6 @@ mod tests {
         let clock = Arc::new(FakeClock::default());
         let limiter = HttpConnectionLimiter::with_clock(1, clock.clone());
         let _held = limiter.try_acquire().expect("first slot");
-
         for _ in 0..10 {
             assert!(limiter.try_acquire().is_none());
         }
@@ -316,7 +312,6 @@ mod tests {
         assert_eq!(obs.rejected, 10);
         assert_eq!(obs.elapsed, Duration::from_secs(2));
         assert!((obs.rejections_per_sec - 5.0).abs() < 1e-9);
-
         for _ in 0..3 {
             assert!(limiter.try_acquire().is_none());
         }

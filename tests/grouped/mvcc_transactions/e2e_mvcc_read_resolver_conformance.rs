@@ -218,7 +218,6 @@ fn prepared_autocommit_read_matches_text_after_concurrent_commit() {
         &rt,
         "INSERT INTO mvcc_prepared_autocommit (id, status) VALUES (1, 'old')",
     );
-
     assert_eq!(prepared_text(&rt, sql, "status"), "old");
     assert_eq!(single_text(&rt, sql, "status"), "old");
 

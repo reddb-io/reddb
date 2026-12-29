@@ -14,7 +14,6 @@ fn p1_warm_plan_cache_update_select_delete_preserves_utf8_after_escaped_apostrop
          (1, 'init1'), (2, 'init2'), (3, 'init3'), (4, 'init4')",
     )
     .expect("seed rows");
-
     rt.execute_query("UPDATE labels SET name = 'd''água' WHERE id = 1")
         .expect("cold update");
     rt.execute_query("UPDATE labels SET name = 'd''água' WHERE id = 2")
@@ -38,7 +37,6 @@ fn p1_warm_plan_cache_update_select_delete_preserves_utf8_after_escaped_apostrop
         rows.result.records[2].get("name"),
         Some(&Value::text("São Paulo's café's ação 🚀"))
     );
-
     let sel_cold = rt
         .execute_query("SELECT id FROM labels WHERE name = 'd''água' ORDER BY id ASC")
         .expect("cold select");
@@ -53,7 +51,6 @@ fn p1_warm_plan_cache_update_select_delete_preserves_utf8_after_escaped_apostrop
         sel_warm.result.records[0].get("id"),
         Some(&Value::BigInt(3))
     );
-
     rt.execute_query("DELETE FROM labels WHERE name = 'São Paulo''s café''s ação 🚀'")
         .expect("cold delete");
     rt.execute_query("DELETE FROM labels WHERE name = 'd''água'")
@@ -81,7 +78,6 @@ fn p1_warm_plan_cache_negative_literals_preserve_sign_in_select_update_and_delet
          (6, 1, 'orig'), (7, 2, 'orig'), (8, 5, 'orig'), (9, 10, 'orig'), (10, 20, 'orig')",
     )
     .expect("seed ledger");
-
     let cold_between = rt
         .execute_query("SELECT val FROM ledger WHERE val BETWEEN -10 AND -1 ORDER BY val ASC")
         .expect("cold between");
@@ -100,7 +96,6 @@ fn p1_warm_plan_cache_negative_literals_preserve_sign_in_select_update_and_delet
         vec![-20, -10, -5],
         "warm plan-cache BETWEEN with negative bounds must preserve minus signs"
     );
-
     rt.execute_query("UPDATE ledger SET tag = 'neg1', val = -100 WHERE val = -1")
         .expect("cold neg update");
     rt.execute_query("UPDATE ledger SET tag = 'neg2', val = -200 WHERE val = -2")
@@ -125,7 +120,6 @@ fn p1_warm_plan_cache_negative_literals_preserve_sign_in_select_update_and_delet
         neg2.result.records[0].get("tag"),
         Some(&Value::text("neg2"))
     );
-
     rt.execute_query("DELETE FROM ledger WHERE val = -10")
         .expect("cold neg delete");
     rt.execute_query("DELETE FROM ledger WHERE val = -20")
@@ -163,7 +157,6 @@ fn p1_document_create_unique_index_rejects_duplicates_and_populates_lookup() {
         r#"INSERT INTO docs DOCUMENT VALUES ({"name":"bob","score":30,"service":{"tier":"silver"}})"#,
     )
     .expect("insert doc 2 with duplicate score");
-
     let err = rt
         .execute_query("CREATE UNIQUE INDEX idx_score_mem ON docs (score)")
         .expect_err("CREATE UNIQUE INDEX must reject duplicate document body field in memory");
@@ -171,7 +164,6 @@ fn p1_document_create_unique_index_rejects_duplicates_and_populates_lookup() {
         err.to_string().contains("share the same"),
         "unexpected error: {err}"
     );
-
     rt.checkpoint().expect("checkpoint docs");
     let err_disk = rt
         .execute_query("CREATE UNIQUE INDEX idx_score_disk ON docs (score)")
@@ -182,7 +174,6 @@ fn p1_document_create_unique_index_rejects_duplicates_and_populates_lookup() {
         err_disk.to_string().contains("share the same"),
         "unexpected disk error: {err_disk}"
     );
-
     rt.execute_query("DELETE FROM docs WHERE name = 'bob'")
         .expect("delete duplicate doc");
     rt.execute_query(
@@ -233,7 +224,6 @@ fn p1_vacuum_full_deterministic_no_bloat_on_fresh_serverless_and_repeated_reopen
         .expect("create orders");
         rt.execute_query("CREATE TABLE keep (id BIGINT PRIMARY KEY, note TEXT)")
             .expect("create keep");
-
         for base in (0..4_000).step_by(200) {
             let tuples = (base..base + 200)
                 .map(|i| {
@@ -255,19 +245,16 @@ fn p1_vacuum_full_deterministic_no_bloat_on_fresh_serverless_and_repeated_reopen
             .join(",");
         rt.execute_query(&format!("INSERT INTO keep (id, note) VALUES {keep_tuples}"))
             .expect("seed keep");
-
         rt.execute_query("DELETE FROM orders WHERE id >= 800")
             .expect("delete 80%");
         rt.execute_query("VACUUM FULL")
             .expect("first VACUUM FULL on fresh serverless store");
         first_vac_size = std::fs::metadata(&db_path).expect("stat vac1").len();
-
         assert!(
             first_vac_size <= 2_500_000,
             "fresh serverless VACUUM FULL bloated file to {first_vac_size} bytes (interior-hole trap)"
         );
     }
-
     let mut steady_size: Option<u64> = None;
     for round in 1..=5 {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("cold reopen");
@@ -406,7 +393,6 @@ fn wave3_not_in_and_paginated_range_tie_breaker_match_unindexed_oracle() {
     .expect("create events");
     rt.execute_query("CREATE INDEX idx_tc ON events (tenant_id, created_at) USING BTREE")
         .expect("create composite btree");
-
     for i in 1..=40i64 {
         let ts = 1_000 + (i / 5);
         rt.execute_query(&format!(
@@ -414,13 +400,11 @@ fn wave3_not_in_and_paginated_range_tie_breaker_match_unindexed_oracle() {
         ))
         .expect("insert event");
     }
-
     let not_in = rt
         .execute_query("SELECT id FROM events WHERE id NOT IN (1, 2, 3) ORDER BY id ASC")
         .expect("NOT IN query");
     assert_eq!(not_in.result.records.len(), 37);
     assert_eq!(not_in.result.records[0].get("id"), Some(&Value::BigInt(4)));
-
     let page = rt
         .execute_query(
             "SELECT id, created_at FROM events \
@@ -514,7 +498,6 @@ fn wave4_bigint_pk_point_update_preserves_unique_key_enforcement_and_reopen() {
             ))
             .expect("point update bigint pk");
         }
-
         let dup = rt.execute_query(
             "INSERT INTO accounts (id, balance, owner) VALUES (1001, 999, 'mallory')",
         );
@@ -531,7 +514,6 @@ fn wave4_bigint_pk_point_update_preserves_unique_key_enforcement_and_reopen() {
             Some(&Value::BigInt(600))
         );
     }
-
     let reopened = RedDBRuntime::with_options(opts).expect("cold reopen from V4 WAL");
     let cur = reopened
         .execute_query("SELECT balance FROM accounts WHERE id = 1001")
@@ -546,7 +528,6 @@ fn wave4_bigint_pk_point_update_preserves_unique_key_enforcement_and_reopen() {
 #[test]
 fn wave4_create_index_over_columnar_rows_and_cdc_buffer_capacity_config() {
     let dir = tempfile::tempdir().expect("tempdir");
-
     let srv_rt = RedDBRuntime::with_options(
         RedDBOptions::persistent(dir.path().join("cdc_srv.rdb"))
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
@@ -559,7 +540,6 @@ fn wave4_create_index_over_columnar_rows_and_cdc_buffer_capacity_config() {
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_cdc_buffer_capacity(64))
             .expect("custom cdc rt");
     assert_eq!(custom_rt.cdc_buffer_capacity(), 64);
-
     custom_rt
         .execute_query("CREATE TABLE items (id BIGINT PRIMARY KEY, sku TEXT, qty BIGINT)")
         .expect("create items");
@@ -604,7 +584,6 @@ fn protocol_bigint_mixed_graph_collection_and_pg_ddl_parity() {
     assert!(big.as_float().is_some());
 
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt");
-
     rt.execute_query("CREATE TABLE team_mix (id BIGINT PRIMARY KEY, label TEXT)")
         .expect("create table");
     rt.execute_query("INSERT INTO team_mix (id, label) VALUES (1, 'row1')")
@@ -654,7 +633,6 @@ fn protocol_bigint_mixed_graph_collection_and_pg_ddl_parity() {
         team_mix_kinds(&by_rcollection.result.records),
         "FROM ANY WHERE collection = ... must match FROM ANY WHERE rcollection = ... for team_mix"
     );
-
     rt.execute_query(
         "CREATE TABLE laravel_items (\
             id BIGSERIAL PRIMARY KEY, \
@@ -701,7 +679,6 @@ fn parameterized_between_and_in_preserve_sql_3vl_and_indexed_parity() {
         )
         .expect("param BETWEEN");
     assert_eq!(param_between.result.records.len(), 4);
-
     let null_between = rt
         .execute_query_with_params(
             "SELECT id FROM metrics WHERE bucket BETWEEN $1 AND $2",
@@ -757,7 +734,6 @@ fn serverless_leader_in_thread_insert_durability_survives_cold_reopen() {
             .expect("single-row serverless update");
         }
     }
-
     let reopened = RedDBRuntime::with_options(opts).expect("reopen from V4 WAL");
     let count = reopened
         .execute_query("SELECT COUNT(*) AS n FROM events")
@@ -870,7 +846,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             .expect("hash index");
         rt.execute_query("CREATE INDEX idx_orders_amount ON orders (amount) USING BTREE")
             .expect("btree index");
-
         rt.execute_query(
             "CREATE TABLE checked_items (\
                 id BIGINT PRIMARY KEY, \
@@ -901,7 +876,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             .expect("connect pgwire");
         pg_write_startup(&mut stream).await;
         pg_read_until_ready(&mut stream).await;
-
         pg_send_query_raw(
             &mut stream,
             "COPY orders (id, org_id, amount, active, note) FROM STDIN WITH (FORMAT text)",
@@ -933,7 +907,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             "expected COPY 500, got {:?}",
             frames.iter().map(|(t, b)| (*t as char, String::from_utf8_lossy(b).into_owned())).collect::<Vec<_>>()
         );
-
         let orders_mgr = rt
             .db()
             .store()
@@ -951,7 +924,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             true
         });
         assert_eq!(checked_columnar, 500);
-
         pg_send_query_raw(
             &mut stream,
             "COPY orders (id, org_id, amount, active, note) FROM STDIN WITH (FORMAT csv, HEADER true)",
@@ -976,7 +948,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
                 .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 200\0"),
             "expected COPY 200"
         );
-
         pg_send_query_raw(
             &mut stream,
             "COPY orders (id, org_id, amount, active, note) FROM STDIN WITH (FORMAT text)",
@@ -996,7 +967,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             frames.iter().any(|(t, _)| *t == b'E'),
             "intra-batch duplicate PK must return ErrorResponse"
         );
-
         pg_send_query_raw(
             &mut stream,
             "COPY orders (id, org_id, amount, active, note) FROM STDIN WITH (FORMAT text)",
@@ -1016,7 +986,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             frames.iter().any(|(t, _)| *t == b'E'),
             "duplicate against existing PK must return ErrorResponse"
         );
-
         pg_send_query_raw(
             &mut stream,
             "COPY orders (id, org_id, amount, active, note) FROM STDIN WITH (FORMAT text)",
@@ -1031,7 +1000,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             frames.iter().any(|(t, _)| *t == b'E'),
             "CopyFail must return ErrorResponse"
         );
-
         pg_send_query_raw(
             &mut stream,
             "COPY checked_items (id, qty) FROM STDIN WITH (FORMAT text)",
@@ -1048,7 +1016,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
                 .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 2\0"),
             "fallback COPY with DEFAULT+CHECK must succeed"
         );
-
         pg_send_query_raw(
             &mut stream,
             "COPY checked_items (id, qty) FROM STDIN WITH (FORMAT text)",
@@ -1063,7 +1030,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
             frames.iter().any(|(t, _)| *t == b'E'),
             "CHECK constraint violation in COPY must fail"
         );
-
         let count = rt
             .execute_query("SELECT COUNT(*) AS n FROM orders")
             .expect("count orders");
@@ -1109,7 +1075,6 @@ fn wave5a_columnar_copy_text_csv_constraints_rollback_and_cold_reopen() {
         drop(rt);
     });
     drop(tokio_rt);
-
     let reopened = RedDBRuntime::with_options(opts).expect("cold reopen after COPY");
     let count = reopened
         .execute_query("SELECT COUNT(*) AS n FROM orders")
@@ -1173,7 +1138,6 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
                 }
                 rt.execute_query(&sql).expect("seed chunk");
             }
-
             let before_cnt = rt
                 .execute_query("SELECT COUNT(*) AS n FROM logs")
                 .expect("warm count");
@@ -1183,12 +1147,10 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
             );
             rt.flush().expect("checkpoint full file");
             let size_before = std::fs::metadata(&db_path).expect("meta before").len();
-
             let del = rt
                 .execute_query("DELETE FROM logs WHERE id <= 2000")
                 .expect("bulk delete 2000 rows");
             assert_eq!(del.affected_rows, 2000, "{label}: expected 2000 deleted");
-
             let after_cnt = rt
                 .execute_query("SELECT COUNT(*) AS n FROM logs")
                 .expect("count after delete");
@@ -1197,7 +1159,6 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
                 Some(&Value::Integer(500)),
                 "{label}: stale count after bulk delete"
             );
-
             assert!(
                 rt.execute_query("SELECT id FROM logs WHERE id = 42")
                     .expect("pk deleted")
@@ -1222,7 +1183,6 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
                     .is_empty(),
                 "{label}: phantom BTREE hit"
             );
-
             assert_eq!(
                 rt.execute_query("SELECT id FROM logs WHERE id = 2001")
                     .expect("pk live")
@@ -1247,7 +1207,6 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
                     .len(),
                 10
             );
-
             rt.execute_query("VACUUM FULL").expect("vacuum full");
             let size_after = std::fs::metadata(&db_path).expect("meta after").len();
             assert!(
@@ -1255,7 +1214,6 @@ fn wave5a_bulk_delete_in_place_xmax_batched_indexes_and_vacuum_full_shrink() {
                 "{label}: expected VACUUM FULL shrink ({size_after} < {size_before})"
             );
         }
-
         let reopened = RedDBRuntime::with_options(opts).expect("reopen after vacuum");
         let cnt = reopened
             .execute_query("SELECT COUNT(*) AS n FROM logs")
@@ -1279,7 +1237,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
     use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
-
     let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt"));
     rt.execute_query(
         "CREATE TABLE kv_items (id BIGINT PRIMARY KEY, delta BIGINT, ratio DOUBLE PRECISION, label TEXT)",
@@ -1313,7 +1270,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
         Some(&Value::text("O'Brien — café 🚀"))
     );
     assert_eq!(rows.result.records[2].get("label"), Some(&Value::Null));
-
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1341,13 +1297,11 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
             .expect("connect pgwire");
         pg_write_startup(&mut stream).await;
         pg_read_until_ready(&mut stream).await;
-
         let mut parse_body = Vec::new();
         parse_body.extend_from_slice(b"upd3\0");
         parse_body.extend_from_slice(b"UPDATE kv_items SET delta = $1, label = $2 WHERE id = $3\0");
         parse_body.extend_from_slice(&0u16.to_be_bytes());
         pg_write_frame(&mut stream, b'P', &parse_body).await;
-
         let mut bind_body = Vec::new();
         bind_body.push(0);
         bind_body.extend_from_slice(b"upd3\0");
@@ -1359,7 +1313,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
         }
         bind_body.extend_from_slice(&0u16.to_be_bytes());
         pg_write_frame(&mut stream, b'B', &bind_body).await;
-
         let mut exec_body = Vec::new();
         exec_body.push(0);
         exec_body.extend_from_slice(&0u32.to_be_bytes());
@@ -1392,7 +1345,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
         updated.result.records[0].get("label"),
         Some(&Value::text("pgwire-3p"))
     );
-
     let lm = Arc::new(LockManager::with_defaults());
     let fast1 = lm.try_acquire_fast_intent(2).expect("fast intent #1");
     let fast2 = lm.try_acquire_fast_intent(2).expect("fast intent #2");
@@ -1422,7 +1374,6 @@ fn wave5a_single_row_insert_plan_cache_pgwire_3param_update_and_drop_table_lock_
     assert_eq!(lm.stats().active_locks, active_before);
     assert_eq!(lm.stats().requests, 7);
     assert_eq!(lm.stats().granted, 7);
-
     for round in 0..8 {
         let tbl = format!("drop_race_{round}");
         rt.execute_query(&format!(
@@ -1482,7 +1433,6 @@ fn wave5b_compact_layouts_logical_id_and_short_text_interning() {
         "UnifiedRecord size regressed: {} B",
         std::mem::size_of::<UnifiedRecord>()
     );
-
     let mut ent = UnifiedEntity::table_row(EntityId::new(1050), "t", 1, vec![Value::Integer(1)]);
     assert!(!ent.has_explicit_logical_id());
     assert_eq!(ent.logical_id(), EntityId::new(1050));
@@ -1495,7 +1445,6 @@ fn wave5b_compact_layouts_logical_id_and_short_text_interning() {
     ent.set_logical_id(EntityId::new(0));
     assert!(ent.has_explicit_logical_id());
     assert_eq!(ent.logical_id(), EntityId::new(0));
-
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("wave5b_boxed.rdb");
     {
@@ -1588,7 +1537,6 @@ fn wave5b_compact_layouts_logical_id_and_short_text_interning() {
         assert_eq!(store.get_collection("q_col").unwrap().count(), 1);
         assert_eq!(store.get_collection("r_col").unwrap().count(), 1);
     }
-
     let (Value::Text(a), Value::Text(b)) = (Value::text("active"), Value::text_str("active"))
     else {
         panic!("expected text");
@@ -1618,7 +1566,6 @@ fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
          )",
     )
     .expect("create items");
-
     let mut vals = Vec::new();
     for i in 1..=600i64 {
         let org_id = (i % 10) + 1;
@@ -1635,12 +1582,10 @@ fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
         vals.join(", ")
     ))
     .expect("bulk insert 600");
-
     rt.execute_query("CREATE INDEX idx_items_org_score ON items (org_id, score) USING BTREE")
         .expect("streaming composite btree");
     rt.execute_query("CREATE INDEX idx_items_org_hash ON items (org_id) USING HASH")
         .expect("streaming hash");
-
     assert!(
         rt.execute_query("INSERT INTO items (id, org_id, score, code) VALUES (1, 1, 1.0, 'NEW')")
             .is_err(),
@@ -1667,7 +1612,6 @@ fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
     );
     rt.execute_query("UPDATE items SET score = 999.5 WHERE id = 1")
         .expect("update own score");
-
     let page = rt
         .execute_query(
             "SELECT id, score FROM items \
@@ -1691,7 +1635,6 @@ fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
         })
         .collect();
     assert!(scores.windows(2).all(|w| w[0] >= w[1]));
-
     let hash_rows = rt
         .execute_query("SELECT COUNT(*) AS c FROM items WHERE org_id = 2")
         .expect("hash lookup org_id=2");
@@ -1699,7 +1642,6 @@ fn wave5b_unique_index_dedup_fixed8_hash_and_scalar_composite_btree() {
         hash_rows.result.records[0].get("c"),
         Some(&Value::Integer(60))
     );
-
     rt.execute_query("CREATE TABLE tags (slug TEXT PRIMARY KEY, label TEXT)")
         .expect("create tags");
     rt.execute_query(
@@ -1734,7 +1676,6 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
             .with_auto_checkpoint(0),
     )
     .expect("open serverless");
-
     rt.execute_query(
         "CREATE TABLE events (id BIGINT PRIMARY KEY, org_id BIGINT, score DOUBLE PRECISION)",
     )
@@ -1750,7 +1691,6 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
         vals.join(", ")
     ))
     .expect("bulk insert 1000");
-
     for i in 1001..=1025i64 {
         rt.execute_query(&format!(
             "INSERT INTO events (id, org_id, score) VALUES ({i}, 1, 5000.0)"
@@ -1759,7 +1699,6 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
     }
     rt.execute_query("UPDATE events SET score = 9999.0 WHERE id = 10")
         .expect("single update");
-
     let mgr = rt
         .db()
         .store()
@@ -1767,7 +1706,6 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
         .expect("events mgr");
     assert!(mgr.get_by_kind("table").len() >= 1025);
     assert!(mgr.get_by_kind("graph_node").is_empty());
-
     rt.execute_query("DELETE FROM events WHERE id > 200")
         .expect("delete > 200");
     rt.execute_query("VACUUM FULL events")
@@ -1789,7 +1727,6 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
         check_updated.result.records[0].get("score"),
         Some(&Value::Float(9999.0))
     );
-
     let node = UnifiedEntity::graph_node(
         EntityId::new(0),
         "events",
@@ -1802,7 +1739,6 @@ fn wave5b_growing_segment_homogeneous_kind_vacuum_compact_and_cdc_overflow() {
         .expect("insert node into events");
     assert_eq!(mgr.get_by_kind("table").len(), 200);
     assert_eq!(mgr.get_by_kind("graph_node").len(), 1);
-
     let cdc = CdcBuffer::new(1024);
     for i in 0..300usize {
         cdc.emit(
@@ -1877,7 +1813,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
         .expect("create items");
         rt.execute_query("CREATE INDEX idx_items_org_score ON items (org_id, score)")
             .expect("create composite btree");
-
         let tokio_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1905,7 +1840,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
                 .expect("connect pgwire");
             pg_write_startup(&mut stream).await;
             pg_read_until_ready(&mut stream).await;
-
             pg_send_query_raw(
                 &mut stream,
                 "COPY items (id, org_id, status, score, note) FROM STDIN WITH (FORMAT text)",
@@ -1934,7 +1868,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
                     .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 10000\0"),
                 "expected COPY 10000 TEXT"
             );
-
             pg_send_query_raw(&mut stream, "DROP TABLE items").await;
             pg_read_until_ready(&mut stream).await;
             pg_send_query_raw(
@@ -1949,7 +1882,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
             )
             .await;
             pg_read_until_ready(&mut stream).await;
-
             pg_send_query_raw(
                 &mut stream,
                 "COPY items (id, org_id, status, score, note) FROM STDIN WITH (FORMAT csv, HEADER true)",
@@ -1993,7 +1925,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
             escaped.result.records[0].get("note"),
             Some(&Value::text("escaped \"quote\", comma"))
         );
-
         rt.execute_query("DELETE FROM items WHERE id > 1000")
             .expect("bulk delete 9000 rows");
         let after_del = rt
@@ -2011,7 +1942,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
             Some(&Value::Integer(40))
         );
     }
-
     let size_before_vacuum = std::fs::metadata(&db_path).expect("meta before vac").len();
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("reopen before vacuum");
@@ -2029,7 +1959,6 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
         rt.execute_query("VACUUM FULL")
             .expect("vacuum full embedded");
     }
-
     let size_after_vacuum = std::fs::metadata(&db_path).expect("meta after vac").len();
     assert!(
         size_after_vacuum < size_before_vacuum,
@@ -2047,7 +1976,6 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
     use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
-
     let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory rt"));
     rt.execute_query(
         "CREATE TABLE ledger (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)",
@@ -2064,7 +1992,6 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
         vals.join(", ")
     ))
     .expect("seed 500");
-
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -2092,7 +2019,6 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
             .expect("connect pgwire");
         pg_write_startup(&mut stream).await;
         pg_read_until_ready(&mut stream).await;
-
         pg_send_query_raw(
             &mut stream,
             "COPY ledger (id, org_id, score) FROM STDIN WITH (FORMAT text)",
@@ -2113,7 +2039,6 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
                 .any(|(t, b)| *t == b'C' && b.as_slice() == b"COPY 500\0"),
             "non-empty disjoint COPY must succeed"
         );
-
         pg_send_query_raw(
             &mut stream,
             "COPY ledger (id, org_id, score) FROM STDIN WITH (FORMAT text)",
@@ -2128,7 +2053,6 @@ fn wave6_copy_non_empty_unique_and_composite_btree_checks() {
             frames.iter().any(|(t, _)| *t == b'E'),
             "existing PK collision in non-empty COPY must fail"
         );
-
         pg_send_query_raw(
             &mut stream,
             "COPY ledger (id, org_id, score) FROM STDIN WITH (FORMAT text)",
@@ -2203,7 +2127,6 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
             rt.execute_query(&sql).expect("seed chunk");
         }
         rt.flush().expect("checkpoint seeded paged file");
-
         let tokio_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -2263,7 +2186,6 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
                 !del_done.load(std::sync::atomic::Ordering::Acquire),
                 "bulk DELETE must wait for active SELECT * FOR UPDATE reservation"
             );
-
             pg_send_query_raw(&mut stream, "ROLLBACK").await;
             pg_read_until_ready(&mut stream).await;
             let _ = stream.shutdown().await;
@@ -2275,7 +2197,6 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
         });
         drop(tokio_rt);
     }
-
     let size_before = std::fs::metadata(&db_path).expect("meta before").len();
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("reopen before vac");
@@ -2283,14 +2204,12 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
             .execute_query("SELECT COUNT(*) AS n FROM events")
             .expect("count after reopen");
         assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(500)));
-
         rt.execute_query("VACUUM FULL").expect("vacuum full #1");
         let size_after_1 = std::fs::metadata(&db_path).expect("meta after #1").len();
         assert!(
             size_after_1 < size_before,
             "paged VACUUM FULL #1 must shrink file: before={size_before}, after={size_after_1}"
         );
-
         rt.execute_query("VACUUM FULL").expect("vacuum full #2");
         let size_after_2 = std::fs::metadata(&db_path).expect("meta after #2").len();
         assert_eq!(
@@ -2316,7 +2235,6 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
                 "stats_catalog must not persist self-referential or blob_l2 stats rows"
             );
         }
-
         let pad2 = "Q".repeat(200);
         for chunk in 0..4i64 {
             let mut sql = String::from("INSERT INTO events (id, org_id, score, payload) VALUES ");
@@ -2341,7 +2259,6 @@ fn wave6_paged_bulk_delete_for_update_exclusion_and_noop_vacuum_full() {
             "VACUUM FULL #3 after new writes must still shrink: rebloated={size_rebloated}, after={size_after_3}"
         );
     }
-
     let reopened = RedDBRuntime::with_options(opts).expect("reopen after vac #2");
     let cnt = reopened
         .execute_query("SELECT COUNT(*) AS n FROM events")
@@ -2403,7 +2320,6 @@ fn wave6_context_index_fast_gate_and_blob_l2_synopsis() {
             Some(b"payload-2".to_vec())
         );
     }
-
     let reopened = RedDBRuntime::with_options(opts).expect("reopen");
     let cache = BlobCache::open_with_internal_l2(BlobCacheConfig::default(), reopened.db().store())
         .expect("reopen internal l2");
@@ -2444,18 +2360,14 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
         rt.flush()
             .expect("checkpoint to paged btree + paged hash index");
     }
-
     let rt = Arc::new(RedDBRuntime::with_options(opts).expect("reopen paged bounded"));
-
     let dup_single = rt.execute_query("INSERT INTO accounts (id, name) VALUES (42, 'dup')");
     assert!(
         dup_single.is_err(),
         "single-row INSERT must reject duplicate against paged unique index"
     );
-
     rt.execute_query("INSERT INTO accounts (id, name) VALUES (301, 'fresh')")
         .expect("fresh single-row INSERT must succeed");
-
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -2483,7 +2395,6 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
             .expect("connect pgwire");
         pg_write_startup(&mut stream).await;
         pg_read_until_ready(&mut stream).await;
-
         pg_send_query_raw(
             &mut stream,
             "COPY accounts (id, name) FROM STDIN WITH (FORMAT text)",
@@ -2498,7 +2409,6 @@ fn wave6_paged_unique_index_catches_duplicates_in_single_row_and_copy() {
             frames.iter().any(|(t, _)| *t == b'E'),
             "COPY must reject duplicate against paged unique index"
         );
-
         pg_send_query_raw(
             &mut stream,
             "COPY accounts (id, name) FROM STDIN WITH (FORMAT text)",

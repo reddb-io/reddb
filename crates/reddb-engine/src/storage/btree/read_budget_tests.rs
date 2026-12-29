@@ -507,7 +507,6 @@ fn sorted_batches_leave_what_single_key_operations_leave() {
         let fresh: Vec<_> = fresh.into_iter().collect();
         tree.change_sorted(&[], &fresh).expect("sorted insert");
         model.extend(fresh);
-
         let mut mixed = std::collections::BTreeMap::new();
         for _ in 0..700 {
             mixed.insert(key(next()), vec![(next() % 251) as u8; 150]);
@@ -1129,7 +1128,6 @@ fn keyless_interior_borrows_an_edge_child_and_splits_the_full_parent() {
     let depth = tree_depth(&pages, &tree);
     delete_and_verify(&pages, &tree, all.clone(), &sized_key(target, 1, 100));
     assert_eq!(tree_depth(&pages, &tree), depth + 1, "the full root split");
-
     let mut remaining = all;
     remaining.retain(|key| key.as_slice() != sized_key(target, 1, 100).as_slice());
     delete_and_verify(&pages, &tree, remaining.clone(), &root_separator(target));
@@ -1940,13 +1938,11 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
         (KEYS as usize) * 2,
         "2-level ordinary BTree::get must fetch exactly 2 pages per lookup (no duplicate leaf fetch)"
     );
-
     pages.reads.store(0, AtomicOrdering::Relaxed);
     for absent in [1u64, 513, KEYS * 2 + 1, u64::MAX] {
         assert_eq!(tree.get(&absent.to_be_bytes()).expect("absent"), None);
     }
     assert_eq!(pages.reads.load(AtomicOrdering::Relaxed), 8);
-
     let small_budget = tree.get_with_budget(&0u64.to_be_bytes(), 16);
     assert!(matches!(
         small_budget,
@@ -1955,7 +1951,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
             ..
         })
     ));
-
     pages.reads.store(0, AtomicOrdering::Relaxed);
     let _cursor = tree.cursor_seek(&500u64.to_be_bytes()).expect("seek");
     assert_eq!(
@@ -1963,7 +1958,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
         2,
         "2-level cursor_seek must fetch root + leaf once"
     );
-
     pages.reads.store(0, AtomicOrdering::Relaxed);
     {
         let mut probe = tree.sorted_probe();
@@ -1979,7 +1973,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
         2,
         "2-level SortedProbe::get must fetch root + leaf once"
     );
-
     let v_pages = Arc::new(PublishingPages::default());
     let writer_tree = BTree::new_verified(Arc::clone(&v_pages)).expect("verified tree");
     writer_tree
@@ -1992,7 +1985,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
     let verified =
         BTree::with_verified_root(Arc::clone(&v_pages), v_root, v_proof).expect("open verified");
     assert_eq!(tree_depth(&v_pages, &verified), 2);
-
     for k in 0..KEYS {
         assert_eq!(
             verified.get(&(k * 2).to_be_bytes()).expect("warm"),
@@ -2012,7 +2004,6 @@ fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
         (KEYS as usize) * 2,
         "2-level verified BTree::get must verify and read each leaf once (2 reads/lookup)"
     );
-
     {
         let mut guard = v_pages.pages.lock().expect("lock pages");
         let root_page = guard.get_mut(&v_root).expect("root exists");
@@ -2045,7 +2036,6 @@ fn b35a_last_key_and_sorted_probe_has_prefix() {
     let pages = Arc::new(PublishingPages::default());
     let tree = BTree::new(Arc::clone(&pages));
     assert_eq!(tree.last_key().expect("empty last_key"), None);
-
     let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for i in 1u64..=800 {
         let mut key = vec![0u8; 40];
@@ -2059,13 +2049,11 @@ fn b35a_last_key_and_sorted_probe_has_prefix() {
         tree.last_key().expect("multi-level last_key"),
         Some(entries.last().unwrap().0.clone())
     );
-
     assert!(tree.delete(&entries.last().unwrap().0).expect("delete max"));
     assert_eq!(
         tree.last_key().expect("after delete last_key"),
         Some(entries[entries.len() - 2].0.clone())
     );
-
     let mut probe = tree.sorted_probe();
     for i in 1u64..=800 {
         let mut absent = [0u8; 32];
@@ -2151,14 +2139,12 @@ fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
         .expect("proof root");
     let verified =
         BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect("open verified");
-
     for k in 0..KEYS {
         assert_eq!(
             verified.get(&(k * 2).to_be_bytes()).expect("warm get"),
             Some(payload.clone())
         );
     }
-
     let stats_before = pager.cache_stats();
     let borrowed_before = borrowed_page_stats_snapshot();
     for k in 0..512u64 {
@@ -2185,7 +2171,6 @@ fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
         0,
         "cursor_seek + single-leaf next must perform 0 owned 16 KiB Page::clone hits on warm cache"
     );
-
     for k in 0..512u64 {
         let key = (k * 4).to_be_bytes();
         let mut cursor = verified.cursor_seek(&key).expect("cursor_seek cross");
@@ -2256,7 +2241,6 @@ fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
         usize::MAX,
         ROWS,
     );
-
     for id in 1..=ROWS {
         let entity = manager
             .try_get(EntityId::new(id), usize::MAX)

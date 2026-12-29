@@ -107,11 +107,9 @@ fn multiple_readers_can_attach_concurrently() {
 fn crash_of_prior_owner_is_detected_and_state_cleaned() {
     let _g = crate::config_tier_shared::tier_state_lock();
     let data = support::temp_db_file("shm-crash");
-
     let mut handle = provision_shm(&data).expect("seed shm");
     handle.attach_reader().expect("seed reader count");
     drop(handle);
-
     let shm_path = shm_path_for(&data);
     let mut bytes = std::fs::read(&shm_path).expect("read seed");
     let dead_pid: u32 = i32::MAX as u32;
@@ -123,14 +121,12 @@ fn crash_of_prior_owner_is_detected_and_state_cleaned() {
     }
     bytes[56..64].copy_from_slice(&acc.to_le_bytes());
     std::fs::write(&shm_path, &bytes).expect("rewrite header");
-
     let pre = read_shm_header(&data)
         .expect("read forged")
         .expect("header present");
     assert_eq!(pre.owner_pid, dead_pid);
     assert!(pre.reader_count >= 1);
     let prior_gen = pre.generation;
-
     let recovered = provision_shm(&data).expect("recover from crash");
     assert_eq!(
         recovered.state,
@@ -153,7 +149,6 @@ fn crash_of_prior_owner_is_detected_and_state_cleaned() {
 fn corrupt_header_is_healed_in_place() {
     let _g = crate::config_tier_shared::tier_state_lock();
     let data = support::temp_db_file("shm-corrupt");
-
     let shm_path = shm_path_for(&data);
     std::fs::write(&shm_path, b"not-a-valid-shm-header").expect("plant corrupt");
 

@@ -1071,7 +1071,6 @@ mod tests {
     fn validate_topology_enforces_global_strict_witness_drain_and_home_rules() {
         let mut draining = member("zz-drain", 5005, "region=eu-west,zone=eu-b,host=h5", false);
         draining.is_draining = true;
-
         let members = [
             member(
                 "aa-1",
@@ -1127,7 +1126,6 @@ mod tests {
             plan.replica_regions_covered,
             regions(&["us-east", "eu-west"])
         );
-
         let witness_owner =
             resolve_effective_policy(&layer(Some(&["ap-south"]), None, None, Some(1)), None, None)
                 .expect("invariant: policy resolves");
@@ -1152,7 +1150,6 @@ mod tests {
                 available_regions: regions(&["us-east"]),
             })
         );
-
         let mut pref = layer(
             Some(&["ap-south", "eu-west"]),
             Some(&["ap-south", "eu-west"]),
@@ -1258,7 +1255,6 @@ mod tests {
                 .as_deref(),
             Some("eu-west")
         );
-
         for node in &mut members {
             if node.failure_domains.region() == Some("eu-west") {
                 node.is_active = false;

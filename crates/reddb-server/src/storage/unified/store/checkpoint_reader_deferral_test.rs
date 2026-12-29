@@ -518,7 +518,6 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
     assert_eq!(stats.deferred_collections, 1);
     assert!(stats.retained_wal_bytes > 0, "{stats:?}");
     assert_eq!(state(&runtime), expected(inserted_during));
-
     deadline.step("release the scan");
     scan.release();
     runtime
@@ -692,7 +691,6 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
         "the kept WAL shrank while deferred: {wal_bytes:?}"
     );
     assert_eq!(state(&runtime), expected(inserted));
-
     set_reader_deferral_wal_bytes_max_for_test(*wal_bytes.last().unwrap());
     set_checkpoint_hook(move || scan.release());
     deadline.step("checkpoint at the WAL bound");
@@ -1284,7 +1282,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         };
         assert_eq!(deferred, expected, "{context}");
     };
-
     deadline.step("setup");
     scenario.create("ratings");
     scenario.insert("ratings", 0..ROWS as i64, |id| id % 7);
@@ -1299,7 +1296,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.sql("CREATE INDEX copied_score ON copied (score)");
     scenario.sql("CREATE TABLE concurrent (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
     checkpoint(&scenario, "baseline", false);
-
     deadline.step("changes before the first deferral");
     scenario.add_score("ratings", 0..UPDATED as i64, 100);
     scenario.delete("ratings", 1_000..1_100);
@@ -1325,7 +1321,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
         scan.release();
     }
     stop_after(&scenario, "after-first-deferral");
-
     deadline.step("between the deferrals");
     {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -1363,7 +1358,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.create("late");
     scenario.insert("late", 0..300, |id| id % 4);
     scenario.sql("CREATE INDEX late_score ON late (score)");
-
     deadline.step("hold scans of ratings and side");
     let scans = scans_held.then(|| {
         (
@@ -1385,7 +1379,6 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     }
     expect_deferred(deferred, &["copied", "ratings", "side"], "second deferral");
     stop_after(&scenario, "after-second-deferral");
-
     deadline.step("changes before the explicit checkpoint");
     scenario.add_score("ratings", 4_000..4_010, 3);
     scenario.delete("side", 0..10);

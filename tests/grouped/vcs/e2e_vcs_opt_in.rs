@@ -32,7 +32,6 @@ fn set_versioned_on_and_off() {
         vcs(&rt).list_versioned().unwrap(),
         vec!["users".to_string()]
     );
-
     vcs(&rt).set_versioned("users", false).unwrap();
     assert!(!vcs(&rt).is_versioned("users").unwrap());
     assert!(vcs(&rt).list_versioned().unwrap().is_empty());

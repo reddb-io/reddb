@@ -152,7 +152,6 @@ fn parse_create_ranking_inner(tokens: &[String]) -> RedDBResult<CreateRankingReq
         return Err(err("expected '(' before score column"));
     }
     let column = tokens.get(6).ok_or_else(|| err("missing score column"))?;
-
     let mut idx = 7;
     let mut descending = true;
     if let Some(dir) = tokens.get(idx) {
@@ -168,7 +167,6 @@ fn parse_create_ranking_inner(tokens: &[String]) -> RedDBResult<CreateRankingReq
         return Err(err("expected ')' after score column"));
     }
     idx += 1;
-
     let mut top_k = DEFAULT_TOP_K;
     if let Some(top) = tokens.get(idx) {
         if !eq(top, "TOP") {

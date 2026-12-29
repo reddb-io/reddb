@@ -77,7 +77,6 @@ fn multilingual_keys_values_and_binary_buffers_preserve_exact_units() {
         document.to_string_compact_limited(bytes).unwrap(),
         document.to_string_compact()
     );
-
     for order in [u16::to_le_bytes, u16::to_be_bytes] {
         let raw = text.encode_utf16().flat_map(order).collect::<Vec<_>>();
         assert_eq!(hexadecimal::decode(hexadecimal::encode(&raw)).unwrap(), raw);

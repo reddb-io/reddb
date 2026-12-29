@@ -154,7 +154,6 @@ impl RedDb for SlowMock {
     ) -> Result<Response<BatchInsertReply>, Status> {
         Ok(Response::new(BatchInsertReply { ok: true, count: 0 }))
     }
-
     stub_rpc!(health, Empty, HealthReply);
     stub_rpc!(submit_ask_side_effects, JsonPayloadRequest, PayloadReply);
     stub_rpc!(ready, Empty, HealthReply);
@@ -401,21 +400,18 @@ async fn drive_legacy_mutex(client: Arc<Mutex<RedDBClient>>) -> Duration {
 async fn pool_runs_queries_in_parallel_vs_legacy_mutex_baseline() {
     let (addr, shutdown) = spawn_slow_mock().await;
     let url = format!("http://{addr}");
-
     let pooled_client = Arc::new(
         GrpcClient::connect_with_pool_size(url.clone(), 4)
             .await
             .expect("connect pooled"),
     );
     let pooled_elapsed = drive_pooled(pooled_client).await;
-
     let legacy_client = Arc::new(Mutex::new(
         RedDBClient::connect(&url, None)
             .await
             .expect("connect legacy"),
     ));
     let legacy_elapsed = drive_legacy_mutex(legacy_client).await;
-
     let single_pool_client = Arc::new(
         GrpcClient::connect_with_pool_size(url, 1)
             .await
@@ -429,14 +425,12 @@ async fn pool_runs_queries_in_parallel_vs_legacy_mutex_baseline() {
     );
 
     let _ = shutdown.send(());
-
     assert!(
         pooled_elapsed < RTT * 5,
         "pooled run took {:?}; expected close to {:?}",
         pooled_elapsed,
         RTT
     );
-
     let serial_floor = RTT * (N as u32) * 4 / 5;
     assert!(
         legacy_elapsed >= serial_floor,
@@ -444,14 +438,12 @@ async fn pool_runs_queries_in_parallel_vs_legacy_mutex_baseline() {
         legacy_elapsed,
         serial_floor
     );
-
     assert!(
         pooled_elapsed * 2 < legacy_elapsed,
         "pool_size=4 ({:?}) should be << legacy mutex ({:?})",
         pooled_elapsed,
         legacy_elapsed
     );
-
     let _ = single_pool_elapsed;
 }
 
@@ -584,7 +576,6 @@ async fn query_options_route_each_read_consistency_level_with_lagging_replica() 
         "fresh",
         "bounded-staleness reads must skip replicas outside the lag bound"
     );
-
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..8 {
         let local = client

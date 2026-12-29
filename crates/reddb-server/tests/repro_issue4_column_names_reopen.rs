@@ -27,7 +27,6 @@ fn insert_chunks(rt: &RedDBRuntime) {
 fn issue4_typed_column_names_survive_persistent_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("chapter_words.rdb");
-
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime boots");
@@ -35,7 +34,6 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
             .expect("create table");
 
         insert_chunks(&rt);
-
         let same = rt
             .execute_query("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'")
             .expect("same-connection select");
@@ -49,10 +47,8 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
             1,
             "same-connection filtered query must find the one word='ring' row"
         );
-
         drop(rt);
     }
-
     let rt2 =
         RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime reopens");
 
@@ -70,7 +66,6 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
         reopened.result.records.len()
     );
     eprintln!("REOPEN select-* columns    = {:?}", star.result.columns);
-
     assert_eq!(
         reopened.result.columns,
         vec!["chapter".to_string(), "freq".to_string()],

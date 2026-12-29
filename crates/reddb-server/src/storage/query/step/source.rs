@@ -353,7 +353,6 @@ mod tests {
         step.add_label("a".to_string());
         step.add_label("b".to_string());
         assert_eq!(step.labels().len(), 2);
-
         step.add_label("a".to_string());
         assert_eq!(step.labels().len(), 2);
     }

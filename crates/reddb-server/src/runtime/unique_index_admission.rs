@@ -666,7 +666,6 @@ impl RedDBRuntime {
                 }
                 continue;
             }
-
             let mut proposed = HashSet::with_capacity(rows.len());
             for row in rows {
                 let fields: Vec<(String, Value)> =
@@ -801,7 +800,6 @@ mod tests {
             2,
             "two rows share the key"
         );
-
         let updated = runtime
             .execute_query(
                 "UPDATE snapshots SET id = id, payload = NULL WHERE seq < 8 AND payload IS NOT NULL",
@@ -815,7 +813,6 @@ mod tests {
         )
         .iter()
         .all(|payload| matches!(payload, Value::Null)),);
-
         let error = runtime
             .execute_query("UPDATE snapshots SET id = '0008' WHERE seq = 7")
             .expect_err("an update must not take a key in use");
@@ -926,7 +923,6 @@ mod tests {
             3
         );
     }
-
     const INSERT_KEYED: &str = "INSERT INTO keyed (id, val, n) VALUES ($1, $2, $3)";
     const FAST_UPDATE: &str = "UPDATE keyed SET n = n + 1 WHERE id = 7";
     const NORMAL_UPDATE: &str = "UPDATE keyed SET n = 1 WHERE (id = 7)";
@@ -1317,7 +1313,6 @@ mod tests {
             any_key_beside_an_update(since, "BIGINT", |n| Value::Integer((n as i64 * 7) % 25));
         }
     }
-
     #[derive(Clone, Copy, Debug)]
     enum Since {
         Save,

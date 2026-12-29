@@ -32,7 +32,6 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
     }
     runtime.checkpoint().expect("first checkpoint");
     sql("UPDATE scores SET score = score + 100 WHERE id < 100");
-
     let trees: Vec<_> = runtime.db().store().key_indices.read()["scores"]
         .secondary
         .values()

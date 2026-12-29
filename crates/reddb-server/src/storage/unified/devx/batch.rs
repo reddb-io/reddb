@@ -254,7 +254,6 @@ impl BatchBuilder {
         let mut inserted_edges = Vec::new();
         let mut inserted_vectors = Vec::new();
         let mut inserted_rows = Vec::new();
-
         let mut nodes = self.nodes.into_iter().peekable();
         while let Some((collection, first_entity, first_metadata)) = nodes.next() {
             let mut entities = Vec::new();
@@ -296,7 +295,6 @@ impl BatchBuilder {
                 inserted_nodes.push(*id);
             }
         }
-
         for (collection, mut entity, metadata) in self.vectors {
             let id = entity.id;
             run_preprocessors(&self.preprocessors, &mut entity)?;
@@ -309,7 +307,6 @@ impl BatchBuilder {
                 inserted_vectors.push(id);
             }
         }
-
         let mut edges = self.edges.into_iter().peekable();
         while let Some((collection, first_entity, first_metadata)) = edges.next() {
             let mut entities = Vec::new();
@@ -346,7 +343,6 @@ impl BatchBuilder {
                 inserted_edges.push(*id);
             }
         }
-
         let mut rows = self.rows.into_iter().peekable();
         while let Some((collection, mut first_entity, first_metadata)) = rows.next() {
             let mut entities = Vec::new();

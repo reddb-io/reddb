@@ -817,7 +817,6 @@ impl RedDBRuntime {
         }
 
         ensure_no_pending_merge(store, input.connection_id)?;
-
         let workset = load_workset(store, input.connection_id)?;
         let branch_ref = workset
             .as_ref()
@@ -849,7 +848,6 @@ impl RedDBRuntime {
         } else {
             parent_height + 1
         };
-
         let snapshot_manager = self.inner.transaction_state.snapshot_manager();
         let mut snapshot = capture_commit_snapshot(&snapshot_manager);
         let root_xid = snapshot.xid;
@@ -1073,7 +1071,6 @@ impl RedDBRuntime {
                 .snapshot_manager()
                 .peek_next_xid(),
         )?;
-
         stage_ref(
             store,
             &mut publication,
@@ -1113,12 +1110,10 @@ impl RedDBRuntime {
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         ensure_no_pending_merge(store, input.connection_id)?;
-
         let from_hash = RedDBRuntime::vcs_resolve_commitish(self, &input.from)?;
         let from_commit = load_commit(store, &from_hash)?.ok_or_else(|| {
             RedDBError::NotFound(format!("source commit `{from_hash}` not found"))
         })?;
-
         let workset = load_workset(store, input.connection_id)?;
         let (head_branch, head_hash) = match workset {
             Some((branch, Some(head))) => (branch, head),
@@ -1140,7 +1135,6 @@ impl RedDBRuntime {
                 "cannot merge: HEAD has no commits".to_string(),
             ));
         }
-
         let from_ancestors = ancestor_set(store, &from_hash, 100_000)?;
         let can_fast_forward = from_ancestors.contains(&head_hash);
 
@@ -1348,7 +1342,6 @@ impl RedDBRuntime {
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         ensure_no_pending_merge(store, connection_id)?;
-
         let src_hash = RedDBRuntime::vcs_resolve_commitish(self, commit)?;
         let src_commit = load_commit(store, &src_hash)?.ok_or_else(|| {
             RedDBError::NotFound(format!("cherry-pick source `{src_hash}` not found"))
@@ -1392,7 +1385,6 @@ impl RedDBRuntime {
         let store: &UnifiedStore = &store_arc;
         let _publication = store.vault_publication_lock.lock();
         ensure_no_pending_merge(store, connection_id)?;
-
         let src_hash = RedDBRuntime::vcs_resolve_commitish(self, commit)?;
         let src_commit = load_commit(store, &src_hash)?
             .ok_or_else(|| RedDBError::NotFound(format!("revert source `{src_hash}` not found")))?;
@@ -1428,7 +1420,6 @@ impl RedDBRuntime {
         let target_commit = load_commit(store, &target_hash)?.ok_or_else(|| {
             RedDBError::NotFound(format!("target commit `{target_hash}` not found"))
         })?;
-
         let workset = load_workset(store, input.connection_id)?;
         let branch = workset
             .as_ref()
@@ -1500,7 +1491,6 @@ impl RedDBRuntime {
         let from_snap = self.vcs_commit_read_context(&from_hash)?;
         let to_snap = self.vcs_commit_read_context(&to_hash)?;
         let _row_policies = self.row_policy_scope();
-
         let mut entries: Vec<DiffEntry> = Vec::new();
         let mut added = 0usize;
         let mut removed = 0usize;
@@ -1567,7 +1557,6 @@ impl RedDBRuntime {
                 });
             }
         }
-
         entries = coalesce_modifications(entries, &mut added, &mut removed, &mut modified);
 
         Ok(Diff {
@@ -1617,7 +1606,6 @@ impl RedDBRuntime {
         let a_hash = RedDBRuntime::vcs_resolve_commitish(self, a)?;
         let b_hash = RedDBRuntime::vcs_resolve_commitish(self, b)?;
         let a_ancestors = ancestor_set(store, &a_hash, 100_000)?;
-
         let mut visited: HashSet<CommitHash> = HashSet::new();
         let mut stack: Vec<CommitHash> = vec![b_hash];
         let mut best: Option<(u64, CommitHash)> = None;
@@ -1921,20 +1909,17 @@ impl RedDBRuntime {
         if spec.is_empty() {
             return Err(RedDBError::InvalidConfig("empty commitish".to_string()));
         }
-
         if spec.len() == 64
             && spec.chars().all(|c| c.is_ascii_hexdigit())
             && load_commit(store, spec)?.is_some()
         {
             return Ok(spec.to_string());
         }
-
         if spec.starts_with("refs/") {
             if let Some(hash) = resolve_ref_chain(store, spec)? {
                 return Ok(hash);
             }
         }
-
         let normalized_branch = normalize_branch_name(spec);
         if let Some(hash) = resolve_ref_chain(store, &normalized_branch)? {
             return Ok(hash);
@@ -1943,7 +1928,6 @@ impl RedDBRuntime {
         if let Some(hash) = resolve_ref_chain(store, &normalized_tag)? {
             return Ok(hash);
         }
-
         if let Some(hash) = resolve_short_commit(store, spec)? {
             return Ok(hash);
         }

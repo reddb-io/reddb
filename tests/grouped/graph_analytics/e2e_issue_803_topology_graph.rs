@@ -65,7 +65,6 @@ fn topology_collection_bootstrapped_with_analytics_and_survives_restart() {
             "all three analytics outputs declared"
         );
     }
-
     let rt = db.open_runtime();
     assert!(
         rt.db().store().get_collection(topo::CLUSTER).is_some(),
@@ -85,7 +84,6 @@ fn unreachable_replica_lands_on_its_own_island() {
     assert!(outcome.changed, "first materialisation is a change");
 
     let doc = topo::build_graph_doc(&rt, outcome.cache_status(), false).expect("build graph doc");
-
     assert_eq!(doc.nodes.len(), 3, "one node per cluster member");
     let primary = doc
         .nodes
@@ -105,7 +103,6 @@ fn unreachable_replica_lands_on_its_own_island() {
         .find(|n| n.id == "replica-b:5050")
         .expect("replica-b node");
     assert!(!replica_b.healthy, "unreachable replica is unhealthy");
-
     assert_eq!(doc.edges.len(), 1, "only the reachable replica is linked");
     let edge = &doc.edges[0];
     assert_eq!(edge.source, "primary:5050");
@@ -113,7 +110,6 @@ fn unreachable_replica_lands_on_its_own_island() {
     assert_eq!(edge.kind, "replicates_to");
     assert_eq!(edge.weight, 1.0);
     assert_eq!(edge.lag_lsn, 5, "lag_lsn = primary lsn - replica lsn");
-
     assert_eq!(
         primary.island_id, replica_a.island_id,
         "primary and reachable replica share an island"
@@ -156,7 +152,6 @@ fn aggregated_document_matches_prd_794_schema() {
             "region"
         ]
     );
-
     let hint = node["hint"].as_object().expect("hint object");
     let mut hint_keys: Vec<&str> = hint.keys().map(|k| k.as_str()).collect();
     hint_keys.sort();
@@ -211,7 +206,6 @@ fn mutation_advances_version_and_no_op_is_a_cache_hit() {
     assert!(first.changed);
     assert_eq!(first.graph_version, 1);
     assert_eq!(first.cache_status(), "cold");
-
     let again = topo::refresh(&rt, &three_node_cluster()).expect("no-op refresh");
     assert!(!again.changed, "identical topology is a no-op");
     assert_eq!(
@@ -219,7 +213,6 @@ fn mutation_advances_version_and_no_op_is_a_cache_hit() {
         "version frozen when nothing changed"
     );
     assert_eq!(again.cache_status(), "hit");
-
     let mut mutated = three_node_cluster();
     mutated[1].last_applied_lsn = 70;
     let third = topo::refresh(&rt, &mutated).expect("refresh after mutation");
@@ -233,7 +226,6 @@ fn mutation_advances_version_and_no_op_is_a_cache_hit() {
         "computed_at advances (or holds) on mutation"
     );
     assert_eq!(third.cache_status(), "cold");
-
     let doc = topo::build_graph_doc(&rt, third.cache_status(), false).expect("doc after mutation");
     let edge = doc
         .edges

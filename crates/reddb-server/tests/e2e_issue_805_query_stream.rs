@@ -191,7 +191,6 @@ fn query_stream_emits_descriptor_first_then_rows_then_end() {
         "expected descriptor + 2 rows + end, got {} lines: {lines:?}",
         lines.len()
     );
-
     let descriptor = &lines[0];
     assert!(
         descriptor.starts_with("{\"descriptor\":"),
@@ -207,7 +206,6 @@ fn query_stream_emits_descriptor_first_then_rows_then_end() {
             && descriptor.contains("\"name\""),
         "descriptor must name the columns for UI init, got: {descriptor}"
     );
-
     let rows: Vec<&String> = lines
         .iter()
         .filter(|l| l.starts_with("{\"row\":"))
@@ -218,7 +216,6 @@ fn query_stream_emits_descriptor_first_then_rows_then_end() {
         joined.contains("alice") && joined.contains("bob"),
         "row payloads should round-trip, rows={rows:?}"
     );
-
     let end = lines.last().unwrap();
     assert!(
         end.starts_with("{\"end\":") && end.contains("\"row_count\":2"),
@@ -230,7 +227,6 @@ fn query_stream_emits_descriptor_first_then_rows_then_end() {
 fn query_stream_refuses_non_read_only_with_named_kind() {
     let h = start_server();
     seed_users(h.addr);
-
     let raw = post_stream_raw(
         h.addr,
         "INSERT INTO users (id, name) VALUES (3, 'carol')",
@@ -258,7 +254,6 @@ fn query_stream_refuses_non_read_only_with_named_kind() {
         body.contains("\"statement_kind\":\"mutation\""),
         "refusal must name the rejected statement kind, body={body}"
     );
-
     let (_s, after) = post_query(h.addr, "SELECT id FROM users");
     assert!(
         !after.contains("carol") && !after.contains("\"id\":3"),
@@ -280,7 +275,6 @@ fn query_stream_backpressure_slow_reader_gets_full_stream_in_multiple_chunks() {
     }
     let (s, b) = post_query(h.addr, &format!("INSERT INTO big (id) VALUES {values}"));
     assert_eq!(s, 200, "bulk insert: {b}");
-
     let raw = post_stream_raw(
         h.addr,
         "SELECT id FROM big",
@@ -316,7 +310,6 @@ fn query_stream_backpressure_slow_reader_gets_full_stream_in_multiple_chunks() {
 fn legacy_query_endpoint_is_untouched() {
     let h = start_server();
     seed_users(h.addr);
-
     let (status, body) = post_query(h.addr, "SELECT id, name FROM users");
     assert_eq!(status, 200, "body={body}");
     assert!(

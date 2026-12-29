@@ -92,7 +92,6 @@ fn physical_delete_checkpoint_does_not_reencode_wide_survivors() {
         allocated < 4 * 1024 * 1024,
         "checkpoint re-encoded unchanged wide survivors: {allocated} allocated bytes"
     );
-
     store
         .get_collection("rows")
         .expect("collection")

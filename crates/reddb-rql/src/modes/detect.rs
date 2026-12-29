@@ -47,30 +47,24 @@ fn lowercase_keyword<'a>(word: &str, buf: &'a mut [u8; 16]) -> &'a str {
 
 pub fn detect_mode(input: &str) -> QueryMode {
     let trimmed = Lexer::after_trivia(input).trim_end();
-
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
         return QueryMode::Natural;
     }
-
     if trimmed.starts_with("g.") || trimmed.starts_with("G.") || trimmed.starts_with("__.") {
         return QueryMode::Gremlin;
     }
-
     let (head, rest) = split_command_word(trimmed);
     let mut head_buf = [0; 16];
     let head = lowercase_keyword(head, &mut head_buf);
     if matches!(head, "path" | "paths") && !rest.is_empty() {
         return QueryMode::Path;
     }
-
     if matches!(head, "insert" | "update" | "delete" | "vector") && !rest.is_empty() {
         return QueryMode::Sql;
     }
-
     if (head == "prefix" && !rest.is_empty()) || has_sparql_pattern(trimmed) {
         return QueryMode::Sparql;
     }
-
     if head == "match" && !rest.is_empty() {
         return QueryMode::Cypher;
     }
@@ -143,7 +137,6 @@ pub fn detect_mode(input: &str) -> QueryMode {
     {
         return QueryMode::Sql;
     }
-
     let (second, tail) = split_command_word(rest);
     let mut second_buf = [0; 16];
     let second = lowercase_keyword(second, &mut second_buf);
@@ -191,7 +184,6 @@ pub fn detect_mode(input: &str) -> QueryMode {
     if sql {
         return QueryMode::Sql;
     }
-
     if is_natural_language(trimmed, head, rest) {
         return QueryMode::Natural;
     }
@@ -286,7 +278,6 @@ fn is_natural_language(input: &str, head: &str, rest: &str) -> bool {
     if rest.starts_with(' ') && question_starters.contains(&head) {
         return true;
     }
-
     let nl_patterns = [
         " with ",
         " for ",
@@ -314,7 +305,6 @@ fn is_natural_language(input: &str, head: &str, rest: &str) -> bool {
         "exposed",
         "critical",
     ];
-
     nl_patterns
         .iter()
         .filter(|pattern| contains_ignore_ascii_case(input, pattern))
@@ -554,9 +544,7 @@ mod tests {
     #[test]
     fn test_edge_cases() {
         assert_eq!(detect_mode(""), QueryMode::Unknown);
-
         assert_eq!(detect_mode("   "), QueryMode::Unknown);
-
         assert_eq!(detect_mode("SELECT"), QueryMode::Unknown);
         assert_eq!(
             detect_mode("SELECT\n -- projection\n id FROM t"),

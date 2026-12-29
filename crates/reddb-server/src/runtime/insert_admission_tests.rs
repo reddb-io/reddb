@@ -303,7 +303,6 @@ fn run_update(runtime: &RedDBRuntime, statement: &str, params: &[Value]) -> bool
 #[test]
 fn a_server_that_refuses_writes_refuses_them_on_every_road() {
     let (_dir, runtime) = runtime_with_tables();
-
     for table in TABLES {
         for road in ROADS {
             for rows in [1, 2, 3] {
@@ -431,7 +430,6 @@ fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
         }
         runtime.write_gate().set_read_only(false);
     };
-
     assert_eq!(fast_updates(&runtime), vec![Some(true); 3]);
     refused_when_read_only("no login", &|statement, params| {
         run_update(&runtime, statement, params)
@@ -546,7 +544,6 @@ fn a_denied_column_is_denied_on_every_road() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-
     let not_n = caller("not_n", Role::Write);
     with_snapshot_bundle(&not_n, || {
         runtime.create_row(crate::application::CreateRowInput {

@@ -68,9 +68,7 @@ impl GremlinExecutor {
         traversal: &GremlinTraversal,
     ) -> Result<UnifiedResult, ExecutionError> {
         let mut stats = QueryStats::default();
-
         let mut traversers = Vec::new();
-
         for step in &traversal.steps {
             match step {
                 GremlinStep::V(id_opt) => {
@@ -127,7 +125,6 @@ impl GremlinExecutor {
                 break;
             }
         }
-
         self.traversers_to_result(traversers, stats)
     }
 
@@ -143,7 +140,6 @@ impl GremlinExecutor {
             GremlinStep::V(_) | GremlinStep::E(_) => {
                 result = traversers;
             }
-
             GremlinStep::Out(label_opt) => {
                 for t in traversers {
                     if let Some(node_id) = t.current.as_node_id() {
@@ -265,7 +261,6 @@ impl GremlinExecutor {
                     }
                 }
             }
-
             GremlinStep::Has(key, value_opt) => {
                 for t in traversers {
                     if self.check_has(&t, key, value_opt.as_ref(), stats) {
@@ -336,7 +331,6 @@ impl GremlinExecutor {
                     .take((*to - *from) as usize)
                     .collect();
             }
-
             GremlinStep::As(label) => {
                 for mut t in traversers {
                     t.labels.insert(label.clone(), t.current.clone());
@@ -349,7 +343,6 @@ impl GremlinExecutor {
             GremlinStep::By(_) => {
                 result = traversers;
             }
-
             GremlinStep::Repeat(inner) => {
                 result = self.execute_inner_traversal(traversers, inner, stats)?;
             }
@@ -397,7 +390,6 @@ impl GremlinExecutor {
                     }
                 }
             }
-
             GremlinStep::Id => {
                 for t in traversers {
                     if let Some(id) = t.current.as_node_id() {
@@ -486,7 +478,6 @@ impl GremlinExecutor {
                     }
                 }
             }
-
             GremlinStep::Count => {
                 let count = traversers.len() as i64;
                 let t = Traverser {
@@ -601,7 +592,6 @@ impl GremlinExecutor {
                     sack: None,
                 }];
             }
-
             GremlinStep::ToList | GremlinStep::ToSet | GremlinStep::Next => {
                 result = traversers;
             }
@@ -730,7 +720,6 @@ impl GremlinExecutor {
 
         for t in traversers {
             let mut record = UnifiedRecord::new();
-
             match &t.current {
                 TraverserElement::Node(id) => {
                     if let Some(node) = self.graph.get_node(id) {
@@ -762,7 +751,6 @@ impl GremlinExecutor {
                     GremlinValue::Predicate(_) => {}
                 },
             }
-
             for (label, elem) in &t.labels {
                 match elem {
                     TraverserElement::Node(id) => {
@@ -784,7 +772,6 @@ impl GremlinExecutor {
                     _ => {}
                 }
             }
-
             if !t.path.is_empty() {
                 let node_ids: Vec<String> = t
                     .path

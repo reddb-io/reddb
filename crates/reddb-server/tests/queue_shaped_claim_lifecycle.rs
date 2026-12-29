@@ -29,7 +29,6 @@ fn queue_claim_acquires_deliveries_and_locks_them() {
     exec(&rt, "QUEUE PUSH qclaim 'job-1'");
     exec(&rt, "QUEUE PUSH qclaim 'job-2'");
     exec(&rt, "QUEUE PUSH qclaim 'job-3'");
-
     let first = rt
         .execute_query(
             "UPDATE qclaim SET status = 'processing' WHERE status = 'pending' \
@@ -43,7 +42,6 @@ fn queue_claim_acquires_deliveries_and_locks_them() {
         2,
         "each claimed message carries a delivery_id"
     );
-
     let second = rt
         .execute_query(
             "UPDATE qclaim SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC",
@@ -71,12 +69,10 @@ fn queue_claim_delivery_id_is_a_real_lifecycle_handle() {
         .into_iter()
         .next()
         .expect("a delivery was acquired");
-
     exec(
         &rt,
         &format!("QUEUE ACK qack WITH delivery_id = '{delivery_id}'"),
     );
-
     let empty = rt
         .execute_query(
             "UPDATE qack SET status = 'processing' CLAIM LIMIT 5 ORDER BY enqueued_at ASC",

@@ -832,16 +832,13 @@ impl RedDBRuntime {
         };
 
         runtime.install_hash_candidate_admission();
-
         crate::telemetry::operator_event::install_global_audit_sink(Arc::clone(
             &runtime.inner.audit_log,
         ));
-
         runtime
             .inner
             .slow_query_logger
             .attach_store(Arc::clone(&runtime.inner.slow_query_store));
-
         runtime
             .inner
             .lifecycle
@@ -952,7 +949,6 @@ impl RedDBRuntime {
         runtime
             .load_probabilistic_state()
             .map_err(|err| RedDBError::Internal(format!("load probabilistic state: {err}")))?;
-
         runtime.rehydrate_tenant_tables()?;
         runtime.warn_about_foreign_key_tenancy();
         runtime.rehydrate_primary_key_indexes();
@@ -984,7 +980,6 @@ impl RedDBRuntime {
                 runtime.validate_replica_relay_history(&replica_id)?;
             }
         }
-
         {
             let store = runtime.inner.db.snapshot().store();
             let config_already_seeded = store
@@ -1016,7 +1011,6 @@ impl RedDBRuntime {
                             }),
                         );
                     }
-
                 if !config_already_seeded
                 {
                     store.set_config_tree("ai", &crate::json!({
@@ -1163,7 +1157,6 @@ impl RedDBRuntime {
                         }),
                     );
                 }
-
                 let deploy_matches = {
                     let sel = options.storage_profile;
                     let str_eq = |key: &str, expected: &str| {
@@ -1197,7 +1190,6 @@ impl RedDBRuntime {
                 if !deploy_matches {
                     seed_storage_deploy_config(store.as_ref(), options.storage_profile);
                 }
-
                 let overlay_path = crate::runtime::config_overlay::config_file_path();
                 let _ = crate::runtime::config_overlay::apply_config_file(
                     store.as_ref(),
@@ -1207,7 +1199,6 @@ impl RedDBRuntime {
                 crate::runtime::config_matrix::heal_critical_keys(store.as_ref());
                 })
             });
-
             let lehman_yao = runtime.config_bool("storage.btree.lehman_yao", true);
             crate::storage::engine::btree::lehman_yao::set_enabled(lehman_yao);
             if lehman_yao {
@@ -1216,7 +1207,6 @@ impl RedDBRuntime {
                 );
             }
         }
-
         if let Err(err) = runtime.apply_control_events_retention() {
             tracing::warn!(
                 target: "reddb::control_events",
@@ -1226,7 +1216,6 @@ impl RedDBRuntime {
         runtime.apply_execution_admission_reserve_config();
         runtime.apply_dashboard_dedupe_config();
         runtime.use_saved_durability()?;
-
         {
             let store = runtime.inner.db.snapshot().store();
             for name in crate::application::vcs_collections::ALL {
@@ -1261,20 +1250,16 @@ impl RedDBRuntime {
                 });
             }
         }
-
         {
             let store = runtime.inner.db.snapshot().store();
             for name in crate::application::migration_collections::ALL {
                 let _ = store.get_or_create_collection(*name);
             }
         }
-
         let _ = crate::application::topology_collections::ensure(&runtime);
-
         runtime.prepare_paged_counts()?;
         runtime.list_chunks_of_recovered_rows();
         runtime.revalidate_sealed_projections();
-
         if no_auth_boot {
             use crate::runtime::control_events::{
                 ActorRef, ControlEvent, ControlEventCtx, EventKind, Outcome,
@@ -1303,7 +1288,6 @@ impl RedDBRuntime {
                 );
             }
         }
-
         {
             let weak = Arc::downgrade(&runtime.inner);
             runtime
@@ -1401,7 +1385,6 @@ impl RedDBRuntime {
                     },
                 );
         }
-
         {
             let weak = Arc::downgrade(&runtime.inner);
             runtime
@@ -1441,7 +1424,6 @@ impl RedDBRuntime {
 
         runtime.warn_about_event_filters();
         runtime.apply_backup_schedule();
-
         {
             let cutover = runtime.inner.replication_state.swap_cutover_lock.write();
             runtime
@@ -1476,7 +1458,6 @@ impl RedDBRuntime {
                 runtime.start_replica_loop(primary_addr);
             }
         }
-
         runtime.inner.lifecycle.mark_ready();
 
         #[cfg(not(test))]
@@ -1491,7 +1472,6 @@ impl RedDBRuntime {
             runtime.start_count_projection_worker();
             runtime.start_old_index_check();
         }
-
         {
             let weak_inner = Arc::downgrade(&runtime.inner);
             runtime
@@ -1518,7 +1498,6 @@ impl RedDBRuntime {
                     },
                 );
         }
-
         {
             let weak_inner = Arc::downgrade(&runtime.inner);
             let mut unlisted = runtime.tables_with_unlisted_chunks();
@@ -1564,7 +1543,6 @@ impl RedDBRuntime {
                     },
                 );
         }
-
         runtime.inner.db.snapshot().store().reserve_user_id_floor();
 
         Ok(runtime)
@@ -1982,7 +1960,6 @@ mod cache_boot_tests {
         assert_eq!(manager.scheduled_metadata_expiry_count(), 1);
         let bytes_before = reopened.result_blob_cache().stats().l2_bytes_in_use();
         assert!(bytes_before > 0);
-
         assert_eq!(reopened.sweep_individual_ttl_tick_at(64, u64::MAX), 0);
         assert_eq!(
             reopened.result_blob_cache().stats().l2_bytes_in_use(),
@@ -2371,7 +2348,6 @@ mod b72c_reopen_tests {
         let path = dir.path().join("reopen_26k.rdb");
         let total_rows = 26_000i64;
         build_26k_embedded_fixture(&path, total_rows);
-
         let t_artifact = Instant::now();
         let (artifact, snapshot) =
             crate::storage::EmbeddedRdbArtifact::try_open_with_snapshot(&path).expect("artifact");
@@ -2395,7 +2371,6 @@ mod b72c_reopen_tests {
             total_rows as usize
         );
         drop(resident);
-
         let mut open_us = Vec::new();
         let mut count_us = Vec::new();
         let mut pk_us = Vec::new();
@@ -2451,7 +2426,6 @@ mod b72c_reopen_tests {
              artifact_us={artifact_us} from_snapshot_us={decode_us} \
              open_us={open_us:?} count_us={count_us:?} pk_us={pk_us:?} range_us={range_us:?} close_us={close_us:?}"
         );
-
         let rt = RedDBRuntime::with_options(
             RedDBOptions::embedded_single_file(&path).expect("embedded options"),
         )
@@ -2546,7 +2520,6 @@ mod b72c_reopen_tests {
                 crate::storage::MetadataValue::Int(ttl_deadline),
             );
             mgr.set_metadata(ttl_entity_id, meta).expect("set ttl");
-
             rt.execute_query(
                 "CREATE TABLE flex_items (id INTEGER PRIMARY KEY, price INTEGER) FLEXIBLE",
             )
@@ -2557,13 +2530,11 @@ mod b72c_reopen_tests {
                 "INSERT INTO flex_items (id, price, color, wattage) VALUES (2, 200, 'red', 60)",
             )
             .expect("flex 2");
-
             rt.execute_query("CREATE KV bench_kv").expect("create kv");
             rt.execute_query(
                 "INSERT INTO bench_kv KV (key, value) VALUES ('k1', 'v1'), ('k2', 'v2')",
             )
             .expect("insert kv");
-
             rt.execute_query("CREATE DOCUMENT docs")
                 .expect("create docs");
             rt.execute_query("CREATE INDEX idx_docs_kind ON docs (kind) USING HASH")
@@ -2576,7 +2547,6 @@ mod b72c_reopen_tests {
                 r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":2,"kind":"other","score":10})"#,
             )
             .expect("insert doc 2");
-
             rt.execute_query("CREATE VECTOR vecs DIM 3 METRIC cosine")
                 .expect("create vecs");
             rt.execute_query(
@@ -2587,7 +2557,6 @@ mod b72c_reopen_tests {
                 "INSERT INTO vecs VECTOR (dense, content) VALUES ([0.0, 1.0, 0.0], 'beta') WITH METADATA (tag='drop')",
             )
             .expect("vec 2");
-
             rt.execute_query("CREATE GRAPH net").expect("create graph");
             let node_id = rt.db().store().next_entity_id();
             let mut props = std::collections::HashMap::new();
@@ -2620,13 +2589,11 @@ mod b72c_reopen_tests {
             );
             rt.flush().expect("flush multimodel");
         }
-
         for pass in 0..2 {
             let rt = RedDBRuntime::with_options(
                 RedDBOptions::embedded_single_file(&path).expect("embedded options"),
             )
             .expect("reopen multimodel");
-
             let reopened_store = rt.db().store();
             for name in reopened_store.list_collections() {
                 if let Some(mgr) = reopened_store.get_collection(&name) {
@@ -2645,7 +2612,6 @@ mod b72c_reopen_tests {
                 rt.snapshot_manager().peek_next_xid() > max_xid_before,
                 "pass {pass}: XID allocator must resume above persisted max XID ({max_xid_before})"
             );
-
             let pk = rt
                 .execute_query_with_params(
                     "SELECT z_id, a_grp, m_val, b_note FROM orders WHERE z_id = $1",
@@ -2686,14 +2652,12 @@ mod b72c_reopen_tests {
                 .execute_query("SELECT a_grp, SUM(m_val) AS s FROM orders GROUP BY a_grp")
                 .expect("group by");
             assert_eq!(grp.result.records.len(), 12);
-
             let mgr = rt.db().store().get_collection("orders").expect("orders");
             assert_eq!(
                 mgr.metadata_expiry_deadline(ttl_entity_id),
                 Some(ttl_deadline as u64),
                 "pass {pass}: TTL expiry metadata must survive fast reopen"
             );
-
             let flex = rt
                 .execute_query("SELECT * FROM flex_items WHERE id = 2")
                 .expect("flex select");
@@ -2716,25 +2680,21 @@ mod b72c_reopen_tests {
                 ),
                 "sparse custom field absent on row 1 must return missing/null"
             );
-
             let kv = rt
                 .execute_query("SELECT value FROM bench_kv WHERE key = 'k2'")
                 .expect("kv");
             assert_eq!(kv.result.records.len(), 1);
             assert_eq!(kv.result.records[0].get("value"), Some(&Value::text("v2")));
-
             let doc = rt
                 .execute_query("SELECT body FROM docs WHERE kind = 'spec'")
                 .expect("doc body idx");
             assert_eq!(doc.result.records.len(), 1);
-
             let vec_q = rt
                 .execute_query(
                     "VECTOR SEARCH vecs SIMILAR TO [1.0, 0.0, 0.0] WHERE tag = 'keep' MODE EXACT LIMIT 5",
                 )
                 .expect("vec search");
             assert_eq!(vec_q.result.records.len(), 1);
-
             assert_eq!(
                 rt.db()
                     .store()
@@ -2774,7 +2734,6 @@ mod b72c_reopen_tests {
             }
             rt.execute_query(&sql).expect("seed 500");
             rt.flush().expect("snapshot 500");
-
             rt.execute_query("BEGIN").expect("begin");
             for i in 501..=520i64 {
                 rt.execute_query(&format!(
@@ -2839,7 +2798,6 @@ mod b72c_reopen_tests {
             wal_row.result.records[0].get("amount"),
             Some(&Value::Integer(520 * 3))
         );
-
         let bucket0 = rt
             .execute_query("SELECT z_id FROM ledger WHERE a_bucket = 0")
             .expect("bucket 0");
@@ -2870,7 +2828,6 @@ mod b72c_reopen_tests {
             .expect("read snapshot")
             .expect("snapshot present");
         drop(open);
-
         let mut corrupt_snap = snap_bytes;
         let mid = corrupt_snap.len() / 2;
         corrupt_snap[mid] ^= 0xA5;
@@ -2878,7 +2835,6 @@ mod b72c_reopen_tests {
             crate::storage::unified::UnifiedStore::load_from_bytes(&corrupt_snap).is_err(),
             "corrupted snapshot payload must fail UnifiedStore::load_from_bytes"
         );
-
         let mut raw = std::fs::read(&path).expect("read rdb");
         assert!(raw.len() > wal_end + 32);
         for byte in &mut raw[wal_end..] {

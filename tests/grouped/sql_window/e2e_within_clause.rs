@@ -49,7 +49,6 @@ fn within_tenant_auto_fills_insert() {
         "CREATE TABLE jobs (id INT, name TEXT, tenant_id TEXT) \
          TENANT BY (tenant_id)",
     );
-
     exec(
         &rt,
         "WITHIN TENANT 'acme' INSERT INTO jobs (id, name) VALUES (1, 'a')",
@@ -58,7 +57,6 @@ fn within_tenant_auto_fills_insert() {
         &rt,
         "WITHIN TENANT 'globex' INSERT INTO jobs (id, name) VALUES (2, 'b')",
     );
-
     assert_eq!(rows(&rt, "WITHIN TENANT 'acme' SELECT * FROM jobs"), 1);
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM jobs"), 1);
 }
@@ -79,7 +77,6 @@ fn within_does_not_leak_to_next_query() {
         &rt,
         "WITHIN TENANT 'globex' INSERT INTO events (id, event_kind) VALUES (2, 'login')",
     );
-
     assert_eq!(rows(&rt, "SELECT * FROM events"), 0);
 }
 
@@ -97,14 +94,12 @@ fn within_overrides_set_tenant_for_one_call() {
 
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
-
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM t"), 1);
     let r = rt
         .execute_query("WITHIN TENANT 'globex' SELECT id FROM t")
         .unwrap();
     let only = &r.result.records[0];
     assert!(format!("{only:?}").contains("2"));
-
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
 }
 
@@ -122,9 +117,7 @@ fn within_tenant_null_clears_for_call() {
 
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
-
     assert_eq!(rows(&rt, "WITHIN TENANT NULL SELECT * FROM t"), 0);
-
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
 }
 
@@ -140,7 +133,6 @@ fn within_filters_update_and_delete() {
         "INSERT INTO t (id, val, tenant_id) VALUES \
          (1, 10, 'acme'), (2, 20, 'acme'), (3, 30, 'globex')",
     );
-
     exec(
         &rt,
         "WITHIN TENANT 'acme' UPDATE t SET val = 99 WHERE id = 1",
@@ -150,7 +142,6 @@ fn within_filters_update_and_delete() {
         .unwrap();
     let dbg = format!("{:?}", r.result.records);
     assert!(dbg.contains("99"), "expected updated val=99 in {dbg}");
-
     exec(&rt, "WITHIN TENANT 'acme' DELETE FROM t WHERE id = 2");
     assert_eq!(rows(&rt, "WITHIN TENANT 'acme' SELECT * FROM t"), 1);
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM t"), 1);
@@ -210,7 +201,6 @@ fn within_works_through_view_impl() {
         &rt,
         "CREATE VIEW hot_leads AS SELECT * FROM leads WHERE score > 20",
     );
-
     assert_eq!(rows(&rt, "WITHIN TENANT 'acme' SELECT * FROM hot_leads"), 1);
     assert_eq!(
         rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM hot_leads"),
@@ -229,9 +219,7 @@ fn within_does_not_elevate_actual_role() {
     );
     exec(&rt, "ALTER TABLE secrets ENABLE ROW LEVEL SECURITY");
     exec(&rt, "INSERT INTO secrets (id, body) VALUES (1, 'top')");
-
     assert_eq!(rows(&rt, "SELECT * FROM secrets"), 0);
-
     assert_eq!(
         rows(
             &rt,
@@ -257,7 +245,6 @@ fn within_inside_transaction() {
     exec(&rt, "WITHIN TENANT 'acme' INSERT INTO t (id) VALUES (1)");
     exec(&rt, "WITHIN TENANT 'acme' INSERT INTO t (id) VALUES (2)");
     exec(&rt, "COMMIT");
-
     assert_eq!(rows(&rt, "WITHIN TENANT 'acme' SELECT * FROM t"), 2);
     assert_eq!(rows(&rt, "WITHIN TENANT 'globex' SELECT * FROM t"), 0);
 
@@ -279,17 +266,14 @@ fn set_local_tenant_scopes_to_transaction() {
     );
 
     set_current_connection_id(910);
-
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
-
     exec(&rt, "BEGIN");
     exec(&rt, "SET LOCAL TENANT 'globex'");
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
     let r = rt.execute_query("SELECT id FROM t").unwrap();
     assert!(format!("{:?}", r.result.records).contains("Integer(2)"));
     exec(&rt, "COMMIT");
-
     assert_eq!(rows(&rt, "SELECT * FROM t"), 1);
     let r = rt.execute_query("SELECT id FROM t").unwrap();
     assert!(format!("{:?}", r.result.records).contains("Integer(1)"));
@@ -412,7 +396,6 @@ fn execute_query_with_scope_typed_api() {
         .execute_query_with_scope("SELECT * FROM jobs", globex)
         .unwrap();
     assert_eq!(r.result.records.len(), 1);
-
     let r = rt
         .execute_query_with_scope("SELECT * FROM jobs", ScopeOverride::default())
         .unwrap();
@@ -438,11 +421,8 @@ fn user_id_column_filter_works() {
 fn within_malformed_returns_error() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT, tenant_id TEXT)");
-
     assert!(rt.execute_query("WITHIN USER 'x' SELECT * FROM t").is_err());
-
     assert!(rt.execute_query("WITHIN TENANT 'acme'").is_err());
-
     assert!(rt
         .execute_query("WITHIN TENANT 'a' TENANT 'b' SELECT * FROM t")
         .is_err());

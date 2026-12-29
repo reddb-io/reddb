@@ -372,7 +372,6 @@ impl ClusterSupervisor {
             let owner = range.owner().clone();
             let owner_signals = signals.member_signals(&owner);
             let owner_score = self.policy.evaluate(&owner_signals);
-
             if !self.policy.failover_eligible(&owner_score, &owner_signals) {
                 continue;
             }
@@ -380,7 +379,6 @@ impl ClusterSupervisor {
             let collection = range.collection().clone();
             let range_id = range.range_id();
             let watermark = signals.commit_watermark(&collection, range_id);
-
             let mut best: Option<(HealthScore, CatchUpEvidence, NodeIdentity)> = None;
             for candidate in range.replicas() {
                 if !membership
@@ -399,7 +397,6 @@ impl ClusterSupervisor {
                 if !evidence.covers(watermark) {
                     continue;
                 }
-
                 let better = match &best {
                     None => true,
                     Some((best_score, _, best_id)) => {
@@ -715,7 +712,6 @@ mod tests {
             "epoch bumped to fence old owner"
         );
         assert_eq!(outcome.new_owner, ident("CN=node-b"));
-
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-b"));
         assert_eq!(range.role_of(&ident("CN=node-b")), RangeRole::Owner);
@@ -748,7 +744,6 @@ mod tests {
         assert_eq!(plan.blocked.len(), 1);
         assert_eq!(plan.blocked[0].reason, BlockedReason::NoSafeCandidate);
         assert_eq!(plan.blocked[0].failed_owner, ident("CN=node-a"));
-
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-a"));
         assert_eq!(range.epoch(), OwnershipEpoch::initial());
@@ -771,7 +766,6 @@ mod tests {
                 },
             )
             .with_catch_up("CN=node-b", 1, 10);
-
         let score = supervisor.assess(&signals.member_signals(&ident("CN=node-a")));
         assert_eq!(score.class, HealthClass::Failed);
         let plan = supervisor.plan_failovers(&members, &catalog, &signals);

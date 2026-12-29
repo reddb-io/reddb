@@ -25,7 +25,6 @@ pub fn complete_partial(
 
     match tokens.len() {
         0 => domain_names.iter().map(|s| s.to_string()).collect(),
-
         1 => {
             let prefix = tokens[0];
             domain_names
@@ -34,7 +33,6 @@ pub fn complete_partial(
                 .map(|d| d.to_string())
                 .collect()
         }
-
         2 => {
             let domain = tokens[0];
             let prefix = tokens[1];
@@ -51,7 +49,6 @@ pub fn complete_partial(
                 })
                 .unwrap_or_default()
         }
-
         3 => {
             let domain = tokens[0];
             let prefix = tokens[2];
@@ -72,7 +69,6 @@ pub fn complete_partial(
                 })
                 .unwrap_or_default()
         }
-
         _ => {
             let last = *tokens.last().unwrap_or(&"");
             if let Some(prefix) = last.strip_prefix("--") {
@@ -216,7 +212,6 @@ fn generate_fish(
     let mut out = String::with_capacity(1024);
 
     out.push_str("# Fish completions for red (reddb)\n\n");
-
     for (long, short) in global_flags {
         match short {
             Some(ch) => {
@@ -231,7 +226,6 @@ fn generate_fish(
         }
     }
     out.push('\n');
-
     out.push_str("# Command completions\n");
     for (name, _) in domains {
         out.push_str(&format!(
@@ -242,7 +236,6 @@ fn generate_fish(
     out.push_str("complete -c red -n '__fish_use_subcommand' -a help -d 'Show help'\n");
     out.push_str("complete -c red -n '__fish_use_subcommand' -a version -d 'Show version'\n");
     out.push('\n');
-
     out.push_str("# Delegate deeper completions to the binary\n");
     out.push_str("complete -c red -n 'not __fish_use_subcommand' -a '(red --complete (commandline -cop) 2>/dev/null)'\n");
 

@@ -73,7 +73,6 @@ pub fn recover_and_check(dir: &Path) -> Result<RecoveryReport, RecoveryError> {
 
     let sb_bytes = read_optional(&dir.join(SUPERBLOCK_FILE_NAME));
     let recovered_sb = superblock::recover(&sb_bytes);
-
     if sb_bytes.len() >= SUPERBLOCK_BYTES && recovered_sb.is_none() {
         return Err(RecoveryError::SuperblockBothCorrupt);
     }

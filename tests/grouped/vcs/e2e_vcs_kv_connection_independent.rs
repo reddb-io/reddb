@@ -134,23 +134,18 @@ fn commit_on_other_connection_captures_writer_head() {
     let rt = rt();
     const WRITER: u64 = 7001;
     const COMMITTER: u64 = 9002;
-
     set_current_connection_id(WRITER);
     rt.execute_query("KV PUT spike.'k' = 'v1'").unwrap();
     vcs(&rt).set_versioned("spike", true).unwrap();
     rt.execute_query("KV PUT spike.'k' = 'v1'").unwrap();
-
     let c1 = checkpoint_on(&rt, COMMITTER, "c1");
-
     set_current_connection_id(WRITER);
     rt.execute_query("KV PUT spike.'k' = 'v2'").unwrap();
-
     assert_eq!(
         as_of_live(&rt, "spike", "k"),
         Some("v2".to_string()),
         "live read must see the latest version"
     );
-
     assert_eq!(
         as_of_value(&rt, "spike", "k", &c1),
         Some("v1".to_string()),

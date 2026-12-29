@@ -3863,7 +3863,6 @@ impl RedDb for GrpcRuntime {
             .or_else(|| repl.wal_buffer.oldest_lsn());
         let installed_snapshot_token = open.installed_snapshot_token;
         let replica_id = open.replica_id;
-
         let mut partial_resync = false;
         if let Some(id) = &replica_id {
             repl.ensure_replica_registered(id, since_lsn);
@@ -3923,7 +3922,6 @@ impl RedDb for GrpcRuntime {
                 .and_then(|spool| spool.oldest_lsn().ok().flatten())
                 .or_else(|| repl.wal_buffer.oldest_lsn());
         }
-
         let records = read_wal_records_fast_or_blocking(
             &self.runtime,
             &repl,
@@ -4082,7 +4080,6 @@ impl RedDb for GrpcRuntime {
         let copies = Arc::downgrade(&repl);
         let reply = grpc_spawn_blocking_admitted(&self.runtime, &admission, move || {
             use std::io::{Read, Seek, SeekFrom};
-
             let slot_restart_lsn = repl.register_replica(replica_id.clone());
 
             let basebackup_chunk_bytes = snapshot_max_bytes.unwrap_or(4 * 1024 * 1024).max(1);
@@ -4090,7 +4087,6 @@ impl RedDb for GrpcRuntime {
                 .as_deref()
                 .and_then(replication_snapshot_token_lsn);
             let file_plan = runtime.primary_replica_file_plan();
-
             let pinned_chunk = match (requested_snapshot_token.as_deref(), snapshot_max_bytes) {
                 (Some(token), Some(max_bytes)) => repl
                     .read_pinned_snapshot_chunk(token, &replica_id, snapshot_offset, max_bytes)
@@ -4174,7 +4170,6 @@ impl RedDb for GrpcRuntime {
                 }
                 return Ok::<(Vec<u8>, bool), Status>((chunk.encode_json(), false));
             }
-
             let store = db.store();
             let publication = store.vault_publication_lock.lock();
             let snapshot = runtime.capture_serverless_snapshot().map_err(to_status)?;
@@ -5210,7 +5205,6 @@ mod tests {
                 );
             }
         }
-
         let metadata = GrpcWalStreamChunk {
             version: 1,
             records: Vec::new(),
@@ -5233,7 +5227,6 @@ mod tests {
             })
             .collect();
         let ptrs: Vec<*const u8> = batch.iter().map(|(_, b)| b.as_ptr()).collect();
-
         let mut two_probe: std::collections::VecDeque<_> = batch[..2].iter().cloned().collect();
         let two_chunk = take_wal_stream_chunk(&metadata, &mut two_probe, usize::MAX, usize::MAX)
             .expect("two-record probe");
@@ -5261,7 +5254,6 @@ mod tests {
         for pair in &replica_wire_outputs[1..] {
             assert_eq!(pair, &replica_wire_outputs[0]);
         }
-
         let small = metadata.encoded_len() + 4;
         let mut oversize_pending: std::collections::VecDeque<_> =
             batch[..2].iter().cloned().collect();
@@ -5294,7 +5286,6 @@ mod tests {
             .id
             .raw();
         let start = primary.current_logical_lsn();
-
         runtime
             .cdc_emit(ChangeOperation::Insert, "jobs", GONE, "queue_message")
             .expect("log the insert");
@@ -5368,9 +5359,7 @@ mod tests {
             prepared_registry: Arc::new(PreparedRegistry::new()),
             oauth_validator: None,
         };
-
         let opened = primary.current_logical_lsn();
-
         let mut initial = [(opened + 1, vec![0xa1u8; 64])];
         primary
             .try_append_logical_records_outbox_backed(&mut initial)
@@ -5378,14 +5367,12 @@ mod tests {
         primary
             .sync_durable_projections()
             .expect("sync the first record");
-
         let stale = Request::new(wal_stream_request(opened, 0));
         let stale_err = match RedDb::stream_wal_records(&service, stale).await {
             Ok(_) => panic!("stale term must be fenced"),
             Err(err) => err,
         };
         assert_eq!(stale_err.code(), tonic::Code::FailedPrecondition);
-
         let mut req_a = wal_stream_request(opened, 0);
         req_a.term = 7;
         req_a.max_count = 16;
@@ -5414,7 +5401,6 @@ mod tests {
         assert_eq!(first_a.encode_to_vec(), first_b.encode_to_vec());
         assert_eq!(first_a.records.len(), 1);
         assert_eq!(first_a.records[0].lsn, opened + 1);
-
         let p2 = vec![0xb2u8; 192];
         let p2_ptr = p2.as_ptr();
         let p3 = vec![0xc3u8; 192];
@@ -5432,7 +5418,6 @@ mod tests {
         assert_eq!(chunk_b.records[0].data.as_ptr(), p2_ptr);
         assert_eq!(chunk_a.records[1].data.as_ptr(), p3_ptr);
         assert_eq!(chunk_b.records[1].data.as_ptr(), p3_ptr);
-
         primary.sync_durable_projections().expect("sync spool");
         primary.wal_buffer.prune_through(opened + 3);
         let spooled = read_wal_records_bounded(&primary, opened, 16, usize::MAX)
@@ -5440,7 +5425,6 @@ mod tests {
         assert_eq!(spooled.len(), 3);
         assert_eq!(spooled[1].1.as_ref(), &[0xb2u8; 192]);
         assert_eq!(spooled[2].1.as_ref(), &[0xc3u8; 192]);
-
         primary.shutdown();
         let fenced_a = stream_a
             .next()
@@ -5501,7 +5485,6 @@ mod tests {
             .expect("first chunk ok");
         assert_eq!(first.records.len(), 1);
         assert_eq!(first.records[0].lsn, opened + 1);
-
         primary.append_logical_record(opened + 2, vec![0x22; 32]);
         let second = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
@@ -5519,7 +5502,6 @@ mod tests {
             .expect("third chunk ok");
         assert_eq!(third.records.len(), 1);
         assert_eq!(third.records[0].lsn, opened + 3);
-
         assert_eq!(primary.partial_resync_count(), 1);
     }
 
@@ -5579,7 +5561,6 @@ mod tests {
         assert!(total_bytes > 2048, "snapshot must span multiple chunks");
         assert!(!chunk1.snapshot_complete);
         let next_offset = chunk1.next_snapshot_offset.expect("next offset");
-
         runtime
             .execute_query("DELETE FROM items WHERE id > 1")
             .expect("delete rows");
@@ -5693,7 +5674,6 @@ mod tests {
         assert_eq!(Some(image.len() as u64), first.snapshot_total_bytes);
         let ended = fetch(headers(0, Some(&token))).await.expect_err("ended");
         assert_eq!(ended.code(), tonic::Code::FailedPrecondition);
-
         let mut codes = Vec::new();
         for _ in 0..6 {
             codes.push(
@@ -5709,12 +5689,10 @@ mod tests {
             u64::from(reddb_engine::storage::crc32::crc32(&image)),
             checksum
         );
-
         let lost = fetch(headers(4096, Some("snapshot:new-replica:1:4096:gone")))
             .await
             .expect_err("a lost copy");
         assert_eq!(lost.code(), tonic::Code::FailedPrecondition);
-
         let old = fetch(vec![("x-reddb-replica-id", "old-replica".to_string())])
             .await
             .expect("whole image");
@@ -5914,7 +5892,6 @@ mod tests {
     async fn create_and_delete_user_follow_the_tenant() {
         let grpc = accounts_grpc();
         let store = Arc::clone(&grpc.auth_store);
-
         let reply = account_reply(
             grpc.auth_create_user(account_request(
                 None,
@@ -5938,7 +5915,6 @@ mod tests {
             .await,
         );
         assert!(store.get_user(None, "plain").is_some());
-
         account_reply(
             grpc.auth_delete_user(account_request(
                 None,
@@ -6081,7 +6057,6 @@ mod tests {
         assert!(store
             .authenticate_in_tenant(None, "twin", "password")
             .is_ok());
-
         account_reply(
             grpc.auth_delete_user(account_request(
                 None,
@@ -6111,7 +6086,6 @@ mod tests {
         assert!(known(Some("acme"), "changed"));
         assert!(known(None, "password"));
         assert!(known(Some("globex"), "password"));
-
         let mut request = account_request(None, "twin", change);
         request
             .extensions_mut()
@@ -6520,7 +6494,6 @@ mod tests {
                 assert!(!payload.contains("b161_hidden"), "{id}: {payload}");
             }
         }
-
         let full = || UserId::platform("full");
         for name in ["b161_hidden", ""] {
             for (method, reply) in ask!(full(), name) {
@@ -6619,7 +6592,6 @@ mod tests {
             .await
             .expect("full grant");
         assert!(reply.payload.contains("b163_label"), "{}", reply.payload);
-
         let denied = UserId::platform("denied");
         assert!(
             reply_as(denied, Role::Write, grpc.graph_neighborhood(near()))

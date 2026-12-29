@@ -21,7 +21,6 @@ fn select_acquires_intent_shared_locks() {
     let before = rt.lock_manager().stats();
     let _ = rt.execute_query("SELECT * FROM orders").unwrap();
     let after = rt.lock_manager().stats();
-
     assert!(
         after.requests >= before.requests + 2,
         "expected ≥ 2 lock requests, got delta = {}",

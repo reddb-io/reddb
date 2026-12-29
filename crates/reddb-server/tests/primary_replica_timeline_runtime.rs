@@ -183,7 +183,6 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
     assert!(shared_slot_lsn < fork_lsn && fork_lsn < divergent_lsn);
     source.flush().expect("persist old branch");
     drop(source);
-
     let mut inherited = reddb_file::ReplicationSlotCatalog::new(reddb_file::TimelineId(1));
     for (id, lsn) in [("shared", shared_slot_lsn), ("divergent", divergent_lsn)] {
         inherited
@@ -296,7 +295,6 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
     use reddb_server::replication::CausalBookmark;
     use std::net::TcpListener;
     use std::time::Duration;
-
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind test primary");
     let endpoint = listener.local_addr().expect("bound address").to_string();
     let directory = tempfile::tempdir().expect("replica directory");

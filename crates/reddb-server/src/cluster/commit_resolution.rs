@@ -346,7 +346,6 @@ mod tests {
                 FailoverEligibility::LocalAckDataLossWindow
             );
             assert!(!r.requires_durable_watermark());
-
             let r = resolve_commit_policy(
                 CommitPolicy::Quorum,
                 Some(CommitPolicy::AckN(0)),
@@ -371,7 +370,6 @@ mod tests {
                 }
             );
             assert!(err.message().contains(m.label()));
-
             let err = resolve_commit_policy(
                 CommitPolicy::Quorum,
                 Some(CommitPolicy::AckN(0)),
@@ -413,7 +411,6 @@ mod tests {
             durable.failover_eligibility(),
             FailoverEligibility::RequiresWatermarkCoverage
         );
-
         let local = resolve_commit_policy(
             CommitPolicy::Local,
             None,

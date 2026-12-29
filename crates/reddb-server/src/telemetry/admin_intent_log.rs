@@ -644,7 +644,6 @@ mod tests {
     fn scan_and_report_finds_unfinished_intents() {
         let path = tmp_path("scan");
         let log = AdminIntentLog::open(&path).unwrap();
-
         let h1 = log
             .begin(IntentOp::ReplicaBootstrap, "a", IntentArgs::new())
             .unwrap();
@@ -653,7 +652,6 @@ mod tests {
             .unwrap();
         std::mem::forget(h1);
         std::mem::forget(h2);
-
         let h3 = log
             .begin(IntentOp::ReplicaBootstrap, "c", IntentArgs::new())
             .unwrap();
@@ -668,7 +666,6 @@ mod tests {
     fn record_too_large_returns_error_no_write() {
         let path = tmp_path("toolarge");
         let log = AdminIntentLog::open(&path).unwrap();
-
         let big_value = "x".repeat(4096);
         let args = IntentArgs::new().insert("data", JsonValue::String(big_value));
         let err = log.begin(IntentOp::ReplicaBootstrap, "admin", args);
@@ -677,7 +674,6 @@ mod tests {
             "expected TooLarge, got {:?}",
             err.err().map(|e| e.to_string())
         );
-
         let content = std::fs::read_to_string(&path).unwrap_or_default();
         assert!(
             content.lines().all(|l| l.trim().is_empty()),
@@ -693,11 +689,9 @@ mod tests {
             .begin(IntentOp::ReplicaBootstrap, "admin", IntentArgs::new())
             .unwrap();
         drop(h);
-
         let mut content = std::fs::read_to_string(&path).unwrap();
         content.push_str("not-valid-json\n");
         std::fs::write(&path, &content).unwrap();
-
         let log2 = AdminIntentLog::open(&path).unwrap();
         let unfinished = log2.list_unfinished();
         assert_eq!(unfinished.len(), 0);
@@ -729,7 +723,6 @@ mod tests {
     fn multi_process_posix_atomicity() {
         const LOG_PATH_ENV: &str = "INTENT_LOG_CHILD_PATH";
         const CHILD_OPS: u32 = 20;
-
         if let Ok(path) = std::env::var(LOG_PATH_ENV) {
             let log = AdminIntentLog::open(&path).unwrap();
             for _ in 0..CHILD_OPS {
@@ -740,7 +733,6 @@ mod tests {
             }
             return;
         }
-
         let dir = std::env::current_dir()
             .unwrap()
             .join(".red/tmp/admin-intent-log-tests");
@@ -750,7 +742,6 @@ mod tests {
             std::process::id(),
             crate::utils::now_unix_nanos()
         ));
-
         let log = AdminIntentLog::open(&path).unwrap();
 
         let exe = std::env::current_exe().unwrap();
@@ -766,7 +757,6 @@ mod tests {
 
         let mut child1 = spawn_child();
         let mut child2 = spawn_child();
-
         for _ in 0..CHILD_OPS {
             let h = log
                 .begin(IntentOp::ReplicaBootstrap, "parent", IntentArgs::new())
@@ -778,7 +768,6 @@ mod tests {
         let s2 = wait_child_with_deadline(&mut child2, "child2");
         assert!(s1.success(), "child1 exited with failure");
         assert!(s2.success(), "child2 exited with failure");
-
         let content = std::fs::read_to_string(&path).unwrap();
         let mut line_count = 0_usize;
         for (i, line) in content.lines().enumerate() {

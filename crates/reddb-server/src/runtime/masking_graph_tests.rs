@@ -232,7 +232,6 @@ fn a_shortest_path_shows_the_mask() {
             assert!(!hidden.contains(secret), "{algorithm} {secret}: {hidden}");
             assert!(shown.contains(secret), "{algorithm} {secret}: {shown}");
         }
-
         let guess = |name, role, label: &str| {
             let filter = format!(r#","edge_labels":["{label}"]"#);
             path(name, role, algorithm, &filter)

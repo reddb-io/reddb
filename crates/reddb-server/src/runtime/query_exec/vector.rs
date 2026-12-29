@@ -158,7 +158,6 @@ pub(crate) fn runtime_vector_matches(
         .store()
         .get_collection(&query.collection)
         .ok_or_else(|| RedDBError::NotFound(query.collection.clone()))?;
-
     stats.mode_requested = match query.mode {
         VectorSearchMode::Exact => "exact",
         VectorSearchMode::Approximate => "approximate",
@@ -331,7 +330,6 @@ pub(crate) fn runtime_vector_matches(
     let prepared_query = crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
     let k = query.k.max(1);
     let mut top = VectorTopK::new(k);
-
     let snapshot_blocks_sq8 = snapshot.as_ref().is_some_and(|ctx| {
         ctx.branch.is_some()
             || ctx.requires_index_fallback
@@ -396,7 +394,6 @@ pub(crate) fn runtime_vector_matches(
                     stats.access_path = "vector_exact_scan".to_string();
                     stats.mode_executed = "exact".to_string();
                 }
-
                 let mut compare = |id: EntityId,
                                    top: &mut VectorTopK,
                                    stats: &mut VectorQueryStats|
@@ -470,12 +467,10 @@ pub(crate) fn runtime_vector_matches(
                     rank(&entity);
                     Ok(VectorCandidate::Visited)
                 };
-
                 for &id in &changed {
                     crate::runtime::function_budget::charge(1)?;
                     compare(id, &mut top, stats)?;
                 }
-
                 let first_batch = rerank_left.unwrap_or(k.saturating_mul(4).max(64));
                 let mut batch_len = first_batch;
                 let mut sort_batch = true;
@@ -608,7 +603,6 @@ pub(crate) fn runtime_vector_matches(
             )
         })
     });
-
     let physical = sq8_builder.is_some();
     let mut consider = |entity: &UnifiedEntity,
                         preloaded_metadata: Option<Option<&Metadata>>|
@@ -1000,7 +994,6 @@ mod b50_cold_vector_metadata_tests {
                 let rt = RedDBRuntime::with_options(open_opts()).expect("open initial");
                 rt.execute_query("CREATE VECTOR emb DIM 4 METRIC cosine")
                     .expect("create vector collection");
-
                 for i in 0..6usize {
                     let y = 0.01 * (i as f32 + 1.0);
                     let res = rt
@@ -1043,7 +1036,6 @@ mod b50_cold_vector_metadata_tests {
                     ))
                     .expect("insert non-matching vector");
                 }
-
                 let live_exact = rt
                     .execute_query(
                         "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
@@ -1071,7 +1063,6 @@ mod b50_cold_vector_metadata_tests {
                     rt.checkpoint().expect("checkpoint");
                 }
             }
-
             let rt = RedDBRuntime::with_options(open_opts()).expect("cold reopen");
             if paged && explicit_checkpoint {
                 let mgr = rt
@@ -1084,7 +1075,6 @@ mod b50_cold_vector_metadata_tests {
                     "{label}: reopened bounded collection must be cold-backed on disk"
                 );
             }
-
             let cold_exact_1 = rt
                 .execute_query(
                     "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
@@ -1123,7 +1113,6 @@ mod b50_cold_vector_metadata_tests {
                 stats_1.metadata_rejected, 60,
                 "{label}: cold exact #1 metadata_rejected should be 60, not 72"
             );
-
             let cold_exact_2 = rt
                 .execute_query(
                     "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
@@ -1140,7 +1129,6 @@ mod b50_cold_vector_metadata_tests {
                 contents_2.iter().all(|c| c.starts_with("with-tech-")),
                 "{label}: unexpected SQ8 cold results: {contents_2:?}"
             );
-
             let cold_approx = rt
                 .execute_query(
                     "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
@@ -1164,7 +1152,6 @@ mod b50_cold_vector_metadata_tests {
                 60,
                 "{label}: TurboQuant approximate metadata_rejected should be 60"
             );
-
             for id in &tech_ids {
                 let md = rt
                     .db()
@@ -1229,7 +1216,6 @@ mod b50_cold_vector_metadata_tests {
             }
             rt.checkpoint().expect("checkpoint");
         }
-
         let rt = RedDBRuntime::with_options(open_opts()).expect("reopen");
         assert!(
             rt.db()
@@ -1568,7 +1554,6 @@ mod b144_vector_topk_tests {
             .map(|row| UnifiedEntity::vector(store.next_entity_id(), "v", values(row)))
             .collect();
         store.bulk_insert("v", entities).expect("bulk insert");
-
         for row in [42, SQ8_SCORE_BLOCK + 1, MANY - 1] {
             for limit in [1, 10, 100, 300, SQ8_SCORE_BLOCK + 10] {
                 let sql = |mode: &str| {
@@ -1828,7 +1813,6 @@ mod b234_vector_cache_snapshot_tests {
         let (hits, stats) = search(&rt, &late, APPROXIMATE, true);
         assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
         assert_eq!(hits, late_hits, "approximate search after the write");
-
         assert_eq!(
             search(&rt, &early, EXACT, true).0,
             early_hits,
@@ -2096,7 +2080,6 @@ mod b234_vector_cache_snapshot_tests {
             assert_eq!(copied(), ROWS as u64, "new copy after: {step}");
             assert!(examined < ROWS as u64, "{step}: read {examined} rows");
         }
-
         rt.checkpoint().expect("checkpoint");
         run("DELETE FROM v WHERE content = 'c2'");
         let (found, examined) = check(&rt, "checkpoint and delete");

@@ -62,7 +62,6 @@ async fn a_new_replica_copies_more_than_one_message_can_hold() {
         Arc::new(AuthStore::new(AuthConfig::default())),
     );
     let server = tokio::spawn(async move { server.serve_on(listener).await.expect("gRPC server") });
-
     let part = directory.path().join("replica.rdb.first-copy-abc123");
     std::fs::write(&part, vec![7u8; 1024 * 1024]).expect("write part");
 
@@ -238,7 +237,6 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
         "the copy was too fast for this test: {:?}, {writes} writes",
         started.elapsed()
     );
-
     primary
         .execute_query("INSERT INTO counters (id, n) VALUES (999999, 1)")
         .expect("last write");
@@ -383,7 +381,6 @@ async fn a_replica_stops_copying_when_it_needs_an_update() {
     }
     assert_eq!(counters(&replica), old);
     stop(replica).await.expect("stop the replica");
-
     let replication = primary.primary_replication().expect("primary");
     for row in 0..60 {
         primary

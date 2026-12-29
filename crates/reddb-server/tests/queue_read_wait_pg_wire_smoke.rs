@@ -25,7 +25,6 @@ async fn start_server() -> ServerHandle {
         bind_addr: addr.to_string(),
         ..PgWireConfig::default()
     };
-
     let runtime_for_task = Arc::clone(&runtime);
     let join = tokio::spawn(async move {
         start_pg_wire_listener_on(listener, cfg, runtime_for_task)
@@ -210,7 +209,6 @@ async fn pg_wire_wait_cancellation_returns_explicit_error_not_empty_timeout() {
 
     exec_ok(&mut stream, "CREATE QUEUE qpg_cancel").await;
     exec_ok(&mut stream, "QUEUE GROUP CREATE qpg_cancel workers").await;
-
     let registry = Arc::clone(&h.runtime.queue_wait_registry());
     let canceler = tokio::spawn(async move {
         sleep(Duration::from_millis(150)).await;
@@ -240,7 +238,6 @@ async fn pg_wire_wait_cancellation_returns_explicit_error_not_empty_timeout() {
         "cancellation must not deliver rows, frames={:?}",
         frame_tags(&frames)
     );
-
     h.runtime.queue_wait_registry().reset_cancelled();
 }
 

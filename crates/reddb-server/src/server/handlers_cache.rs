@@ -1025,9 +1025,7 @@ mod tests {
             ))["stored"],
             4
         );
-
         std::thread::sleep(Duration::from_millis(15));
-
         let miss_resp = request(
             &server,
             "POST",
@@ -1053,7 +1051,6 @@ mod tests {
             assert!(miss_entries[idx]["version"].is_null());
             assert_eq!(miss_entries[idx]["stale"], false);
         }
-
         let query_keys = vec![
             escaped_key,
             "k_bin",
@@ -1072,12 +1069,10 @@ mod tests {
             .extra_headers
             .iter()
             .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
-
         let raw_body = String::from_utf8(resp.body.to_vec()).expect("utf8 json");
         let parsed = value(resp);
         let entries = parsed["entries"].as_array().expect("mixed entries");
         assert_eq!(entries.len(), query_keys.len());
-
         for idx in [0, 6] {
             assert_eq!(entries[idx]["key"], escaped_key);
             assert_eq!(
@@ -1093,7 +1088,6 @@ mod tests {
                 .is_some_and(|ttl| (0..=600_000).contains(&ttl)));
         }
         assert_eq!(entries[0]["ttl_ms"], entries[6]["ttl_ms"]);
-
         for idx in [1, 3] {
             assert_eq!(entries[idx]["key"], "k_bin");
             assert_eq!(
@@ -1106,7 +1100,6 @@ mod tests {
             assert!(entries[idx]["ttl_ms"].is_null());
             assert_eq!(entries[idx]["stale"], false);
         }
-
         for (idx, expected_key) in [(2, "missing_mid"), (4, "k_expiring"), (7, "missing_mid")] {
             assert_eq!(entries[idx]["key"], expected_key);
             assert!(entries[idx]["value"].is_null());
@@ -1116,17 +1109,14 @@ mod tests {
             assert!(entries[idx]["version"].is_null());
             assert_eq!(entries[idx]["stale"], false);
         }
-
         assert_eq!(entries[5]["key"], "k_empty");
         assert_eq!(entries[5]["value"], "");
         assert_eq!(entries[5]["size_bytes"], 0);
         assert_eq!(entries[5]["stale"], false);
-
         let canonical = crate::serde_json::from_str::<JsonValue>(&raw_body)
             .expect("valid crate json")
             .to_string_compact();
         assert_eq!(raw_body, canonical);
-
         for bad_body in [
             r#"{"keys":["k_bin",""]}"#,
             r#"{"keys":["k_bin","bad\u0000key"]}"#,
@@ -1138,7 +1128,6 @@ mod tests {
                 "expected 400 for {bad_body}"
             );
         }
-
         let single_miss = request(&server, "GET", "/cache/ns/b101/not-here", "", None);
         assert_eq!(single_miss.status, 200);
         assert_eq!(single_miss.content_type, "application/json");

@@ -93,7 +93,6 @@ pub(super) fn delete_to_select_sql(sql: &str, columns: &str) -> Option<String> {
     let from_idx = lowered.find(" from ")?;
     let after_from = &trimmed[from_idx + " from ".len()..];
     let after_from_lc = &lowered[from_idx + " from ".len()..];
-
     let mut body = after_from.to_string();
     if let Some(pos) = find_top_level_keyword(after_from_lc, "returning") {
         body.truncate(pos);

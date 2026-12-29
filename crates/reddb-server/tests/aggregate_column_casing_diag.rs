@@ -34,13 +34,10 @@ fn aggregate_column_name_casing_diag() {
     seed(&rt);
 
     println!("\n===== AGGREGATE COLUMN-NAME CASING DIAGNOSTIC =====\n");
-
     let count_lower_plain = run(&rt, "count-lower-plain", "SELECT count(*) FROM t");
     let count_upper_plain = run(&rt, "COUNT-upper-plain", "SELECT COUNT(*) FROM t");
-
     let sum_lower_plain = run(&rt, "sum-lower-plain", "SELECT sum(amount) FROM t");
     let sum_upper_plain = run(&rt, "SUM-upper-plain", "SELECT SUM(amount) FROM t");
-
     let count_lower_group = run(
         &rt,
         "count-lower-groupby",
@@ -61,14 +58,12 @@ fn aggregate_column_name_casing_diag() {
         "SUM-upper-groupby",
         "SELECT SUM(amount) FROM t GROUP BY id",
     );
-
     let count_lower_sub = run(
         &rt,
         "count-lower-subquery",
         "SELECT (SELECT count(*) FROM t) AS dummy FROM t LIMIT 1",
     );
     let _ = &count_lower_sub;
-
     let count_lower_mixed = run(
         &rt,
         "count-lower-multi",
@@ -88,7 +83,6 @@ fn aggregate_column_name_casing_diag() {
     println!("COUNT mixed : lower={count_lower_mixed:?}");
     println!("SUM   mixed : lower={sum_lower_mixed:?}");
     println!("===================\n");
-
     let agg_of = |names: &[String], prefix: &str| -> String {
         names
             .iter()
@@ -119,7 +113,6 @@ fn aggregate_column_name_casing_diag() {
         println!("  {label:<24} -> {name:?}");
     }
     println!();
-
     let count_keys: Vec<&String> = observed
         .iter()
         .filter(|(l, _)| l.to_ascii_lowercase().contains("count"))
@@ -136,7 +129,6 @@ fn aggregate_column_name_casing_diag() {
 
     println!("COUNT keys consistent across all forms? {count_consistent} ({count_keys:?})");
     println!("SUM   keys consistent across all forms? {sum_consistent} ({sum_keys:?})");
-
     assert!(
         count_consistent && sum_consistent,
         "INCONSISTENT aggregate column-name casing reproduced. See per-form keys above."

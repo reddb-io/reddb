@@ -132,7 +132,6 @@ async fn streams_check_their_own_connections_transaction() {
                 serde_json::from_slice(&error.payload).expect("stream error");
             assert_eq!(body["code"], "stream_in_transaction_unsupported");
         }
-
         let mut observer = TcpStream::connect(addr).await.expect("observer socket");
         handshake_anonymous(&mut observer).await;
         observer
@@ -269,7 +268,6 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
         .collect();
     let inserted = store.bulk_insert("sink", rows).expect("stream rows");
     assert_eq!(inserted.len(), 1024);
-
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let mut socket = TcpStream::connect(addr).await.expect("stream socket");
         handshake_anonymous(&mut socket).await;
@@ -369,7 +367,6 @@ async fn ac1_open_input_write_chunks_then_stream_end() {
     let ack = read_frame(&mut sock).await;
     assert_eq!(ack.kind, MessageKind::OpenAck);
     assert_eq!(ack.stream_id, 7);
-
     sock.write_all(&encode_frame(&chunk_frame(
         10,
         7,
@@ -408,7 +405,6 @@ async fn ac1_open_input_write_chunks_then_stream_end() {
     let snap = v["stats"]["snapshot_lsn"].as_u64().unwrap();
     let committed = v["stats"]["committed_rid"].as_u64().unwrap();
     assert!(committed >= snap, "committed_rid must not precede snapshot");
-
     let qr = runtime
         .execute_query("SELECT name FROM sink ORDER BY id ASC")
         .expect("scan");
@@ -427,7 +423,6 @@ async fn ac2_input_and_output_stream_coexist() {
     }
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
-
     sock.write_all(&encode_frame(&open_output_frame(
         20,
         9,
@@ -484,7 +479,6 @@ async fn ac3_error_on_chunk_emits_one_stream_error_prior_durable() {
         .unwrap();
     let ack = read_frame(&mut sock).await;
     assert_eq!(ack.kind, MessageKind::OpenAck);
-
     sock.write_all(&encode_frame(&chunk_frame(
         10,
         7,
@@ -510,12 +504,10 @@ async fn ac3_error_on_chunk_emits_one_stream_error_prior_durable() {
     let v: serde_json::Value = serde_json::from_slice(&err.payload).unwrap();
     assert_eq!(v["code"].as_str(), Some("invalid_row"));
     assert!(v["recoverable_rid"].as_u64().is_some());
-
     let qr = runtime
         .execute_query("SELECT name FROM sink WHERE id = 1")
         .expect("scan");
     assert_eq!(qr.result.records.len(), 1);
-
     let ping = Frame::new(MessageKind::Ping, 99, vec![]);
     sock.write_all(&encode_frame(&ping)).await.unwrap();
     let pong = read_frame(&mut sock).await;
@@ -533,7 +525,6 @@ async fn ac4_stream_cancel_keeps_prior_chunks_durable() {
         .unwrap();
     let ack = read_frame(&mut sock).await;
     assert_eq!(ack.kind, MessageKind::OpenAck);
-
     sock.write_all(&encode_frame(&chunk_frame(
         10,
         7,
@@ -557,7 +548,6 @@ async fn ac4_stream_cancel_keeps_prior_chunks_durable() {
     let v: serde_json::Value = serde_json::from_slice(&end.payload).unwrap();
     assert_eq!(v["stats"]["cancelled"].as_bool(), Some(true));
     assert_eq!(v["stats"]["row_count"].as_u64(), Some(1));
-
     let qr = runtime
         .execute_query("SELECT name FROM sink WHERE id = 7")
         .expect("scan");

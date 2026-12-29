@@ -200,7 +200,6 @@ fn migrate_and_revert_round_trip_preserves_a_populated_store_byte_for_byte() {
     let dir = temp_dir("round_trip");
     let path = dir.path().join("data.rdb");
     let page_id = populate(&path, 8);
-
     revert_to_sidecars(&path).expect("revert to sidecars");
     assert!(sidecars_present(&path), "revert must write the sidecars");
     let legacy_bytes = fs::read(&path).expect("read legacy data file");
@@ -208,7 +207,6 @@ fn migrate_and_revert_round_trip_preserves_a_populated_store_byte_for_byte() {
         fs::read(retired::pager_header_shadow_path_v0(&path)).expect("read header shadow");
     let legacy_meta =
         fs::read(retired::pager_meta_shadow_path_v0(&path)).expect("read meta shadow");
-
     match Pager::open_default(&path) {
         Ok(_) => panic!("a legacy sidecar store must not open"),
         Err(err) => {
@@ -216,7 +214,6 @@ fn migrate_and_revert_round_trip_preserves_a_populated_store_byte_for_byte() {
             assert!(err.to_string().contains("migration tool"));
         }
     }
-
     let report = migrate_to_zoned(&path).expect("migrate to zoned");
     assert!(!report.removed_sidecars.is_empty());
     assert!(!report.header_recovered_from_shadow);
@@ -226,7 +223,6 @@ fn migrate_and_revert_round_trip_preserves_a_populated_store_byte_for_byte() {
         "migration must retain a rollback point"
     );
     assert_rows_readable(&path, page_id, 8);
-
     revert_to_sidecars(&path).expect("revert again");
     assert_eq!(
         fs::read(&path).expect("read reverted data file"),
@@ -348,7 +344,6 @@ fn migration_recovers_the_header_from_the_shadow_when_page_zero_is_torn() {
     let path = dir.path().join("data.rdb");
     let page_id = populate(&path, 3);
     revert_to_sidecars(&path).expect("revert to sidecars");
-
     let mut torn = fs::read(&path).expect("read data file");
     torn[32..36].copy_from_slice(&[0, 0, 0, 0]);
     fs::write(&path, &torn).expect("write torn page 0");
@@ -371,7 +366,6 @@ fn migrating_a_zoned_store_is_refused_rather_than_discarding_its_superblocks() {
         Ok(_) => panic!("a zoned store must not be migrated again"),
         Err(err) => assert!(matches!(err, ZoneMigrationError::NotALegacyStore(_))),
     }
-
     fs::write(retired::pager_header_shadow_path_v0(&path), [0u8; 16_384]).expect("stray sidecar");
     match migrate_to_zoned(&path) {
         Ok(_) => panic!("a zoned store must not be migrated again"),

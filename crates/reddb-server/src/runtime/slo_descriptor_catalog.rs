@@ -33,7 +33,6 @@ pub fn create(
     validate_path(path)?;
     validate_target(target)?;
     validate_window_ms(window_ms)?;
-
     let metric_entries = super::metric_descriptor_catalog::list(store);
     let metric = metric_entries
         .iter()

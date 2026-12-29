@@ -287,32 +287,26 @@ impl RingBufferContext {
     pub fn bulk_write() -> Self {
         Self::new(BufferAccessStrategy::BulkWrite)
     }
-
     #[inline]
     pub const fn strategy(&self) -> BufferAccessStrategy {
         self.strategy
     }
-
     #[inline]
     pub const fn max_pages(&self) -> usize {
         self.max_pages
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.ring.len()
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.ring.is_empty()
     }
-
     #[inline]
     pub const fn recycled_pages(&self) -> u64 {
         self.recycled_pages
     }
-
     #[inline]
     pub const fn protected_hot_pages(&self) -> u64 {
         self.protected_hot_pages
@@ -477,14 +471,12 @@ impl EvictionHand {
     fn clear_samples(&mut self) {
         self.countdown = 0;
     }
-
     #[inline]
     fn invalidate_page(&mut self, page_id: u32) {
         if self.countdown > 0 && (self.sample_a == page_id || self.sample_b == page_id) {
             self.countdown = 0;
         }
     }
-
     #[inline]
     fn reset_all(&mut self) {
         *self = Self::default();
@@ -568,7 +560,6 @@ impl ShardMeta {
             capacity,
         }
     }
-
     #[inline]
     fn mark_visited(&self, slot: usize) {
         if let Some(b) = self.visited_bit(slot) {
@@ -588,7 +579,6 @@ impl ShardMeta {
             }
         }
     }
-
     #[inline]
     fn mark_visited_if_tagged(&self, slot: usize, page_id: u32) -> bool {
         let Some(cell) = self.slot_state_cell(slot) else {
@@ -620,7 +610,6 @@ impl ShardMeta {
             false
         }
     }
-
     #[inline]
     fn is_visited(&self, slot: usize) -> bool {
         if let Some(cell) = self.slot_state_cell(slot) {
@@ -632,7 +621,6 @@ impl ShardMeta {
             .map(|b| b.load(Ordering::Relaxed))
             .unwrap_or(false)
     }
-
     #[inline]
     fn clear_visited(&self, slot: usize) {
         if let Some(b) = self.visited_bit(slot) {
@@ -660,7 +648,6 @@ impl ShardMeta {
             .map(|t| t.load(Ordering::Relaxed))
             .unwrap_or(TAG_EMPTY)
     }
-
     #[inline]
     fn occupy(&self, slot: usize, page_id: u32) {
         if let Some(t) = self.tag_slot(slot) {
@@ -675,7 +662,6 @@ impl ShardMeta {
             cell.store(pack_slot_state(page_id, false, next_gen), Ordering::Relaxed);
         }
     }
-
     #[inline]
     fn vacate(&self, slot: usize) {
         if let Some(t) = self.tag_slot(slot) {
@@ -716,7 +702,6 @@ impl ShardMeta {
             }
         }
     }
-
     #[inline]
     fn visited_bit(&self, slot: usize) -> Option<&AtomicBool> {
         if slot >= self.capacity {
@@ -726,7 +711,6 @@ impl ShardMeta {
             .get(slot / CACHE_LINE)
             .map(|line| &line.0[slot % CACHE_LINE])
     }
-
     #[inline]
     fn tag_slot(&self, slot: usize) -> Option<&AtomicU32> {
         if slot >= self.capacity {
@@ -736,7 +720,6 @@ impl ShardMeta {
             .get(slot / TAGS_PER_LINE)
             .map(|line| &line.0[slot % TAGS_PER_LINE])
     }
-
     #[inline]
     fn slot_state_cell(&self, slot: usize) -> Option<&AtomicU64> {
         if slot >= self.capacity {
@@ -813,14 +796,12 @@ impl AtomicCacheStats {
             .hits
             .fetch_add(1, Ordering::Relaxed);
     }
-
     #[inline]
     fn record_miss(&self) {
         self.stripes[current_stat_stripe()]
             .misses
             .fetch_add(1, Ordering::Relaxed);
     }
-
     #[inline]
     fn record_owned_clone_hit(&self) {
         self.stripes[current_stat_stripe()]
@@ -914,7 +895,6 @@ impl PageCacheShard {
             dirty_evictions: AtomicU64::new(0),
         }
     }
-
     #[inline]
     fn inc_len(&self, delta: usize) {
         if delta == 0 {
@@ -925,7 +905,6 @@ impl PageCacheShard {
             total.0.fetch_add(delta, Ordering::Relaxed);
         }
     }
-
     #[inline]
     fn dec_len(&self, delta: usize) {
         if delta == 0 {
@@ -941,7 +920,6 @@ impl PageCacheShard {
         self.set_refault_rewind_enabled(enabled);
         self
     }
-
     #[inline]
     pub fn refault_rewind_enabled(&self) -> bool {
         self.refault_rewind_enabled.load(Ordering::Relaxed)
@@ -960,12 +938,10 @@ impl PageCacheShard {
     pub fn dirty_evictions(&self) -> u64 {
         self.dirty_evictions.load(Ordering::SeqCst)
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.len.load(Ordering::Relaxed)
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -995,7 +971,6 @@ impl PageCacheShard {
         }
         page
     }
-
     #[inline]
     pub fn with_page<R>(
         &self,
@@ -1024,7 +999,6 @@ impl PageCacheShard {
 
         #[cfg(test)]
         tests::after_slot_lookup();
-
         let entries = cache_read(&self.entries);
         if let Some(entry) = entries
             .get(slot)
@@ -1125,7 +1099,6 @@ impl PageCacheShard {
             let index = cache_read(&self.index);
             if let Some(&slot) = index.get(&page_id) {
                 drop(index);
-
                 let mut entries = cache_write(&self.entries);
                 if let Some(Some(entry)) = entries.get_mut(slot) {
                     if replace_existing {
@@ -1138,14 +1111,11 @@ impl PageCacheShard {
                 return None;
             }
         }
-
         let mut evicted = None;
-
         let current_len = self.len();
         if current_len >= self.target.load(Ordering::Relaxed) {
             evicted = self.evict(None, train_refault.then_some(page_id));
         }
-
         let slot = {
             let mut free_slots = cache_lock(&self.free_slots);
             if let Some(slot) = free_slots.pop() {
@@ -1158,26 +1128,21 @@ impl PageCacheShard {
                 slot
             }
         };
-
         {
             let mut entries = cache_write(&self.entries);
-
             while entries.len() <= slot {
                 entries.push(None);
             }
 
             entries[slot] = Some(CacheEntry::new(page_id, page, dirty));
         }
-
         {
             let mut index = cache_write(&self.index);
             if index.insert(page_id, slot).is_none() {
                 self.inc_len(1);
             }
         }
-
         self.meta.occupy(slot, page_id);
-
         {
             let mut fifo = cache_lock(&self.fifo);
             fifo.push_back(page_id);
@@ -1235,12 +1200,10 @@ impl PageCacheShard {
             }
         }
         let mut attempts = 0;
-
         loop {
             if attempts >= fifo_len * 2 {
                 return None;
             }
-
             if hand.pos >= fifo_len {
                 hand.pos = 0;
             }
@@ -1253,7 +1216,6 @@ impl PageCacheShard {
             }
             let page_id = fifo[hand.pos];
             attempts += 1;
-
             let slot = {
                 let index = cache_read(&self.index);
                 match index.get(&page_id) {
@@ -1264,7 +1226,6 @@ impl PageCacheShard {
                     }
                 }
             };
-
             let should_evict = {
                 let entries = cache_read(&self.entries);
                 match entries.get(slot).and_then(|e| e.as_ref()) {
@@ -1312,16 +1273,13 @@ impl PageCacheShard {
                 }
                 (entry.page, entry.dirty)
             };
-
             self.meta.vacate(slot);
-
             {
                 let mut index = cache_write(&self.index);
                 if index.remove(&page_id).is_some() {
                     self.dec_len(1);
                 }
             }
-
             fifo.remove(hand.pos);
             if refault_enabled {
                 if let Some(incoming_id) = incoming {
@@ -1345,17 +1303,14 @@ impl PageCacheShard {
                     }
                 }
             }
-
             {
                 let mut free_slots = cache_lock(&self.free_slots);
                 free_slots.push(slot);
             }
-
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
             if dirty {
                 self.stats.writebacks.fetch_add(1, Ordering::Relaxed);
             }
-
             if dirty {
                 return Some(evicted_page);
             } else {
@@ -1444,14 +1399,11 @@ impl PageCacheShard {
             self.dec_len(1);
             slot
         };
-
         let entry = {
             let mut entries = cache_write(&self.entries);
             entries.get_mut(slot).and_then(|e| e.take())
         };
-
         self.meta.vacate(slot);
-
         {
             let mut fifo = cache_lock(&self.fifo);
             let mut hand = cache_lock(&self.hand);
@@ -1463,7 +1415,6 @@ impl PageCacheShard {
             }
             hand.invalidate_page(page_id);
         }
-
         {
             let mut free_slots = cache_lock(&self.free_slots);
             free_slots.push(slot);
@@ -1488,7 +1439,6 @@ impl PageCacheShard {
 
         drop(entries);
         drop(index);
-
         for (page_id, _) in &dirty_pages {
             self.mark_clean(*page_id);
         }
@@ -1539,7 +1489,6 @@ impl PageCacheShard {
 
         drop(entries);
         drop(index);
-
         for (page_id, _) in &dirty_pages {
             self.mark_clean(*page_id);
         }
@@ -1724,7 +1673,6 @@ impl PageCache {
         self.set_refault_rewind_enabled(enabled);
         self
     }
-
     #[inline]
     pub fn refault_rewind_enabled(&self) -> bool {
         self.shards
@@ -1737,22 +1685,18 @@ impl PageCache {
             shard.set_refault_rewind_enabled(enabled);
         }
     }
-
     #[inline]
     pub fn shard_count(&self) -> usize {
         self.shards.len()
     }
-
     #[inline]
     fn shard_for(&self, page_id: u32) -> &PageCacheShard {
         &self.shards[(page_id as usize) & (self.shards.len() - 1)]
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.total_len.0.load(Ordering::Relaxed)
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -1810,7 +1754,6 @@ impl PageCache {
     pub fn get(&self, page_id: u32) -> Option<Page> {
         self.shard_for(page_id).get(page_id)
     }
-
     #[inline]
     pub fn with_page<R>(
         &self,
@@ -2434,14 +2377,11 @@ mod tests {
 
         assert!(cache.is_empty());
         assert_eq!(cache.capacity(), 100);
-
         cache.insert(1, make_page(1));
         assert_eq!(cache.len(), 1);
         assert!(cache.contains(1));
-
         let page = cache.get(1);
         assert!(page.is_some());
-
         let page = cache.get(999);
         assert!(page.is_none());
     }
@@ -2449,15 +2389,12 @@ mod tests {
     #[test]
     fn test_cache_eviction() {
         let cache = PageCacheShard::new(4);
-
         for i in 0..4 {
             cache.insert(i, make_page(i));
         }
 
         assert_eq!(cache.len(), 4);
-
         cache.insert(100, make_page(100));
-
         assert_eq!(cache.len(), 4);
         assert!(cache.contains(100));
     }
@@ -2465,15 +2402,11 @@ mod tests {
     #[test]
     fn test_cache_sieve_visited() {
         let cache = PageCacheShard::new(4);
-
         for i in 0..4 {
             cache.insert(i, make_page(i));
         }
-
         cache.get(0);
-
         cache.insert(100, make_page(100));
-
         assert!(cache.contains(0));
         assert!(cache.contains(100));
     }
@@ -2488,7 +2421,6 @@ mod tests {
         let dirty = cache.flush_dirty();
         assert_eq!(dirty.len(), 1);
         assert_eq!(dirty[0].0, 1);
-
         let dirty = cache.flush_dirty();
         assert_eq!(dirty.len(), 0);
     }
@@ -2499,13 +2431,9 @@ mod tests {
 
         cache.insert(1, make_page(1));
         cache.insert(2, make_page(2));
-
         assert!(cache.pin(1));
-
         cache.insert(3, make_page(3));
-
         assert!(cache.contains(1));
-
         assert!(cache.unpin(1));
     }
 
@@ -2526,10 +2454,8 @@ mod tests {
         let cache = PageCacheShard::new(100);
 
         cache.insert(1, make_page(1));
-
         cache.get(1);
         cache.get(1);
-
         cache.get(999);
 
         let stats = cache.stats();
@@ -2563,9 +2489,7 @@ mod tests {
         let mut page1_updated = make_page(1);
         page1_updated.as_bytes_mut()[100] = 0xBB;
         cache.insert(1, page1_updated);
-
         assert_eq!(cache.len(), 1);
-
         let retrieved = cache.get(1).unwrap();
         assert_eq!(retrieved.as_bytes()[100], 0xBB);
     }
@@ -2607,11 +2531,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<VisitedLine>(), CACHE_LINE);
         assert_eq!(std::mem::align_of::<TagLine>(), CACHE_LINE);
         assert_eq!(std::mem::size_of::<TagLine>(), CACHE_LINE);
-
         let meta = ShardMeta::new(200);
         assert_eq!(meta.visited.len(), 200usize.div_ceil(64));
         assert_eq!(meta.tag.len(), 200usize.div_ceil(16));
-
         meta.occupy(5, 42);
         assert_eq!(meta.tag(5), 42);
         assert!(!meta.is_visited(5));
@@ -2628,10 +2550,8 @@ mod tests {
         for i in 0..4 {
             cache.insert(i, make_page(i));
         }
-
         assert!(cache.get(0).is_some());
         assert!(cache.get(1).is_some());
-
         cache.insert(10, make_page(10));
         cache.insert(11, make_page(11));
 
@@ -2665,10 +2585,8 @@ mod tests {
         for p in PINNED..PINNED + DIRTY {
             cache.mark_dirty(p);
         }
-
         let dirty_written_back = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-
         let mut hitters = Vec::with_capacity(HITTERS);
         for h in 0..HITTERS {
             let cache = Arc::clone(&cache);
@@ -2681,7 +2599,6 @@ mod tests {
                 }
             }));
         }
-
         let mut inserters = Vec::with_capacity(INSERTERS);
         for w in 0..INSERTERS {
             let cache = Arc::clone(&cache);
@@ -2702,7 +2619,6 @@ mod tests {
                 }
             }));
         }
-
         for h in inserters {
             h.join()
                 .expect("inserter thread panicked (invariant broke)");
@@ -2711,11 +2627,9 @@ mod tests {
         for h in hitters {
             h.join().expect("hitter thread panicked (invariant broke)");
         }
-
         for p in 0..PINNED {
             assert!(cache.contains(p), "pinned page {p} missing after storm");
         }
-
         let dirty_resident = (PINNED..PINNED + DIRTY)
             .filter(|&p| cache.contains(p))
             .count();
@@ -2788,7 +2702,6 @@ mod tests {
         const WORKERS: usize = 10;
         const OPS: usize = 5_000;
         const CAPACITY: usize = 200_000;
-
         let mut fastest = [std::time::Duration::MAX; 3];
         for _ in 0..3 {
             for (case, workers) in [(0, 1), (1, WORKERS)] {
@@ -2799,7 +2712,6 @@ mod tests {
                 });
                 fastest[case] = fastest[case].min(took);
             }
-
             let legacy = Arc::new(legacy_baseline::LegacyPageCache::new(CAPACITY));
             let took = run_workload(WORKERS, OPS, move |id, page| {
                 legacy.insert(id, page.clone());
@@ -2813,7 +2725,6 @@ mod tests {
             "page_cache concurrency: sharded 1w={:?} sharded {}w={:?} legacy {}w={:?}",
             sharded_serial, WORKERS, sharded_parallel, WORKERS, legacy_parallel
         );
-
         assert!(
             sharded_parallel.as_nanos() < sharded_serial.as_nanos() * 7,
             "sharded cache did not scale: 1w={:?} {}w={:?}",
@@ -2821,7 +2732,6 @@ mod tests {
             WORKERS,
             sharded_parallel
         );
-
         assert!(
             sharded_parallel.as_nanos() * 12 < legacy_parallel.as_nanos() * 10,
             "sharded cache did not beat legacy baseline: sharded {}w={:?} legacy {}w={:?}",
@@ -2837,13 +2747,11 @@ mod tests {
         assert_eq!(BULK_READ_RING_PAGES, 16);
         assert_eq!(BULK_WRITE_RING_PAGES, 1024);
         assert!(std::mem::align_of::<PageCacheShard>() >= 128);
-
         let cache = PageCache::new(64);
         for hot_id in 0..48_u32 {
             cache.insert(hot_id, make_page(hot_id));
             assert!(cache.get(hot_id).is_some());
         }
-
         let mut ring = RingBufferContext::bulk_read();
         assert_eq!(ring.max_pages(), 16);
         for cold_id in 1000..1256_u32 {
@@ -2852,7 +2760,6 @@ mod tests {
                 .insert_if_absent_with_strategy(cold_id, make_page(cold_id), &mut ring)
                 .is_none());
         }
-
         let surviving_hot = (0..48_u32).filter(|&id| cache.contains(id)).count();
         assert_eq!(
             surviving_hot, 48,
@@ -2873,7 +2780,6 @@ mod tests {
             cache.insert_if_absent_with_strategy(cold_id, make_page(cold_id), &mut ring);
         }
         assert!(cache.get(500).is_some());
-
         for cold_id in 508..572_u32 {
             cache.insert_if_absent_with_strategy(cold_id, make_page(cold_id), &mut ring);
         }
@@ -2921,12 +2827,10 @@ mod tests {
     #[test]
     fn high_concurrency_16_and_32_thread_hot_hit_scaling_and_zero_lock_inversion() {
         use std::sync::{Arc, Barrier};
-
         let cache = Arc::new(PageCache::new(8_192));
         assert_eq!(cache.capacity(), 8_192);
         assert_eq!(cache.shard_count(), 128);
         assert!(std::mem::align_of::<PageCacheShard>() >= 128);
-
         for id in 1..=1_024_u32 {
             cache.insert(id, make_page(id));
             assert!(cache.get(id).is_some());
@@ -3052,7 +2956,6 @@ mod tests {
             let sum_cap: usize = cache.shards.iter().map(PageCacheShard::capacity).sum();
             assert_eq!(sum_cap, cap, "cap={cap} shard capacity sum mismatch");
             assert_eq!(cache.capacity(), cap);
-
             for pid in 0..sc as u32 {
                 assert!(cache.insert(pid, make_page(pid)).is_none());
             }
@@ -3077,7 +2980,6 @@ mod tests {
             assert_eq!(cache.len(), cap);
             assert_eq!(cache.dirty_count(), cap);
             assert!(cache.pin(1));
-
             let extra = (cap as u32) + 1;
             let evicted = cache.insert_dirty(extra, make_page(extra));
             assert!(
@@ -3101,7 +3003,6 @@ mod tests {
                 "cap={cap} flush_dirty_pages must find both"
             );
             assert_eq!(cache.dirty_count(), cap - 2);
-
             let ring_cache = PageCache::new(cap);
             let hot_count = cap - 2;
             for hot_id in 0..hot_count as u32 {
@@ -3128,7 +3029,6 @@ mod tests {
                     "cap={cap} hot page {hot_id} must remain protected from CustomRing(2) scan"
                 );
             }
-
             let dirty_ring_cache = PageCache::new(cap);
             let mut write_ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(2));
             let mut evicted_dirty = 0usize;
@@ -3171,7 +3071,6 @@ mod tests {
     #[test]
     fn sieve_staggered_refault_rewind_recovers_working_set_shift_on_shard_and_public_cache() {
         let shift_keys: Vec<u32> = (65..=96).cycle().take(3_200).collect();
-
         let (stock_hits, stock_stats) = run_shard_trace(false, 48, &shift_keys);
         assert_eq!(
             stock_hits, 0,
@@ -3179,7 +3078,6 @@ mod tests {
         );
         assert_eq!(stock_stats.hand_rewinds, 0);
         assert_eq!(stock_stats.refault_rewind_hits, 0);
-
         let (stagger_hits, stagger_stats) = run_shard_trace(true, 48, &shift_keys);
         assert!(
             stagger_hits >= 3_000,
@@ -3195,7 +3093,6 @@ mod tests {
             stagger_stats.refault_rewind_hits,
             stagger_stats.hand_rewinds
         );
-
         let run_public_shift = |enabled: bool| -> (usize, CacheStats) {
             let cache = PageCache::new(8_192).with_refault_rewind(enabled);
             assert_eq!(cache.shard_count(), 128);
@@ -3233,7 +3130,6 @@ mod tests {
         );
         assert!(pub_stagger_stats.hand_rewinds > 0);
         assert!(pub_stagger_stats.refault_rewind_hits > 0);
-
         let short_shift: Vec<u32> = (65..=96).cycle().take(320).collect();
         for touch in [0, 16, 32, 33, 48, 56, 63, 64] {
             let (hits, _) = run_shard_trace(true, touch, &short_shift);
@@ -3261,7 +3157,6 @@ mod tests {
             "one-pass cold scans must never trigger false refault hand rewinds"
         );
         assert_eq!(stagger_stats.refault_rewind_hits, 0);
-
         let cache = PageCache::new(64).with_refault_rewind(true);
         for hot in 0..48_u32 {
             assert!(cache.insert(hot, make_page(hot)).is_none());
@@ -3308,14 +3203,12 @@ mod tests {
             );
             assert!(stagger_stats.hand_rewinds > 0);
         }
-
         for truthy in ["1", "true", "TRUE", "yes", "On", " 1 "] {
             assert!(parse_refault_rewind_disabled_flag(truthy));
         }
         for falsy in ["", "0", "false", "no", "off"] {
             assert!(!parse_refault_rewind_disabled_flag(falsy));
         }
-
         let shard = PageCacheShard::new(8).with_refault_rewind(true);
         for k in 1..=8_u32 {
             assert!(shard.insert(k, make_page(k)).is_none());
@@ -3324,7 +3217,6 @@ mod tests {
         assert!(cache_lock(&shard.hand).countdown > 0);
         assert!(shard.remove(100).is_some());
         assert_eq!(cache_lock(&shard.hand).countdown, 0);
-
         let cache = PageCache::new(16).with_refault_rewind(true);
         for k in 0..24_u32 {
             let _ = cache.insert(k, make_page(k));
@@ -3436,7 +3328,6 @@ mod tests {
             }
         }
         let _guard = ResetGuard;
-
         TEST_SCAN_RING_DISABLED.with(|cell| cell.set(Some(false)));
         let before = scan_ring_stats_snapshot();
         assert!(before.enabled);
@@ -3462,7 +3353,6 @@ mod tests {
         assert!(after.recycled_pages_total > before.recycled_pages_total);
         assert!(after.protected_hot_pages_total > before.protected_hot_pages_total);
         assert!(after.bulk_write_pages_total >= before.bulk_write_pages_total + 13);
-
         TEST_SCAN_RING_DISABLED.with(|cell| cell.set(Some(true)));
         assert!(!scan_ring_strategy_enabled());
         assert!(!scan_ring_stats_snapshot().enabled);
@@ -3551,7 +3441,6 @@ mod tests {
             p.as_bytes_mut()[64] = (id as u8) + 10;
             shard.insert(id, p);
         }
-
         let mut miss_calls = 0usize;
         assert_eq!(
             shard.with_page(99, |p| {
@@ -3562,7 +3451,6 @@ mod tests {
         );
         assert_eq!(miss_calls, 0);
         assert_eq!(shard.stats().misses, 1);
-
         let mut hit_calls = 0usize;
         let byte = shard.with_page(0, |p| {
             hit_calls += 1;
@@ -3571,11 +3459,9 @@ mod tests {
         assert_eq!(byte, Some(10));
         assert_eq!(hit_calls, 1);
         assert_eq!(shard.stats().hits, 1);
-
         shard.insert(4, make_page(4));
         assert!(shard.contains(0));
         assert!(!shard.contains(1));
-
         let cache = PageCache::new(4);
         for id in 0..4_u32 {
             cache.insert(id, make_page(id));
@@ -3719,7 +3605,6 @@ mod tests {
         for &id in &hot_set {
             assert!(top_eight.contains(&id));
         }
-
         let cold = PageCache::new(4);
         assert!(cold.insert_prewarmed(10, make_page(10)));
         assert!(cold.insert_prewarmed(11, make_page(11)));
@@ -3805,35 +3690,29 @@ mod tests {
             cache.insert_dirty(id, make_page(id));
         }
         assert_exact(&cache);
-
         for id in 35..55u32 {
             let _ = cache.insert_prewarmed(id, make_page(id));
         }
         assert_exact(&cache);
-
         for id in 55..140u32 {
             let _ = cache.insert(id, make_page(id));
         }
         assert_exact(&cache);
-
         let mut ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(4));
         for id in 200..220u32 {
             let _ = cache.insert_if_absent_with_strategy(id, make_page(id), &mut ring);
         }
         assert_exact(&cache);
-
         for id in 100..230u32 {
             let _ = cache.remove(id);
         }
         assert_exact(&cache);
-
         for id in 300..364u32 {
             let _ = cache.insert(id, make_page(id));
         }
         assert_exact(&cache);
         cache.retarget(16);
         assert_exact(&cache);
-
         cache.clear();
         assert_exact(&cache);
         assert_eq!(cache.len(), 0);

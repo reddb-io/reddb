@@ -206,7 +206,6 @@ impl WireConnection {
         stream.write_all(&[msg_type]).map_err(|e| e.to_string())?;
         stream.write_all(payload).map_err(|e| e.to_string())?;
         stream.flush().map_err(|e| e.to_string())?;
-
         let mut header = [0u8; 5];
         stream.read_exact(&mut header).map_err(|e| e.to_string())?;
         let resp_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
@@ -236,7 +235,6 @@ impl WireConnection {
             let msg = String::from_utf8_lossy(&payload);
             return Err(PyRuntimeError::new_err(msg.to_string()));
         }
-
         Ok(String::from_utf8_lossy(&payload).to_string())
     }
 
@@ -310,7 +308,6 @@ impl WireConnection {
             let nrows = rows.len();
             let mut buf =
                 Vec::with_capacity(collection.len() + 6 + ncols * 20 + nrows * ncols * 12);
-
             buf.extend_from_slice(&(collection.len() as u16).to_le_bytes());
             buf.extend_from_slice(collection.as_bytes());
             buf.extend_from_slice(&(ncols as u16).to_le_bytes());
@@ -377,10 +374,8 @@ fn decode_wire_result_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> 
     }
 
     let mut pos = 0;
-
     let ncols = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
     pos += 2;
-
     let mut col_names = Vec::with_capacity(ncols);
     for _ in 0..ncols {
         let name_len = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
@@ -389,10 +384,8 @@ fn decode_wire_result_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> 
         pos += name_len;
         col_names.push(name);
     }
-
     let nrows = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
-
     let rows = PyList::empty(py);
     for _ in 0..nrows {
         let dict = PyDict::new(py);
@@ -468,9 +461,7 @@ fn wire_connect_tls(
     use std::io::BufReader;
 
     let mut root_store = rustls::RootCertStore::empty();
-
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
     if let Some(ca_path) = ca_cert {
         let ca_pem = std::fs::read(ca_path)
             .map_err(|e| PyRuntimeError::new_err(format!("read CA cert: {e}")))?;
@@ -496,7 +487,6 @@ fn wire_connect_tls(
     };
 
     let connector = std::sync::Arc::new(config);
-
     let (host, _port) = addr
         .rsplit_once(':')
         .ok_or_else(|| PyRuntimeError::new_err("addr must be host:port"))?;
@@ -574,7 +564,6 @@ fn reddb(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<high_level::TxClient>()?;
         m.add("helper_spec_version", high_level::HELPER_SPEC_VERSION)?;
     }
-
     m.add_function(wrap_pyfunction!(legacy_grpc_connect, m)?)?;
     m.add_function(wrap_pyfunction!(wire_connect, m)?)?;
     m.add_function(wrap_pyfunction!(wire_connect_tls, m)?)?;

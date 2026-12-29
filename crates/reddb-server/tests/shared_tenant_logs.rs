@@ -267,7 +267,6 @@ fn verify_shared_logs(schema_in_backup: bool) {
     if schema_in_backup {
         install_schema();
     }
-
     let manifest = primary
         .create_primary_replica_basebackup(64 * 1024)
         .unwrap()

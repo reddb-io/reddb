@@ -689,12 +689,10 @@ fn authorize_binding(
     let resolved = runtime.resolve_auth_with_identity(metadata);
     let auth = &resolved.result;
     let principal = resolved.identity.as_ref().map(|(id, _)| id);
-
     if binding.auth == GrpcAuthClass::Admin {
         crate::auth::middleware::check_permission(auth, false, true)
             .map_err(Status::permission_denied)?;
     }
-
     if binding.auth == GrpcAuthClass::Write
         && crate::server::route_catalog::reaches_beyond_a_tenant(binding.command_id)
     {
@@ -740,7 +738,6 @@ fn authorize_binding(
     crate::server::route_catalog::CommandAuthorizer::new(crate::server::command_catalog(), &engine)
         .authorize(&operation_context, binding.command_id)
         .map_err(|error| Status::unauthenticated(error.to_string()))?;
-
     if binding.auth == GrpcAuthClass::Write {
         runtime
             .runtime
@@ -997,7 +994,6 @@ mod tests {
         store.delete_user("alice").unwrap();
         ended(password_stream.next().await);
     }
-
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum PrePrGuard {
         NoGuard,

@@ -121,7 +121,6 @@ impl BootedNode {
             );
         }
         warn_plaintext_listeners(&config, &transport_set);
-
         let mut readiness = TransportReadiness::default();
         let mut front = Vec::new();
         let mut deferred = Vec::new();
@@ -164,7 +163,6 @@ impl BootedNode {
         let (runtime, auth_store, telemetry_guard) =
             build_runtime_and_auth_store(&config, db_options.clone())?;
         let backup_tasks = spawn_backup_tasks_if_configured(&db_options, &runtime);
-
         if matches!(
             shape,
             ServerShape::Router | ServerShape::Dual | ServerShape::Http
@@ -206,7 +204,6 @@ impl BootedNode {
 
         self.tokio_runtime.block_on(async move {
             spawn_lifecycle_signal_handler(signal_runtime).await;
-
             let mut transports = front;
             for descriptor in deferred {
                 if let Some(bound) = bind_deferred_transport(
@@ -218,7 +215,6 @@ impl BootedNode {
                     transports.push(bound);
                 }
             }
-
             context.readiness = readiness;
             let shared_grpc = build_shared_grpc_server(&context, &transports)?;
             context.grpc_server = shared_grpc;
@@ -690,7 +686,6 @@ fn attach_env_supervisor(
     let managed = std::env::var_os("REDDB_CLUSTER_VOTERS").is_some();
     let default_advertise = format!("http://{bind_addr}");
     let profile = runtime.db().options().replication.failover_profile;
-
     match crate::cluster::ClusterConfig::from_env(
         &default_node_id,
         &default_advertise,
@@ -1592,7 +1587,6 @@ mod tests {
             assert!(sup_cfg.lease_window_ms < cluster_cfg.failover_unreachable_ms);
             assert!(sup_cfg.election_timeout_base_ms >= sup_cfg.lease_window_ms);
         }
-
         let mut cluster_cfg = ClusterConfig::new(
             "cluster-1",
             "n1",

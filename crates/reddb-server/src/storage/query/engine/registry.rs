@@ -133,7 +133,6 @@ pub trait QueryEngine: Send + Sync {
         if level == 0 {
             return op;
         }
-
         let mut push_filter = TransformPushFilter::new();
         transform_op(&mut push_filter, op)
     }
@@ -239,7 +238,6 @@ impl QueryEngine for InMemoryEngine {
 
     fn execute(&self, op: Op, ctx: &QueryContext) -> Result<QueryResult, EngineError> {
         let start = Instant::now();
-
         let optimized = if ctx.optimization_level > 0 {
             self.optimize(op, ctx.optimization_level)
         } else {
@@ -247,10 +245,8 @@ impl QueryEngine for InMemoryEngine {
         };
 
         let planning_time = start.elapsed();
-
         let exec_start = Instant::now();
         let iter = self.execute_op(&optimized);
-
         let iter: Box<dyn BindingIterator> = if let Some(limit) = ctx.limit {
             Box::new(QueryIterSlice::limit(iter, limit))
         } else {
@@ -262,7 +258,6 @@ impl QueryEngine for InMemoryEngine {
         let mut stats = ExecutionStats::new();
         stats.planning_time = planning_time;
         stats.execution_time = exec_start.elapsed();
-
         let op_stats = OpStats::collect(&optimized);
         stats.join_count = op_stats.join_count as u64;
         stats.filter_count = op_stats.filter_count as u64;
@@ -303,7 +298,6 @@ fn binding_hash(binding: &Binding) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = DefaultHasher::new();
-
     let mut vars: Vec<_> = binding.all_vars();
     vars.sort_by_key(|v| v.name());
 

@@ -54,7 +54,6 @@ pub struct AsyncPromotionPool {
     queued_total: AtomicU64,
     dropped_total: AtomicU64,
     completed_total: AtomicU64,
-
     drain_budget: usize,
 }
 
@@ -241,7 +240,6 @@ mod tests {
                 evicted_oldest: true
             }
         );
-
         let mut seen = Vec::new();
         while let Some(r) = pool.queue.pop() {
             seen.push(r.key);
@@ -272,7 +270,6 @@ mod tests {
         for k in 0..5 {
             pool.schedule(req(&format!("k{k}")));
         }
-
         let deadline = Instant::now() + Duration::from_secs(2);
         while counter.load(Ordering::Relaxed) < 5 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -306,14 +303,12 @@ mod tests {
         }
 
         Arc::clone(&pool).shutdown();
-
         let deadline = Instant::now() + Duration::from_secs(2);
         while executed.load(Ordering::Relaxed) < 20 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
         assert_eq!(executed.load(Ordering::Relaxed), 20);
-
         let outcome = pool.schedule(req("late"));
         assert_eq!(
             outcome,
@@ -371,7 +366,6 @@ mod tests {
         for h in handles {
             h.await.unwrap();
         }
-
         let submitted = (producers * per_producer) as u64;
 
         let deadline = Instant::now() + Duration::from_secs(5);

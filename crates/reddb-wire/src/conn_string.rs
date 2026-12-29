@@ -333,7 +333,6 @@ pub fn parse_with_limits(
             ),
         ));
     }
-
     let normalised = apply_tls_param(normalise_scheme(uri))?;
     let uri = normalised.as_str();
 
@@ -359,7 +358,6 @@ pub fn parse_with_limits(
     if let Some(cluster) = try_parse_grpc_cluster(uri, &limits)? {
         return Ok(cluster);
     }
-
     if let Some(rest) = uri
         .strip_prefix("red://")
         .or_else(|| uri.strip_prefix("reds://"))

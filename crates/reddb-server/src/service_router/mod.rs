@@ -43,7 +43,6 @@ pub(crate) async fn serve_tcp_router(
         protocols = "grpc/http/wire",
         "in-process demux online"
     );
-
     let (grpc_tx, grpc_rx) = mpsc::channel::<TcpStream>(GRPC_DEMUX_CHANNEL_DEPTH);
     tokio::spawn(async move {
         if let Err(err) = grpc_server.serve_router_demux(grpc_rx).await {

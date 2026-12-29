@@ -419,7 +419,6 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
     assert_eq!(found(&runtime, "whole", &is_null("whole", "n")), Some(1));
     same_answers(&runtime, "checked");
     assert_eq!(root_page(&runtime, "whole", "whole_a_n"), root);
-
     for table in ["gaps", "whole"] {
         run(
             &runtime,

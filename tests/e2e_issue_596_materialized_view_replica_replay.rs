@@ -89,7 +89,6 @@ fn replica_replay_of_refresh_collection_matches_primary_row_for_row() {
 fn replica_replay_of_refresh_collection_matches_primary_row_for_row_impl() {
     let primary_path = temp_path("primary-rowforrow");
     let replica_path = temp_path("replica-rowforrow");
-
     let primary_rt = {
         let opts =
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary());
@@ -110,7 +109,6 @@ fn replica_replay_of_refresh_collection_matches_primary_row_for_row_impl() {
 
     let primary_snapshot = snapshot(&primary_store, BACKING);
     assert_eq!(primary_snapshot.len(), 2);
-
     let replica = RedDB::open(&replica_path).expect("open replica");
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -177,7 +175,6 @@ fn replica_replay_of_refresh_collection_is_idempotent_impl() {
             .expect("first replay"),
         ApplyOutcome::Applied
     );
-
     assert_eq!(
         applier
             .apply(&replica, &refresh_record, ApplyMode::Replica)
@@ -229,7 +226,6 @@ fn primary_refresh_materialized_view_emits_refresh_cdc_event_impl() {
 
     rt.execute_query("REFRESH MATERIALIZED VIEW mv_596")
         .expect("REFRESH");
-
     let events = rt.cdc_poll(cdc_before, 64);
     let refresh_events: Vec<_> = events
         .iter()

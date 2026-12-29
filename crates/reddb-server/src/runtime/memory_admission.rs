@@ -160,7 +160,6 @@ impl ClusterCheckpointWindow {
             active.changed = now;
             active.wal = wal;
         }
-
         if wal >= CLUSTER_DELTA_WAL_BYTES {
             return Some(BackgroundCheckpointSource::WalCap);
         }
@@ -1671,7 +1670,6 @@ mod tests {
         rt.execute_query("INSERT INTO attachments (id, payload) VALUES (1, 'initial')")
             .unwrap();
         rt.checkpoint().unwrap();
-
         let mut state = 0x1234_5678_u32;
         let text: String = (0..512 * 1024)
             .map(|_| {
@@ -1722,7 +1720,6 @@ mod tests {
             ))
             .unwrap();
         }
-
         let store = rt.db().store();
         let (rows, wal) = store.checkpoint_delta_progress(0, None).unwrap();
         assert!(rows < CLUSTER_DELTA_ROWS && wal > 0);
@@ -1844,7 +1841,6 @@ mod tests {
         let normal_cap = cluster_normal_row_cap(threshold);
         let repair_cap = cluster_repair_row_cap(threshold);
         let mut pending = None;
-
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
                 &mut pending,
@@ -1881,7 +1877,6 @@ mod tests {
             ),
             Some(BackgroundCheckpointSource::RowCap)
         );
-
         let mut repair_pending = None;
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
@@ -1934,14 +1929,12 @@ mod tests {
         let threshold = CLUSTER_DELTA_ROWS;
         let normal_cap = cluster_normal_row_cap(threshold);
         let repair_cap = cluster_repair_row_cap(threshold);
-
         let slow_elapsed = Duration::from_millis(2_237);
         let cooldown = cluster_checkpoint_cooldown(slow_elapsed);
         assert_eq!(cooldown, Duration::from_millis(11_185));
 
         let mut pending = None;
         ClusterCheckpointWindow::record_completed(&mut pending, t0, slow_elapsed);
-
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
                 &mut pending,
@@ -1966,7 +1959,6 @@ mod tests {
             ),
             None
         );
-
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
                 &mut pending,
@@ -2003,7 +1995,6 @@ mod tests {
             ),
             Some(BackgroundCheckpointSource::LargeDelta)
         );
-
         assert_eq!(
             ClusterCheckpointWindow::evaluate(
                 &mut pending,
@@ -2026,7 +2017,6 @@ mod tests {
         let repair_cap = cluster_repair_row_cap(threshold);
         let t0 = Instant::now();
         let mut pending = None;
-
         assert_eq!(
             ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 &mut pending,
@@ -2091,7 +2081,6 @@ mod tests {
         let repair_cap = cluster_repair_row_cap(threshold);
         let t0 = Instant::now();
         let mut pending = None;
-
         assert_eq!(
             ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 &mut pending,
@@ -2753,7 +2742,6 @@ mod tests {
             .expect("create table");
         let store = runtime.db().store();
         let manager = store.get_collection("big_unbacked").expect("collection");
-
         let rows = 33_000u64;
         let schema = manager.column_schema();
         let mut batch = Vec::with_capacity(rows as usize);
@@ -2779,7 +2767,6 @@ mod tests {
             !manager.has_backing(),
             "collection must start without paged backing"
         );
-
         let hold_store = std::sync::Arc::clone(&store);
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -2798,7 +2785,6 @@ mod tests {
         assert_eq!(after_busy.busy, 1);
         assert_eq!(after_busy.installed, 0);
         assert!(!manager.has_backing());
-
         std::thread::sleep(std::time::Duration::from_millis(8));
         runtime
             .checkpoint_before_statement()
@@ -2809,7 +2795,6 @@ mod tests {
             "must not spin during busy backoff window"
         );
         assert_eq!(during_backoff.busy, 1);
-
         release_tx.send(()).expect("release holder");
         holder.join().expect("join holder");
         std::thread::sleep(std::time::Duration::from_millis(65));
@@ -2936,7 +2921,6 @@ mod tests {
             runtime
                 .execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
                 .expect("create tenant index");
-
             let initial_rows = 16_000i64;
             for chunk_start in (0..initial_rows).step_by(500) {
                 let values = (chunk_start..chunk_start + 500)
@@ -2992,7 +2976,6 @@ mod tests {
             let p95 = all_lats[(all_lats.len() * 95) / 100];
             let p99 = all_lats[(all_lats.len() * 99) / 100];
             let max_lat = *all_lats.last().unwrap_or(&0);
-
             let store = runtime.db().store();
             let manager = store.get_collection("accounts").expect("accounts");
             let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -3030,10 +3013,8 @@ mod tests {
                     "expected off-lock staged cut to be accepted: {pp:?}"
                 );
             }
-
             drop(manager);
             drop(store);
-
             runtime.checkpoint().expect("final checkpoint");
             runtime.graceful_shutdown(true).expect("graceful shutdown");
             drop(runtime);
@@ -3309,7 +3290,6 @@ mod tests {
         runtime
             .execute_query("CREATE INDEX idx_items_grp ON items (grp)")
             .expect("create grp index");
-
         let base_rows = 34_000i64;
         for chunk in (0..base_rows).step_by(1000) {
             let values = (chunk..chunk + 1000)
@@ -3323,7 +3303,6 @@ mod tests {
                 .expect("seed base");
         }
         runtime.checkpoint().expect("publish base");
-
         let mut handles = Vec::new();
         for t in 0..4usize {
             let rt = runtime.clone();
@@ -3397,7 +3376,6 @@ mod tests {
             "edge 256 MiB budget must still run bounded off-lock sparse delta cleanly: {vd:?}"
         );
         drop(store);
-
         runtime.checkpoint().expect("final edge checkpoint");
         runtime.graceful_shutdown(true).expect("shutdown edge");
         drop(runtime);
@@ -3453,7 +3431,6 @@ mod tests {
         runtime
             .execute_query("CREATE INDEX idx_orders_tenant ON orders (tenant)")
             .expect("create tenant index");
-
         let initial_rows = 16_000i64;
         for chunk_start in (0..initial_rows).step_by(500) {
             let values = (chunk_start..chunk_start + 500)
@@ -3510,7 +3487,6 @@ mod tests {
         let p95 = all_lats[(all_lats.len() * 95) / 100];
         let p99 = all_lats[(all_lats.len() * 99) / 100];
         let max_lat = *all_lats.last().unwrap_or(&0);
-
         let store = runtime.db().store();
         let manager = store.get_collection("orders").expect("orders");
         let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -3549,7 +3525,6 @@ mod tests {
         );
         drop(manager);
         drop(store);
-
         runtime.checkpoint().expect("final checkpoint");
         runtime.graceful_shutdown(true).expect("graceful shutdown");
         drop(runtime);
@@ -3680,7 +3655,6 @@ mod tests {
         );
         drop(mgr);
         drop(store);
-
         runtime.checkpoint().expect("final checkpoint");
         runtime.graceful_shutdown(true).expect("shutdown");
         drop(runtime);
@@ -3752,7 +3726,6 @@ mod tests {
             }
             lats
         };
-
         let _ = insert_range(1, 56_000);
         runtime.checkpoint().expect("initial 56k checkpoint");
         let _ = crate::storage::unified::store::take_republished_collections();
@@ -3764,7 +3737,6 @@ mod tests {
             "m14_orders must be published before crossover"
         );
         let vd_before = store.volume_delta_telemetry();
-
         let _ = insert_range(56_001, 64_000);
         let mut crossover_lats = insert_range(64_001, 84_000);
         store.wait_for_in_flight_volume_delta("m14_orders", std::time::Duration::from_secs(30));
@@ -3850,7 +3822,6 @@ mod tests {
         let runtime = std::sync::Arc::new(
             RedDBRuntime::with_options(options).expect("open b78d handoff runtime"),
         );
-
         runtime
             .execute_query("CREATE TABLE b78d_t (id INT PRIMARY KEY, v INT)")
             .expect("create table");
@@ -3880,11 +3851,9 @@ mod tests {
             let stopped = std::sync::atomic::AtomicBool::new(false);
             rt_worker.execute_off_lock_volume_delta(vec![handoff], &stopped);
         });
-
         cut_ready_rx
             .recv_timeout(std::time::Duration::from_secs(15))
             .expect("worker reached after_data_cut");
-
         assert!(
             !store.is_volume_delta_in_flight("b78d_t"),
             "VolumeDeltaHandoff must release inside finish_cut before post-cut work"
@@ -3893,7 +3862,6 @@ mod tests {
             store.volume_delta_telemetry().completed,
             completed_before + 1
         );
-
         let wait_started = std::time::Instant::now();
         store.wait_for_in_flight_volume_delta("b78d_t", std::time::Duration::from_secs(5));
         assert!(
@@ -3929,7 +3897,6 @@ mod tests {
         let t0: i64 = 1_797_721_200_000_000_000;
         let mut expected_sum: i64 = 0;
         let mut expected_count: i64 = 0;
-
         for chunk_idx in 0..3i64 {
             let mut vals = Vec::new();
             for j in 0..20i64 {
@@ -3962,7 +3929,6 @@ mod tests {
             sealed_before >= 2,
             "explicit checkpoint should seal closed chunks, got {sealed_before}"
         );
-
         for chunk_idx in 3..5i64 {
             let mut vals = Vec::new();
             for j in 0..20i64 {
@@ -4008,7 +3974,6 @@ mod tests {
             sealed_before,
             "volume delta must skip seal_hypertable_chunks_for_checkpoint"
         );
-
         let agg = runtime
             .execute_query("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics")
             .expect("exact SQL agg after volume delta");
@@ -4020,7 +3985,6 @@ mod tests {
             agg.result.records[0].get("s"),
             Some(&Value::Integer(expected_sum))
         );
-
         let late_ts = t0 + 500_000_000;
         runtime
             .execute_query(&format!(
@@ -4041,7 +4005,6 @@ mod tests {
             agg_late.result.records[0].get("s"),
             Some(&Value::Integer(expected_sum))
         );
-
         runtime
             .checkpoint()
             .expect("explicit checkpoint after stream");
@@ -4093,7 +4056,6 @@ mod tests {
                 .expect("seed batch");
         }
         rt_srv.checkpoint().expect("publish base");
-
         let store_srv = rt_srv.db().store();
         store_srv.record_sparse_delta_phases_for_test(5, 10, 250, 2, 0);
         assert!(
@@ -4127,7 +4089,6 @@ mod tests {
             store_srv.collection_outgrowing_its_delta().is_none(),
             "heavy sorted delta cooldown must suppress redundant volume-only triggers under ample headroom"
         );
-
         let path_tight = dir.path().join("b78d_tight.rdb");
         let rt_tight = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path_tight)
@@ -4254,7 +4215,6 @@ mod tests {
         insert_pacing_rows(&rt, "hot_tbl", 1, 33_000);
         rt.checkpoint().expect("publish hot_tbl");
         let store = rt.db().store();
-
         let hold = store
             .claim_volume_delta_handoff_for_test("hot_tbl")
             .expect("hold");
@@ -4287,7 +4247,6 @@ mod tests {
             .try_into_volume_delta_handoff(store.clone())
             .ok()
             .expect("claim worker");
-
         insert_pacing_rows(&rt, "hot_tbl", 47_001, 400);
         let before = store.volume_delta_telemetry();
         assert_eq!(before.handoff_headroom_waits, 0);
@@ -4303,7 +4262,6 @@ mod tests {
         assert!(store.is_volume_delta_in_flight("hot_tbl"));
         assert_eq!(after.handoff_headroom_waits, before.handoff_headroom_waits);
         assert!(after.pace_skipped_unrelated >= before.pace_skipped_unrelated + 3);
-
         insert_pacing_rows(&rt, "side_tbl", 3, 2_000);
         store.reset_delta_sample_clock_for_test();
         let trigger = store
@@ -4313,7 +4271,6 @@ mod tests {
         assert!(store.volume_delta_telemetry().trigger_refs_critical > after.trigger_refs_critical);
         drop(trigger);
         assert_eq!(store.volume_delta_telemetry().handoff_headroom_waits, 0);
-
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 rt.execute_query("INSERT INTO hot_tbl (id, v) VALUES (47401, 1)")

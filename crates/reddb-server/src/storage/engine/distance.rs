@@ -13,7 +13,6 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
 
     let mut sum = 0.0f32;
     let len = a.len();
-
     let chunks = len / 4;
     for i in 0..chunks {
         let idx = i * 4;
@@ -23,7 +22,6 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
         let d3 = a[idx + 3] - b[idx + 3];
         sum += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
     }
-
     for i in (chunks * 4)..len {
         let d = a[i] - b[i];
         sum += d * d;
@@ -43,7 +41,6 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 
     let mut sum = 0.0f32;
     let len = a.len();
-
     let chunks = len / 4;
     for i in 0..chunks {
         let idx = i * 4;
@@ -52,7 +49,6 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
         sum += a[idx + 2] * b[idx + 2];
         sum += a[idx + 3] * b[idx + 3];
     }
-
     for i in (chunks * 4)..len {
         sum += a[i] * b[i];
     }

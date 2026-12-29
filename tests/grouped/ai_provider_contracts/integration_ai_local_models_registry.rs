@@ -220,7 +220,6 @@ fn trust_policy_defaults_to_disabled_and_rejects_unacknowledged_remote_code() {
     let (status, body) = send(&addr, "POST", "/ai/models", payload);
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("acknowledge_remote_code_risk"), "{body}");
-
     let bad = r#"{
         "name":"unsafe-model",
         "source":"some-org/risky",
@@ -232,7 +231,6 @@ fn trust_policy_defaults_to_disabled_and_rejects_unacknowledged_remote_code() {
     let (status, body) = send(&addr, "POST", "/ai/models", bad);
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("trust_policy"), "{body}");
-
     let safe = r#"{
         "name":"unsafe-model",
         "source":"some-org/risky",
@@ -255,7 +253,6 @@ fn update_rejects_missing_or_invalid_fields() {
     let (_db, addr) = spawn_persistent_http_server("ai-registry-update-invalid");
     let (status, _) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
     assert_eq!(status, 201);
-
     let other = r#"{
         "name":"ghost",
         "source":"x/y",
@@ -265,7 +262,6 @@ fn update_rejects_missing_or_invalid_fields() {
     }"#;
     let (status, body) = send(&addr, "PUT", "/ai/models/ghost", other);
     assert_eq!(status, 404, "{body}");
-
     let bad = r#"{
         "name":"minilm-l6-v2",
         "source":"sentence-transformers/all-MiniLM-L6-v2",
@@ -275,7 +271,6 @@ fn update_rejects_missing_or_invalid_fields() {
     }"#;
     let (status, body) = send(&addr, "PUT", "/ai/models/minilm-l6-v2", bad);
     assert_eq!(status, 400, "{body}");
-
     let mismatch = r#"{
         "name":"some-other-name",
         "source":"sentence-transformers/all-MiniLM-L6-v2",
@@ -286,7 +281,6 @@ fn update_rejects_missing_or_invalid_fields() {
     let (status, body) = send(&addr, "PUT", "/ai/models/minilm-l6-v2", mismatch);
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("does not match"), "{body}");
-
     let bumped = r#"{
         "name":"minilm-l6-v2",
         "source":"sentence-transformers/all-MiniLM-L6-v2",
@@ -315,7 +309,6 @@ fn registered_model_survives_runtime_handoff() {
     let addr = spawn_http_server(rt);
     let (status, _) = send(&addr, "POST", "/ai/models", MINIMAL_VALID);
     assert_eq!(status, 201);
-
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"name\":\"minilm-l6-v2\""), "{body}");

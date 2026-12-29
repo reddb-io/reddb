@@ -138,7 +138,6 @@ fn set_and_get_ttl_roundtrip() {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
     })
     .expect("create ok");
-
     q.execute(ExecuteQueryInput {
         query: "SELECT HYPERTABLE_SET_TTL('metrics', '7d') AS ok".into(),
     })
@@ -147,7 +146,6 @@ fn set_and_get_ttl_roundtrip() {
     let db = rt.db();
     let spec = db.hypertables().get("metrics").expect("spec");
     assert_eq!(spec.default_ttl_ns, Some(7 * 86_400_000_000_000));
-
     q.execute(ExecuteQueryInput {
         query: "SELECT HYPERTABLE_SET_TTL('metrics', null) AS ok".into(),
     })
@@ -169,7 +167,6 @@ fn chunks_expiring_within_horizon_previews_without_drop() {
         query: "INSERT INTO metrics (ts, v) VALUES (0, 1.0)".into(),
     })
     .expect("ins");
-
     let now_ns: i64 = 30 * 60 * 1_000_000_000;
     let horizon: i64 = 3_600_000_000_000;
     let r = q
@@ -184,7 +181,6 @@ fn chunks_expiring_within_horizon_previews_without_drop() {
         Value::Array(v) => assert_eq!(v.len(), 1, "one expiring chunk, got {v:?}"),
         other => panic!("expected Array, got {other:?}"),
     }
-
     let db = rt.db();
     assert_eq!(db.hypertables().show_chunks("metrics").len(), 1);
 }

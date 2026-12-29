@@ -673,7 +673,6 @@ mod tests {
             )
             .expect_err("tenant principal targeting Global must require cap");
         assert!(matches!(err, StreamError::CrossTenantDenied { .. }));
-
         let offset = reg
             .append_authorized(None, StreamScope::Global, "platform", None, "ok", false, 0)
             .expect("platform principal targeting global is same-scope");

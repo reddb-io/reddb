@@ -52,7 +52,6 @@ fn components_inline_over_plain_tables_recovers_two_islands() {
     let db = PersistentDbPath::new("issue_799_components_inline");
     let rt = db.open_runtime();
     setup_tables(&rt);
-
     for id in 1..=6 {
         insert_node(&rt, id);
     }
@@ -82,7 +81,6 @@ fn louvain_inline_over_plain_tables_recovers_two_communities() {
     let db = PersistentDbPath::new("issue_799_louvain_inline");
     let rt = db.open_runtime();
     setup_tables(&rt);
-
     for id in 1..=6 {
         insert_node(&rt, id);
     }
@@ -108,7 +106,6 @@ fn louvain_inline_over_plain_tables_recovers_two_communities() {
     assert_eq!(map["4"], map["5"]);
     assert_eq!(map["5"], map["6"]);
     assert_ne!(map["1"], map["4"]);
-
     let map2 = run_inline(
         &rt,
         "SELECT * FROM louvain(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges), resolution => 1.0)",
@@ -122,7 +119,6 @@ fn degree_centrality_inline_over_plain_tables_counts_endpoints() {
     let db = PersistentDbPath::new("issue_799_degree_inline");
     let rt = db.open_runtime();
     setup_tables(&rt);
-
     for id in 1..=3 {
         insert_node(&rt, id);
     }
@@ -148,7 +144,6 @@ fn inline_edges_wrong_shape_is_a_clear_error() {
     insert_node(&rt, 1);
     insert_node(&rt, 2);
     insert_edge(&rt, 1, 2);
-
     let err = rt
         .execute_query(
             "SELECT * FROM components(nodes => (SELECT id FROM gnodes), edges => (SELECT src FROM gedges))",
@@ -166,7 +161,6 @@ fn inline_result_cache_is_scoped_to_source_collections() {
     let db = PersistentDbPath::new("issue_799_inline_cache");
     let rt = db.open_runtime();
     setup_tables(&rt);
-
     for id in 1..=4 {
         insert_node(&rt, id);
     }
@@ -174,14 +168,11 @@ fn inline_result_cache_is_scoped_to_source_collections() {
     insert_edge(&rt, 3, 4);
 
     let sql = "SELECT * FROM components(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges))";
-
     let first = run_inline(&rt, sql, "island_id");
     let islands: BTreeSet<i64> = first.values().copied().collect();
     assert_eq!(islands.len(), 2, "two components before the merge");
-
     let repeat = run_inline(&rt, sql, "island_id");
     assert_eq!(first, repeat, "identical input yields identical output");
-
     insert_edge(&rt, 2, 3);
     let merged = run_inline(&rt, sql, "island_id");
     let merged_islands: BTreeSet<i64> = merged.values().copied().collect();

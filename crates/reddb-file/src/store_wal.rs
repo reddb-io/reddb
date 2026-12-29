@@ -1073,14 +1073,12 @@ mod tests {
         assert!(is_store_wal_tx_batch_envelope(&envelope));
         let decoded = decode_store_wal_tx_batch_slices(&envelope).unwrap();
         assert_eq!(decoded, vec![a1.as_slice(), a2.as_slice(), a3.as_slice()]);
-
         for cut in 0..envelope.len() {
             assert!(
                 decode_store_wal_tx_batch_slices(&envelope[..cut]).is_err(),
                 "truncated prefix len={cut} must be rejected"
             );
         }
-
         for pos in [0, 7, 8, 10, 14, envelope.len() / 2, envelope.len() - 1] {
             let mut bad = envelope.clone();
             bad[pos] ^= 0x01;
@@ -1089,7 +1087,6 @@ mod tests {
                 "corrupted byte at {pos} must be rejected"
             );
         }
-
         let mut with_trailing = envelope[..envelope.len() - 4].to_vec();
         with_trailing.push(0xAA);
         let crc = crc32fast::hash(&with_trailing);
@@ -1100,7 +1097,6 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
-
         for bogus_count in [0u32, u32::MAX] {
             let mut bad = Vec::new();
             bad.extend_from_slice(&STORE_WAL_TX_BATCH_MAGIC);
@@ -1113,7 +1109,6 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
-
         assert!(encode_store_wal_tx_batch(&[]).is_err());
         assert!(encode_store_wal_tx_batch(&[Vec::new()]).is_err());
         assert!(encode_store_wal_tx_batch(&[envelope]).is_err());

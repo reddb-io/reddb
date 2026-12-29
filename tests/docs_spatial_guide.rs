@@ -161,7 +161,6 @@ fn guide_quotes_the_real_coverage_messages() {
         .execute_query("CREATE INDEX idx_stores_loc ON stores (location) USING H3")
         .unwrap();
     assert_guide_quotes(&message(&res));
-
     let rt = fresh();
     rt.execute_query("CREATE DOCUMENT sensors").unwrap();
     rt.execute_query(
@@ -198,7 +197,6 @@ fn guide_quotes_the_real_zero_geo_notice() {
     assert!(res.result.records.is_empty());
     let notice = res.notice.expect("shape mismatch must carry a notice");
     assert_guide_quotes(&notice);
-
     let empty = fresh();
     empty.execute_query("CREATE DOCUMENT sensors").unwrap();
     let res = empty
@@ -260,7 +258,6 @@ fn guide_recognized_shapes_table_matches_the_seam() {
             "guide lists {body} as recognized, the seam rejects it"
         );
     }
-
     let rt = fresh();
     rt.execute_query("CREATE TABLE places (id INT, location GEOPOINT)")
         .unwrap();
@@ -289,7 +286,6 @@ fn guide_rejected_shapes_table_matches_the_seam() {
             "guide lists {body} as rejected, the seam accepts it"
         );
     }
-
     for body in [r#""38.76,-77.15""#, r#"[38.76,-77.15]"#] {
         assert_eq!(
             indexed_count_for(&format!(r#"{{"spot":{body}}}"#), "spot"),
@@ -297,7 +293,6 @@ fn guide_rejected_shapes_table_matches_the_seam() {
             "guide lists {body} as rejected, the seam accepts it"
         );
     }
-
     assert_eq!(
         indexed_count_for(r#"{"spot":{"Lat":38.76,"Lon":-77.15}}"#, "spot"),
         0,
@@ -317,7 +312,6 @@ fn guide_resolution_table_matches_h3_edge_lengths() {
         );
     }
     assert_guide_quotes("| `9` (default) | ~0.20 km |");
-
     let rt = fresh();
     rt.execute_query("CREATE TABLE places (id INT, location GEOPOINT)")
         .unwrap();
@@ -341,7 +335,6 @@ fn guide_is_cross_linked_both_ways() {
         sidebar.contains(link),
         "docs/legacy/_sidebar.md must link the spatial guide"
     );
-
     for (page, back_link) in [
         ("data-models/documents.md", "/data-models/documents.md"),
         ("query/create-index.md", "/query/create-index.md"),
@@ -428,13 +421,11 @@ fn guide_worked_example_prints_the_real_output() {
     assert!(!radius
         .iter()
         .any(|(id, _)| *id == rids[1] || *id == rids[2]));
-
     let nearest = rows(
         &rt,
         "SEARCH SPATIAL NEAREST 48.8566 2.3522 K 2 COLLECTION stores COLUMN location",
     );
     assert_eq!(nearest, radius);
-
     let bbox = rows(
         &rt,
         "SEARCH SPATIAL BBOX 48.85 2.30 48.89 2.40 COLLECTION stores COLUMN location LIMIT 10",

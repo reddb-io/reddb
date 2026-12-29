@@ -206,14 +206,12 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         SupervisorPeer::data("node-replica", &replica_addr),
         SupervisorPeer::witness("node-witness", &witness_addr),
     ];
-
     let witness = spawn_witness(
         &witness_dir,
         supervisor_config("node-witness", &witness_addr, peers.clone()),
         witness_tcp,
     )
     .await;
-
     let primary = spawn_data_node(
         RedDBOptions::persistent(&primary_path)
             .with_replication(ReplicationConfig::primary().with_quorum(QuorumConfig::sync(1))),
@@ -221,7 +219,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         primary_tcp,
     )
     .await;
-
     let replica = spawn_data_node(
         RedDBOptions::persistent(&replica_path)
             .with_replication(ReplicationConfig::replica(&primary_addr)),
@@ -231,7 +228,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     .await;
 
     primary.wait_for_quorum().await;
-
     primary
         .runtime
         .execute_query("CREATE TABLE ha_orders (id INT, payload TEXT)")
@@ -253,7 +249,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         Duration::from_secs(5),
     )
     .await;
-
     let wm_deadline = Instant::now() + Duration::from_secs(3);
     while witness.supervisor.current_watermark() == 0 && Instant::now() < wm_deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -263,7 +258,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         witness_wm_before > 0,
         "witness must receive and persist monotonic commit watermark"
     );
-
     let t_kill = Instant::now();
     primary.kill();
 
@@ -277,7 +271,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let election_ms = t_kill.elapsed().as_millis();
-
     replica
         .runtime
         .execute_query("INSERT INTO ha_orders (id, payload) VALUES (51, 'post-failover-1')")
@@ -288,7 +281,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         "[BENCHMARK][2-Data+1-Witness] automatic_failover_election_ms={election_ms} first_post_failover_write_ms={first_write_ms} new_term={} witness_watermark_before={witness_wm_before}",
         replica.runtime.current_replication_term()
     );
-
     assert!(
         replica.runtime.current_replication_term() >= 2,
         "elected primary must advance term >= 2"
@@ -302,7 +294,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         Some(&Value::Integer(pre_failover_rows + 1)),
         "ZERO committed rows may be lost during automatic failover"
     );
-
     let proof = replica
         .supervisor
         .system_range_owner_proof()
@@ -322,7 +313,6 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
         .expect("ADR 0058 must unlock with valid leased proof"),
         BootstrapDisposition::ProceedLocal
     );
-
     let mut data_client = RedDbClient::connect(witness.addr.clone())
         .await
         .expect("connect witness tcp");
@@ -404,7 +394,6 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
     .await;
 
     n1.wait_for_quorum().await;
-
     n1.runtime
         .execute_query("CREATE TABLE cluster_items (id INT, note TEXT)")
         .expect("create table");
@@ -417,10 +406,8 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
     }
     wait_for_row_count(&n2.runtime, "cluster_items", 10, Duration::from_secs(5)).await;
     wait_for_row_count(&n3.runtime, "cluster_items", 10, Duration::from_secs(5)).await;
-
     let t_kill = Instant::now();
     n1.kill();
-
     let deadline = Instant::now() + FAILOVER_DEADLINE;
     let winner_is_n2 = loop {
         if matches!(n2.runtime.replication_role(), ReplicationRole::Primary) {
@@ -443,7 +430,6 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
         "[BENCHMARK][3-Data] automatic_failover_ms={failover_ms} winner={} new_term={new_term}",
         new_primary.supervisor.node_id()
     );
-
     for i in 11..=20 {
         new_primary
             .runtime
@@ -453,7 +439,6 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
             .expect("post-failover write on winner");
     }
     assert_logged_in_current_timeline(&new_primary.runtime, 2).await;
-
     wait_for_row_count(
         &surviving_replica.runtime,
         "cluster_items",
@@ -461,7 +446,6 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
         Duration::from_secs(6),
     )
     .await;
-
     let (revived_tcp, revived_addr) = bind_free_tcp();
     let revived_peers = vec![
         SupervisorPeer::data("node-1", &revived_addr),
@@ -513,7 +497,6 @@ async fn partitioned_primary_self_fences_writes_after_lease_safety_margin() {
     let dir = tempfile::tempdir().expect("partition tempdir");
     let primary_path = dir.path().join("isolated_primary.rdb");
     let (primary_tcp, primary_addr) = bind_free_tcp();
-
     let peers = vec![
         SupervisorPeer::data("node-primary", &primary_addr),
         SupervisorPeer::data("dead-peer-1", "http://127.0.0.1:1"),
@@ -532,7 +515,6 @@ async fn partitioned_primary_self_fences_writes_after_lease_safety_margin() {
         .runtime
         .execute_query("CREATE TABLE fence_test (id INT)")
         .expect("initial write succeeds within initial lease window");
-
     let fence_deadline = Instant::now() + FAILOVER_DEADLINE;
     while primary.supervisor.handle_status().lease_valid {
         assert!(
@@ -570,7 +552,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
         SupervisorPeer::data("node-b", &r_addr),
         SupervisorPeer::witness("node-w", &w_addr),
     ];
-
     let witness = spawn_witness(
         &w_dir,
         supervisor_config("node-w", &w_addr, peers.clone()).with_shared_secret(secret),
@@ -591,7 +572,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
     .await;
 
     node_a.wait_for_quorum().await;
-
     let mut unauth_client = RedDbSupervisorClient::connect(w_addr.clone())
         .await
         .expect("connect witness");
@@ -607,7 +587,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
             .insert("authorization", format!("Bearer {secret}").parse().unwrap());
         req
     }
-
     let mut leader_client = RedDbSupervisorClient::connect(p_addr.clone())
         .await
         .expect("connect leader supervisor");
@@ -631,7 +610,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
         witness.supervisor.control_plane_commit_index() >= cp_reply.index,
         "witness must replicate committed control-plane index"
     );
-
     let mut follower_client = RedDbSupervisorClient::connect(r_addr.clone())
         .await
         .expect("connect follower supervisor");
@@ -648,7 +626,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
         .into_inner();
     assert!(!follower_refusal.committed);
     assert_eq!(follower_refusal.leader_id, "node-a");
-
     let sig_reply = follower_client
         .exchange_signals(auth_req(
             secret,
@@ -671,7 +648,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
     assert!(sig_reply.accepted);
     assert_eq!(sig_reply.received_count, 1);
     assert_eq!(node_b.supervisor.drain_received_signals().len(), 1);
-
     node_a
         .runtime
         .execute_query("CREATE TABLE sw_items (id INT)")
@@ -707,7 +683,6 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
         matches!(node_b.runtime.replication_role(), ReplicationRole::Primary),
         "target replica must promote in-process"
     );
-
     node_b
         .runtime
         .execute_query("INSERT INTO sw_items (id) VALUES (6)")

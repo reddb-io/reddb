@@ -307,7 +307,6 @@ mod tests {
         assert_eq!(policy.aggregation, "avg");
         assert_eq!(policy.bucket_ns, 3_600_000_000_000);
     }
-
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct MockBackend {

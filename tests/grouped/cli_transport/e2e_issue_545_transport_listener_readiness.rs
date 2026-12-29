@@ -107,7 +107,6 @@ fn explicit_bind_failure_is_fatal_and_recorded() {
 fn implicit_bind_failure_degrades_and_does_not_block_other_listeners() {
     let (_occupier, busy_addr) = occupy_random_port();
     let mut readiness = TransportReadiness::default();
-
     let degraded = bind_listener_for_startup(&mut readiness, "wire", &busy_addr, false)
         .expect("implicit bind failure must not surface as Err");
     assert!(
@@ -126,7 +125,6 @@ fn implicit_bind_failure_degrades_and_does_not_block_other_listeners() {
         !failure.reason.is_empty(),
         "implicit failure still needs an operator-readable reason"
     );
-
     let healthy = bind_listener_for_startup(&mut readiness, "grpc", "127.0.0.1:0", false)
         .expect("a free address must bind cleanly after a prior degrade")
         .expect("a successful bind must yield a TcpListener");

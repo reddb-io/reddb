@@ -583,7 +583,6 @@ impl ClusterState {
         if self.total_capacity == 0 || self.eligible.len() < 2 {
             return planned;
         }
-
         while let Some(source) = self.most_over(policy) {
             let Some(target) = self.most_under(&source) else {
                 break;
@@ -592,7 +591,6 @@ impl ClusterState {
             let dev_src = self.deviation(&source);
             let dev_tgt = self.deviation(&target);
             let worst_before = dev_src.abs().max(dev_tgt.abs());
-
             let mut best: Option<((CollectionId, RangeId), f64)> = None;
             for key in self.ranges_owned_by(&source) {
                 let s = self.ranges[&key].bytes as f64;
@@ -680,7 +678,6 @@ impl ClusterState {
         if mean <= 0.0 {
             return (hotspots, moves);
         }
-
         let mut hot: Vec<((CollectionId, RangeId), u64)> = self
             .ranges
             .iter()
@@ -697,14 +694,12 @@ impl ClusterState {
                 owner: self.origin_owner[&key].clone(),
                 traffic,
             });
-
             if self.moved.contains(&key) || self.ranges_owned_by(&owner).len() < 2 {
                 continue;
             }
 
             let facts = self.ranges[&key];
             let owner_load = self.load.get(&owner).copied().unwrap_or(0);
-
             let target = self
                 .eligible
                 .iter()
@@ -1169,7 +1164,6 @@ mod tests {
             "CN=node-a",
             "CN=node-a",
         ]);
-
         let before_signals = FakeSignals::uniform(1_000, 100)
             .with_capacity("CN=node-a", MemberCapacity::with_disk(3_000))
             .with_capacity("CN=node-b", MemberCapacity::with_disk(1_000));
@@ -1178,7 +1172,6 @@ mod tests {
             .capacity_moves()
             .filter(|m| m.to == ident("CN=node-b"))
             .count();
-
         let small = MemberCapacity::with_disk(1_000);
         let expanded = MemberCapacity::with_disk(8_000);
         assert!(
@@ -1193,12 +1186,10 @@ mod tests {
             .capacity_moves()
             .filter(|m| m.to == ident("CN=node-b"))
             .count();
-
         assert!(
             after_to_b > before_to_b,
             "expanded disk pulls more ranges on the next plan ({before_to_b} -> {after_to_b})",
         );
-
         for i in 1..=6 {
             let range = catalog.range(&orders, RangeId::new(i)).unwrap();
             assert_eq!(
@@ -1310,7 +1301,6 @@ mod tests {
         let members = membership(&["CN=node-a", "CN=node-b"]);
         let (catalog, orders) = catalog(&["CN=node-a", "CN=node-a", "CN=node-a", "CN=node-a"]);
         let signals = FakeSignals::uniform(1_000, 100);
-
         let before: Vec<_> = (1..=4)
             .map(|i| {
                 let r = catalog.range(&orders, RangeId::new(i)).unwrap();
@@ -1320,7 +1310,6 @@ mod tests {
 
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
         assert!(!plan.no_moves(), "skewed cluster does plan moves");
-
         for (i, snap) in before.iter().enumerate() {
             let r = catalog.range(&orders, RangeId::new(i as u64 + 1)).unwrap();
             assert_eq!(&(r.owner().clone(), r.epoch(), r.version()), snap);

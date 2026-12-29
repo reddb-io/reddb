@@ -1702,7 +1702,6 @@ mod tests {
             budget.executed_steps(),
             &[PlanStep::RefineRetrieval, PlanStep::Query]
         );
-
         let err = budget.charge(PlanStep::Query).unwrap_err();
         assert_eq!(err.max_steps, 2);
         assert_eq!(err.executed_steps, 2);

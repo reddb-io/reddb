@@ -72,7 +72,6 @@ impl RagEngine {
 
     pub fn retrieve(&self, query: &str) -> Result<RetrievalContext, ExecutionError> {
         let analysis = self.analyzer.analyze(query);
-
         let context = self.retriever.retrieve(query, &analysis, &self.config)?;
 
         Ok(context)
@@ -236,13 +235,9 @@ impl QueryAnalyzer {
     pub fn analyze(&self, query: &str) -> QueryAnalysis {
         let query_lower = query.to_lowercase();
         let words: Vec<&str> = query_lower.split_whitespace().collect();
-
         let intent = self.detect_intent(&query_lower);
-
         let entity_types = self.detect_entity_types(&words);
-
         let keywords = self.extract_keywords(&query_lower);
-
         let primary_strategy = match intent {
             QueryIntent::Similarity => RetrievalStrategy::VectorFirst,
             QueryIntent::PathFinding => RetrievalStrategy::GraphFirst,
@@ -251,7 +246,6 @@ impl QueryAnalyzer {
             QueryIntent::Analysis => RetrievalStrategy::Hybrid,
             QueryIntent::General => RetrievalStrategy::Hybrid,
         };
-
         let mut secondary_strategies = Vec::new();
         if primary_strategy != RetrievalStrategy::VectorFirst {
             secondary_strategies.push(RetrievalStrategy::VectorFirst);
@@ -259,7 +253,6 @@ impl QueryAnalyzer {
         if primary_strategy != RetrievalStrategy::GraphFirst {
             secondary_strategies.push(RetrievalStrategy::GraphFirst);
         }
-
         let confidence = if intent != QueryIntent::General {
             0.8
         } else if !entity_types.is_empty() {
@@ -282,19 +275,15 @@ impl QueryAnalyzer {
         if self.similarity_keywords.iter().any(|k| query.contains(k)) {
             return QueryIntent::Similarity;
         }
-
         if self.path_keywords.iter().any(|k| query.contains(k)) {
             return QueryIntent::PathFinding;
         }
-
         if self.enum_keywords.iter().any(|k| query.contains(k)) {
             return QueryIntent::Enumeration;
         }
-
         if query.contains("cve-") || query.contains("192.") || query.contains("10.") {
             return QueryIntent::Lookup;
         }
-
         if query.contains("impact") || query.contains("affect") || query.contains("analyze") {
             return QueryIntent::Analysis;
         }

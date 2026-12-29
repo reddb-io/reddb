@@ -26,7 +26,6 @@ impl QueryResponseFormat {
             Self::Toonl => "application/toonl; charset=utf-8",
         }
     }
-
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -89,7 +88,6 @@ impl QueryResponseFormat {
             }
             return Self::Json;
         }
-
         let mut best: Option<(u16, u8, usize, Self)> = None;
         for (order, part) in raw.split(',').enumerate() {
             let mut segments = part.split(';');
@@ -183,7 +181,6 @@ impl ColumnSlotCache {
             spill: Vec::new(),
         }
     }
-
     #[inline]
     fn resolve(&mut self, schema: &Arc<Vec<Arc<str>>>, columns: &[&str]) {
         let ptr = Arc::as_ptr(schema) as usize;
@@ -206,7 +203,6 @@ impl ColumnSlotCache {
             }
         }
     }
-
     #[inline]
     fn slot(&self, col_idx: usize) -> Option<usize> {
         if self.len <= INLINE_COLUMN_SLOTS {
@@ -247,7 +243,6 @@ fn write_runtime_query_toon_inner<W: fmt::Write + ?Sized>(
         entity_types,
         capabilities,
     );
-
     if result.statement_type != "select" && records.is_empty() && result.result.columns.is_empty() {
         out.write_str("ok: true\nstatement: ")?;
         write_toon_str(out, result.statement)?;
@@ -266,7 +261,6 @@ fn write_runtime_query_toon_inner<W: fmt::Write + ?Sized>(
         }
         return Ok(());
     }
-
     let inferred: Vec<Arc<str>> = if result.result.columns.is_empty() {
         records
             .first()
@@ -702,7 +696,6 @@ mod tests {
             out,
             "[2]{id,name,note}:\n  1,Ada,\"quote \\\" comma ,\"\n  2,Linus,\"tab\\tline\\nend\"\n"
         );
-
         let edge = make_select_result(
             vec![
                 "label", "empty", "dash", "truthy", "nullable", "count", "enabled",

@@ -997,7 +997,6 @@ mod tests {
         g.configure_archive_lag_pause(60, 1_000_000);
         assert!(!g.evaluate_archive_lag(1_000_000 + 30_000));
         assert!(g.check(WriteKind::Dml).is_ok());
-
         assert!(g.evaluate_archive_lag(1_000_000 + 120_000));
         assert!(g.is_auto_paused());
         let err = g.check(WriteKind::Dml).unwrap_err();
@@ -1024,7 +1023,6 @@ mod tests {
     fn manual_read_only_blocks_auto_pause_writes_and_is_sticky() {
         let g = gate(true, ReplicationRole::Standalone);
         g.configure_archive_lag_pause(60, 1_000_000);
-
         assert!(!g.evaluate_archive_lag(1_000_000 + 120_000));
         assert!(!g.is_auto_paused());
         assert!(g.is_manual_read_only());
@@ -1036,7 +1034,6 @@ mod tests {
             }
             other => panic!("expected ReadOnly, got {other:?}"),
         }
-
         g.record_archive_success(1_000_000 + 130_000);
         assert!(!g.evaluate_archive_lag(1_000_000 + 130_000));
         assert!(g.is_manual_read_only(), "manual must stay set");
@@ -1108,7 +1105,6 @@ mod tests {
         let g = gate_with_flow(100, crate::replication::QuorumConfig::sync(1));
         assert!(g.check(WriteKind::Dml).is_ok());
         assert!(!g.is_flow_throttled());
-
         g.flow_control()
             .observe(&[flow_replica("r1", Some("us"), 350)], 500);
         assert!(g.is_flow_throttled());
@@ -1118,7 +1114,6 @@ mod tests {
             other => panic!("expected ReadOnly throttle, got {other:?}"),
         }
         assert!(!g.is_read_only());
-
         g.flow_control()
             .observe(&[flow_replica("r1", Some("us"), 450)], 500);
         assert!(!g.is_flow_throttled());

@@ -81,7 +81,6 @@ fn payloads(result: &reddb::runtime::RuntimeQueryResult) -> Vec<String> {
 #[test]
 fn test_queue_group_pending_claim_and_ack_flow() {
     let rt = rt();
-
     exec(
         &rt,
         "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3 LOCK_DEADLINE_MS 1",
@@ -136,7 +135,6 @@ fn test_queue_group_pending_claim_and_ack_flow() {
         text(&pending_after_claim.result.records[0], "consumer"),
         "worker2"
     );
-
     exec(
         &rt,
         &format!("QUEUE ACK tasks WITH delivery_id = '{claimed_delivery_id}'"),
@@ -159,7 +157,6 @@ fn test_queue_group_pending_claim_and_ack_flow() {
 #[test]
 fn test_queue_claim_delivery_id_nack_routes_retry_budget_to_dlq() {
     let rt = rt();
-
     exec(
         &rt,
         "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3 LOCK_DEADLINE_MS 1",
@@ -227,7 +224,6 @@ fn test_queue_claim_delivery_id_nack_routes_retry_budget_to_dlq() {
 #[test]
 fn test_queue_nack_moves_message_to_dlq_after_max_attempts() {
     let rt = rt();
-
     exec(
         &rt,
         "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 2",
@@ -281,7 +277,6 @@ fn test_select_from_queue_projects_without_consuming_or_leasing() {
     exec(&rt, "CREATE QUEUE failed_jobs");
     exec(&rt, "QUEUE PUSH failed_jobs 'fresh'");
     exec(&rt, "QUEUE PUSH failed_jobs 'retried'");
-
     let read = exec(&rt, "QUEUE READ failed_jobs CONSUMER worker1 COUNT 1");
     let leased_id = text(&read.result.records[0], "message_id");
     exec(
@@ -370,14 +365,12 @@ fn test_queue_move_limit_rules_and_destination_append_atomicity() {
         err.contains("LIMIT"),
         "WHERE move without LIMIT should fail, got {err}"
     );
-
     exec(&rt, "CREATE QUEUE failed_jobs_copy");
     let default_one = exec(&rt, "QUEUE MOVE FROM failed_jobs TO failed_jobs_copy");
     assert!(
         default_one.query.contains("QUEUE MOVE"),
         "default limit move should parse and execute"
     );
-
     exec(&rt, "QUEUE PUSH failed_jobs 'third'");
 
     let err = exec_err(&rt, "QUEUE MOVE FROM failed_jobs TO jobs LIMIT 2");
@@ -589,7 +582,6 @@ fn test_queue_push_dedup_survives_persistent_reopen() {
 #[test]
 fn test_queue_move_bypasses_push_dedup_but_preserves_producer_guard() {
     let rt = rt();
-
     exec(
         &rt,
         "CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 1 DEDUP_WINDOW 300 s",
@@ -728,7 +720,6 @@ fn test_dlq_promotion_bypasses_target_push_dedup_index() {
         vec!["target-original", "source-job"],
         "DLQ promotion must not be suppressed by the DLQ target's dedup index",
     );
-
     exec(&rt, "CREATE QUEUE failed_write DEDUP_WINDOW 300 s");
     exec(
         &rt,
@@ -761,7 +752,6 @@ fn test_dlq_promotion_bypasses_target_push_dedup_index() {
 #[test]
 fn test_retry_retiming_does_not_rearm_push_dedup() {
     let rt = rt();
-
     exec(
         &rt,
         "CREATE QUEUE retry_dedup RETRY_DELAY 500ms MAX_ATTEMPTS 5 DEDUP_WINDOW 50 ms",
@@ -822,22 +812,17 @@ fn test_alter_queue_work_to_fanout_transition() {
     let rt = rt();
 
     exec(&rt, "CREATE QUEUE alerts WORK");
-
     exec(&rt, "QUEUE PUSH alerts 'pre-1'");
     exec(&rt, "QUEUE PUSH alerts 'pre-2'");
-
     let read = exec(&rt, "QUEUE READ alerts CONSUMER alice COUNT 1");
     assert_eq!(read.result.records.len(), 1, "alice should get 1 message");
     let pre_msg_id = text(&read.result.records[0], "message_id");
-
     let alter = exec(&rt, "ALTER QUEUE alerts SET MODE FANOUT");
     assert!(
         text(&alter.result.records[0], "message").contains("fanout"),
         "result should confirm new mode"
     );
-
     exec(&rt, "QUEUE PUSH alerts 'post-1'");
-
     let bob_reads: Vec<_> = {
         let mut msgs = Vec::new();
         loop {
@@ -859,7 +844,6 @@ fn test_alter_queue_work_to_fanout_transition() {
         bob_reads.contains(&"post-1".to_string()),
         "bob should get post-1 pushed after FANOUT switch"
     );
-
     exec(
         &rt,
         &format!("QUEUE ACK alerts GROUP _work_default '{pre_msg_id}'"),
@@ -942,7 +926,6 @@ fn test_fanout_queue_broadcast_all_consumers_get_all_messages() {
         }
         per_consumer_ids.insert(consumer, seen);
     }
-
     for consumer in &consumers {
         assert_eq!(
             per_consumer_ids[consumer].len(),
@@ -958,7 +941,6 @@ fn test_fanout_queue_ack_isolation() {
 
     exec(&rt, "CREATE QUEUE events FANOUT");
     exec(&rt, "QUEUE PUSH events 'hello'");
-
     let read_alice = exec(&rt, "QUEUE READ events CONSUMER alice COUNT 1");
     assert_eq!(read_alice.result.records.len(), 1);
     let msg_id = text(&read_alice.result.records[0], "message_id");
@@ -966,7 +948,6 @@ fn test_fanout_queue_ack_isolation() {
         &rt,
         &format!("QUEUE ACK events GROUP _fanout_alice '{msg_id}'"),
     );
-
     let read_bob = exec(&rt, "QUEUE READ events CONSUMER bob COUNT 1");
     assert_eq!(
         read_bob.result.records.len(),
@@ -1058,13 +1039,11 @@ fn test_ordering_key_rejects_priority_queue_push() {
 #[test]
 fn test_fanout_queue_dlq_per_consumer() {
     let rt = rt();
-
     exec(
         &rt,
         "CREATE QUEUE alerts FANOUT WITH DLQ alerts_dlq MAX_ATTEMPTS 1",
     );
     exec(&rt, "QUEUE PUSH alerts 'critical'");
-
     let read_alice = exec(&rt, "QUEUE READ alerts CONSUMER alice COUNT 1");
     assert_eq!(read_alice.result.records.len(), 1);
     let msg_id = text(&read_alice.result.records[0], "message_id");
@@ -1072,7 +1051,6 @@ fn test_fanout_queue_dlq_per_consumer() {
         &rt,
         &format!("QUEUE NACK alerts GROUP _fanout_alice '{msg_id}'"),
     );
-
     let read_bob = exec(&rt, "QUEUE READ alerts CONSUMER bob COUNT 1");
     assert_eq!(
         read_bob.result.records.len(),
@@ -1141,7 +1119,6 @@ fn test_timeseries_persistent_reopen_retains_tags() {
 #[test]
 fn test_create_timeseries_persists_contract_and_downsample_metadata() {
     let rt = rt();
-
     exec(
         &rt,
         "CREATE TIMESERIES cpu_metrics RETENTION 90 d DOWNSAMPLE 1h:5m:avg, 1d:1h:max",
@@ -1565,7 +1542,6 @@ fn test_queue_mode_visible_in_red_collections() {
 #[test]
 fn test_non_queue_collections_have_null_queue_mode() {
     let rt = rt();
-
     exec(
         &rt,
         "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",

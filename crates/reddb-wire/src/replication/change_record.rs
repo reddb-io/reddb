@@ -1169,7 +1169,6 @@ mod tests {
         let pub_dec = single_dec.publication.expect("publication preserved");
         assert_eq!(pub_dec.names, vec!["pub_a".to_string()]);
         assert_eq!(pub_dec.columns.len(), 2);
-
         let mut batch_a = Vec::new();
         let mut batch_b = Vec::new();
         for i in 0..100u64 {

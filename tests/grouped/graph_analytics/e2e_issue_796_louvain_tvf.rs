@@ -13,7 +13,6 @@ fn run_louvain(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, i64> {
         "louvain(...) must route through the TVF executor"
     );
     let unified = result.result;
-
     assert_eq!(
         unified.columns,
         vec!["node_id".to_string(), "community_id".to_string()],
@@ -39,7 +38,6 @@ fn run_louvain(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, i64> {
 fn louvain_tvf_recovers_two_communities() {
     let db = PersistentDbPath::new("issue_796_louvain_tvf");
     let rt = db.open_runtime();
-
     let ids: Vec<String> = (1..=8)
         .map(|n| make_node(&rt, "g", &n.to_string()))
         .collect();
@@ -48,18 +46,14 @@ fn louvain_tvf_recovers_two_communities() {
     clique(&rt, "g", a);
     clique(&rt, "g", b);
     make_edge(&rt, "g", &a[3], &b[0]);
-
     let map = run_louvain(&rt, "SELECT * FROM louvain(g)");
-
     assert_eq!(map.len(), 8, "all nodes assigned: {map:?}");
-
     let communities: BTreeSet<i64> = map.values().copied().collect();
     assert_eq!(
         communities.len(),
         2,
         "expected two communities, got {communities:?}"
     );
-
     for n in &a[1..] {
         assert_eq!(map[n], map[&a[0]], "cluster A coheres");
     }
@@ -67,7 +61,6 @@ fn louvain_tvf_recovers_two_communities() {
         assert_eq!(map[n], map[&b[0]], "cluster B coheres");
     }
     assert_ne!(map[&a[0]], map[&b[0]], "the two clusters are distinct");
-
     let map2 = run_louvain(&rt, "SELECT * FROM louvain(g)");
     assert_eq!(map, map2, "louvain must be deterministic across runs");
 }
@@ -76,7 +69,6 @@ fn louvain_tvf_recovers_two_communities() {
 fn louvain_tvf_accepts_resolution_named_arg() {
     let db = PersistentDbPath::new("issue_796_louvain_resolution");
     let rt = db.open_runtime();
-
     let ids: Vec<String> = (1..=8)
         .map(|n| make_node(&rt, "g", &n.to_string()))
         .collect();
@@ -85,7 +77,6 @@ fn louvain_tvf_accepts_resolution_named_arg() {
     clique(&rt, "g", a);
     clique(&rt, "g", b);
     make_edge(&rt, "g", &a[3], &b[0]);
-
     let map = run_louvain(&rt, "SELECT * FROM louvain(g, resolution => 1.0)");
     assert_eq!(map.len(), 8);
     let communities: BTreeSet<i64> = map.values().copied().collect();

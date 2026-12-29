@@ -497,7 +497,6 @@ impl<'a> Parser<'a> {
         output.offset_param = offset_param.take();
         Ok(())
     }
-
     #[allow(clippy::type_complexity)]
     fn parse_table_function_args(
         &mut self,
@@ -525,7 +524,6 @@ impl<'a> Parser<'a> {
                     ));
                 }
             };
-
             if matches!(self.peek(), Token::FatArrow) {
                 self.advance()?;
                 if matches!(self.peek(), Token::LParen) {
@@ -555,7 +553,6 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
-
             match self.peek() {
                 Token::Comma => {
                     self.advance()?;
@@ -591,7 +588,6 @@ impl<'a> Parser<'a> {
                 named_args,
             });
         }
-
         if !args.is_empty() {
             return Err(ParseError::new(
                 format!(
@@ -653,7 +649,6 @@ impl<'a> Parser<'a> {
 
     fn parse_select_query_inner(&mut self, first: bool) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Select)?;
-
         let distinct = self.consume(&Token::Distinct)?;
         let mut distinct_on = Vec::new();
         if distinct && self.consume(&Token::On)? {
@@ -669,9 +664,7 @@ impl<'a> Parser<'a> {
         if !distinct {
             self.consume(&Token::All)?;
         }
-
         let (select_items, columns) = self.parse_select_items_and_projections(true)?;
-
         let has_from = self.consume(&Token::From)?;
         let mut table_source: Option<crate::ast::TableSource> = None;
         let mut from_subquery: Option<QueryExpr> = None;
@@ -784,7 +777,6 @@ impl<'a> Parser<'a> {
         } else {
             "any".to_string()
         };
-
         let mut alias =
             if !has_from || (self.check(&Token::As) && matches!(self.peek_next()?, Token::Of)) {
                 None
@@ -881,11 +873,9 @@ impl<'a> Parser<'a> {
             }
             return self.with_checked_selects(expr);
         }
-
         if self.consume(&Token::Sessionize)? {
             query.sessionize = Some(self.parse_sessionize_clause()?);
         }
-
         if !self.check(&Token::Eof) {
             self.parse_table_clauses_inner(&mut query, has_from && first)?;
         }
@@ -1345,7 +1335,6 @@ impl<'a> Parser<'a> {
                 query.as_of = Some(self.parse_as_of_spec()?);
             }
         }
-
         if self.consume(&Token::Where)? {
             let previous = std::mem::replace(&mut self.allow_exists, true);
             let filter = self.parse_filter();
@@ -1357,7 +1346,6 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
         }
-
         if self.consume(&Token::Group)? {
             self.expect(Token::By)?;
             if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("GROUPING"))
@@ -1383,7 +1371,6 @@ impl<'a> Parser<'a> {
                 query.group_by = group_by;
             }
         }
-
         if self.consume_ident_ci("HAVING")? {
             let previous = std::mem::replace(&mut self.allow_exists, true);
             let having = self.parse_filter();
@@ -1404,7 +1391,6 @@ impl<'a> Parser<'a> {
             self.parse_latest_on(query)?;
         }
         self.parse_select_output_clauses(query)?;
-
         if self.consume(&Token::With)? && self.consume_ident_ci("EXPAND")? {
             if latest {
                 return Err(ParseError::new(
@@ -1503,7 +1489,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::By)?;
             query.order_by = self.parse_order_by_list()?;
         }
-
         let leading_offset = self.consume(&Token::Offset)?;
         if leading_offset {
             (query.offset, query.offset_param) = self.parse_offset_rows()?;
@@ -1520,7 +1505,6 @@ impl<'a> Parser<'a> {
 
     fn parse_as_of_spec(&mut self) -> Result<crate::ast::AsOfClause, ParseError> {
         use crate::ast::AsOfClause;
-
         let keyword = match self.peek() {
             Token::Ident(s) => {
                 let s = s.to_ascii_uppercase();
@@ -1984,7 +1968,6 @@ mod tests {
             let parsed = format!("{:?}", crate::parser::parse(sql).expect(sql).query);
             assert!(!parsed.contains("CURRENT_USER"), "{sql}: {parsed}");
         }
-
         let table = parse_table("SELECT user");
         let [SelectItem::Expr { expr, alias }] = table.select_items.as_slice() else {
             panic!("one expression");
@@ -2559,7 +2542,6 @@ mod tests {
             }
             other => panic!("expected louvain TVF source, got {other:?}"),
         }
-
         let table = parse_table("SELECT * FROM louvain(g, resolution => 0.5)");
         match table.source {
             Some(TableSource::Function {
@@ -2575,7 +2557,6 @@ mod tests {
             }
             other => panic!("expected louvain TVF source, got {other:?}"),
         }
-
         let table = parse_table("SELECT * FROM louvain(g, resolution => 2)");
         match table.source {
             Some(TableSource::Function { ref named_args, .. }) => {
@@ -2668,7 +2649,6 @@ mod tests {
             }
             other => panic!("expected shortest_path TVF source, got {other:?}"),
         }
-
         let table =
             parse_table("SELECT * FROM shortest_path(g, src => 1, dst => 4, max_hops => 3)");
         match table.source {
@@ -2698,7 +2678,6 @@ mod tests {
                 other => panic!("expected {name} TVF source, got {other:?}"),
             }
         }
-
         let table =
             parse_table("SELECT * FROM eigenvector(g, max_iterations => 50, tolerance => 0.0001)");
         match table.source {
@@ -2711,7 +2690,6 @@ mod tests {
             }
             other => panic!("expected eigenvector TVF source, got {other:?}"),
         }
-
         let table =
             parse_table("SELECT * FROM pagerank(g, damping => 0.85, max_iterations => 100)");
         match table.source {

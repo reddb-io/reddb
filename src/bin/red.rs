@@ -1779,7 +1779,6 @@ fn main() {
 
     #[cfg(all(feature = "mimalloc-allocator", not(target_family = "wasm"), not(test)))]
     reddb::register_allocator_trim_hook(trim_global_allocator_pages);
-
     reddb::utils::file_mode::restrict_new_file_permissions();
 
     #[cfg(windows)]
@@ -1797,7 +1796,6 @@ fn main() {
 
 fn run_cli() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-
     if args
         .first()
         .is_some_and(|argument| argument == "workspace-store")
@@ -1808,12 +1806,10 @@ fn run_cli() {
         }
         return;
     }
-
     if args.is_empty() {
         print!("{}", cli::commands::main_help_text());
         return;
     }
-
     if args.first().map(|s| s.as_str()) == Some("--complete") {
         let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
         let domain_tree = build_completion_tree();
@@ -1823,11 +1819,9 @@ fn run_cli() {
         }
         return;
     }
-
     let command = identify_command(&args);
 
     let result = parse_args(command.as_deref(), &args);
-
     if result.flags.get("help").is_some_and(|v| v.is_truthy()) {
         match command.as_deref() {
             Some(cmd) => match cli::commands::command_help_text(cmd) {
@@ -1846,7 +1840,6 @@ fn run_cli() {
             }
         }
     }
-
     if result.flags.get("version").is_some_and(|v| v.is_truthy()) {
         if wants_json(&result.flags) {
             json_ok(
@@ -1858,7 +1851,6 @@ fn run_cli() {
         }
         return;
     }
-
     if !result.errors.is_empty() {
         if wants_json(&result.flags) {
             let msgs: Vec<String> = result
@@ -1873,9 +1865,7 @@ fn run_cli() {
         }
         std::process::exit(1);
     }
-
     let positionals = &result.positionals;
-
     if positionals.is_empty() {
         print!("{}", cli::commands::main_help_text());
         return;
@@ -1883,7 +1873,6 @@ fn run_cli() {
 
     let cmd = positionals[0].as_str();
     let remaining = &positionals[1..];
-
     match cmd {
         "help" => {
             if let Some(cmd_name) = remaining.first() {
@@ -3141,7 +3130,6 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
             std::process::exit(1);
         }
     };
-
     let mode = reddb::server::ui_deeplink::DispatchMode::from_flags(
         flag_bool(flags, "server"),
         flag_bool(flags, "desktop"),
@@ -3258,7 +3246,6 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
             }
         }
     }
-
     let target = reddb::server::ui_bridge::classify_ui_target(&uri).unwrap_or_else(|err| {
         if json_mode {
             json_error("ui", &err);
@@ -3266,7 +3253,6 @@ fn run_ui_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
         eprintln!("error: {err}");
         std::process::exit(1);
     });
-
     let (target_label, backend) = match target {
         reddb::server::ui_bridge::UiTarget::File => {
             let file_uri = canonicalize_file_uri(&uri).unwrap_or_else(|err| {
@@ -4668,12 +4654,10 @@ fn build_server_config(
     let wire_tls_key = flag_string(flags, "wire-tls-key")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-
     let mut telemetry = build_telemetry_config(flags, path.as_deref());
     if forced_role != Some("replica") && !telemetry.format_explicit {
         telemetry.format = reddb::telemetry::LogFormat::Pretty;
     }
-
     let grpc_tls_bind_addr = std::env::var("REDDB_GRPC_TLS_BIND")
         .ok()
         .filter(|v| !v.trim().is_empty());
@@ -4689,7 +4673,6 @@ fn build_server_config(
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from);
-
     let http_tls_bind_addr = flag_string(flags, "http-tls-bind")
         .filter(|v| !v.is_empty())
         .or_else(|| {
@@ -6368,7 +6351,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
 
     let mut checks: Vec<DoctorCheck> = Vec::new();
     let driver = operator_http_client(&bind, token.as_deref());
-
     let metrics = match &driver {
         Ok((runtime, client)) => match runtime.block_on(client.get_text_with_status("/metrics")) {
             Ok((200, body)) => Some(body),
@@ -6400,7 +6382,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
             None
         }
     };
-
     let status_json = driver.as_ref().ok().and_then(|(runtime, client)| {
         runtime
             .block_on(client.get_text_with_status("/admin/status"))
@@ -6418,7 +6399,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
                 .to_string(),
         });
     }
-
     if let Some(body) = &metrics {
         if let Some(age) = parse_prom_metric(body, "reddb_backup_age_seconds") {
             let sev = if age >= backup_crit {
@@ -6444,7 +6424,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
             });
         }
     }
-
     if let Some(body) = &metrics {
         if let Some(lag) = parse_prom_metric(body, "reddb_wal_archive_lag_records") {
             let sev = if lag >= wal_crit {
@@ -6463,7 +6442,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
             });
         }
     }
-
     if let Some(json) = &status_json {
         if let Some(lease) = json.get("writer_lease").and_then(|v| v.as_str()) {
             let sev = match lease {
@@ -6477,7 +6455,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
             });
         }
     }
-
     if let Some(json) = &status_json {
         if let Some(health) = json
             .get("replica")
@@ -6496,7 +6473,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
             });
         }
     }
-
     if let Some(json) = &status_json {
         if let Some(true) = json.get("read_only").and_then(|v| v.as_bool()) {
             checks.push(DoctorCheck {
@@ -6506,7 +6482,6 @@ fn run_doctor(result: &reddb::cli::schema::SchemaResult) -> i32 {
             });
         }
     }
-
     if let Some(body) = &metrics {
         let puts =
             parse_prom_metric_with_label(body, "reddb_kv_ops_total", "verb", "put").unwrap_or(0.0);

@@ -181,7 +181,6 @@ pub fn polygon_to_cover_cells(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const PARIS_LAT: f64 = 48.8566;
     const PARIS_LON: f64 = 2.3522;
 
@@ -325,7 +324,6 @@ mod tests {
         }
         assert!(longest > 1.0 && longest < MAX_REACH_EDGES, "{longest}");
     }
-
     const CENTERS: &[(f64, f64)] = &[
         (PARIS_LAT, PARIS_LON),
         (-23.55, -46.63),

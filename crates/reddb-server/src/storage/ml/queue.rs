@@ -166,7 +166,6 @@ impl MlJobQueue {
             persistence: Mutex::new(()),
             backend,
         });
-
         for job in &initial_jobs {
             if job.status == MlJobStatus::Queued {
                 persist_job(&shared, job);
@@ -496,7 +495,6 @@ mod tests {
         );
         let id = q.submit(MlJobKind::Train, "spam", "{}");
         q.shutdown();
-
         let raw = backend
             .get(super::ns::JOBS, &super::key::job(id))
             .unwrap()
@@ -519,7 +517,6 @@ mod tests {
         let queued = MlJob::new(id, MlJobKind::Train, "late".into(), "{}".into());
         q.shutdown();
         assert_eq!(q.get(id).unwrap().status, MlJobStatus::Completed);
-
         persist_job(&q.shared, &queued);
         let raw = backend
             .get(super::ns::JOBS, &super::key::job(id))
@@ -534,7 +531,6 @@ mod tests {
     fn resume_from_backend_requeues_running_jobs() {
         use super::super::persist::InMemoryMlPersistence;
         let backend: Arc<dyn super::MlPersistence> = Arc::new(InMemoryMlPersistence::new());
-
         let pending = MlJob {
             id: 5,
             kind: MlJobKind::Train,
@@ -598,7 +594,6 @@ mod tests {
         assert_eq!(q.get(5).unwrap().status, MlJobStatus::Completed);
         assert_eq!(q.get(6).unwrap().status, MlJobStatus::Completed);
         assert_eq!(q.get(7).unwrap().status, MlJobStatus::Completed);
-
         let fresh_id = q.submit(MlJobKind::Train, "d", "{}");
         assert!(fresh_id > 7);
 

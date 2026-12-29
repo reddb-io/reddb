@@ -773,7 +773,6 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
         primary || kept,
         "an update outside of both ranges, parameters: {with_parameters}"
     );
-
     update("amount", 150, 1);
     assert_eq!(
         read(low).result.records[0].get("amount"),

@@ -397,12 +397,10 @@ mod tests {
         role_idx.insert(EntityId::new(1), b"admin");
         role_idx.insert(EntityId::new(2), b"user");
         role_idx.insert(EntityId::new(3), b"admin");
-
         let active_bm = status_idx.get_bitmap(b"active").unwrap();
         let admin_bm = role_idx.get_bitmap(b"admin").unwrap();
         let result = bitmap_and(active_bm, admin_bm);
         assert_eq!(result.len(), 1);
-
         let union = bitmap_or(active_bm, admin_bm);
         assert_eq!(union.len(), 3);
     }

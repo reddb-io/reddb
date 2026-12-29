@@ -1401,7 +1401,6 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
         )
         .expect("update with parameters");
     assert_eq!(changed(&runtime, 3), [3]);
-
     runtime
         .execute_query("UPDATE acct SET id = id + 1 WHERE id = (SELECT MAX(id) FROM acct)")
         .expect("update that reads its own table");
@@ -1536,7 +1535,6 @@ fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
         }
         assert_eq!(changed(), expected, "ON CONFLICT {predicate}");
     }
-
     for (sql, value, expected) in [
         (
             "@code IN (SELECT $1 FROM src)",
@@ -1645,7 +1643,6 @@ fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
             );
         }
     }
-
     for (sql, name) in [
         ("SELECT '007' FROM t", "LIT:007"),
         ("SELECT '' FROM t", "LIT:"),
@@ -1658,7 +1655,6 @@ fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
     ] {
         assert_eq!(run(sql).columns, [name], "{sql}");
     }
-
     run("INSERT INTO copied (id, code) SELECT a.id, '007' FROM t a JOIN t b ON a.id = b.id");
     run("INSERT INTO copied (id, code) SELECT id, '007' FROM t");
     let codes: Vec<_> = run("SELECT code FROM copied").records;
@@ -2306,7 +2302,6 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
         integers(&runtime, "SELECT row_no FROM acct WHERE hits = 0", "row_no"),
         [1, 2, 3, 4, 5]
     );
-
     const ALLOWED: &[(&str, &[i64])] = &[
         ("SELECT a_id FROM paid WHERE paid.plan IS NULL", &[1, 3]),
         (
@@ -2322,7 +2317,6 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
         let sql = format!("SELECT row_no FROM acct WHERE id IN ({subquery})");
         assert_eq!(integers(&runtime, &sql, "row_no"), *expected, "{sql}");
     }
-
     for sql in [
         "CREATE DOCUMENT notes",
         "ALTER TABLE notes ADD COLUMN email TEXT",

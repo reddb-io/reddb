@@ -131,20 +131,16 @@ pub fn encode<P: PageStore>(pager: &P, value: &[u8]) -> Result<Vec<u8>, ValueLay
     if value.len() > MAX_VALUE_SIZE {
         return Err(ValueLayoutError::ValueTooLarge(value.len()));
     }
-
     if !try_compression(value) {
         return Ok(reddb_file::encode_btree_inline_raw(value));
     }
-
     let (codec_flag, codec_bytes) = value_codec::encode(value);
-
     if codec_bytes.len() <= OVERFLOW_THRESHOLD {
         return Ok(match codec_flag {
             value_codec::ValueFlag::Raw => reddb_file::encode_btree_inline_raw(&codec_bytes),
             value_codec::ValueFlag::Lz4 => reddb_file::encode_btree_inline_compressed(&codec_bytes),
         });
     }
-
     let is_compressed = codec_flag == value_codec::ValueFlag::Lz4;
     let chain = OverflowChain::new(pager);
     let (head, total_len) = chain.store(&codec_bytes)?;

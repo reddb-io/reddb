@@ -75,7 +75,6 @@ fn min_and_max_over_a_join() {
         run(sql);
     }
     check(&runtime, "no mask");
-
     run("CREATE TABLE card (id INT, pin TEXT MASKED WITH DEFAULT)");
     run("INSERT INTO card (id, pin) VALUES (1, '4711')");
     let users = Arc::new(AuthStore::new(AuthConfig {

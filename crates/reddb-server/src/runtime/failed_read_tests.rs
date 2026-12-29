@@ -56,7 +56,6 @@ fn a_failed_read_fails_one_statement_only() {
         assert_eq!(number(&runtime, &sql), Ok(Some(id * 3)), "again: {sql}");
     }
     assert!(failed > 0, "no statement needed the disk");
-
     let count = "SELECT COUNT(*) AS n FROM numbers WHERE n >= 0";
     let (first, _) = with_failed_pager_reads(0, 1, || number(&runtime, count));
     if let Ok(n) = first {

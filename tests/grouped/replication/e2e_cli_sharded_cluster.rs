@@ -138,7 +138,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         .map(|p| format!("http://127.0.0.1:{p}"))
         .collect();
     let client = ClusterHttpClient::new(seeds.clone());
-
     let boot_deadline = Instant::now() + Duration::from_secs(15);
     let mut ready = [false; 3];
     while Instant::now() < boot_deadline && !ready.iter().all(|r| *r) {
@@ -162,7 +161,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         procs[2].read_log(),
     );
     std::thread::sleep(Duration::from_millis(250));
-
     client
         .query_any(
             "CREATE TABLE items (id BIGINT PRIMARY KEY, owner_hint TEXT, val BIGINT) PARTITION BY HASH (id)",
@@ -172,7 +170,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
 
     let range_count = client.refresh_topology().expect("refresh topology");
     assert_eq!(range_count, 6, "expected 6 hash-slot ranges across 3 nodes");
-
     let mut owned_by_node2 = Vec::new();
     for id in 1..=60i64 {
         let key = id.to_string();
@@ -206,12 +203,9 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         Some(60),
         "expected COUNT(*) == 60 before SIGKILL (reply={pre_count})"
     );
-
     std::thread::sleep(Duration::from_millis(120));
-
     let kill_started = Instant::now();
     procs[1].kill_hard();
-
     let surviving_client = ClusterHttpClient::new([seeds[0].as_str(), seeds[2].as_str()]);
     let failover_deadline = Instant::now() + Duration::from_secs(8);
     let mut failover_done = false;
@@ -236,7 +230,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
     eprintln!(
         "[phase-c-cli-e2e] 3-OS-process SIGKILL hot-mirror failover completed in {failover_ms} ms"
     );
-
     for id in &owned_by_node2 {
         let key = id.to_string();
         let reply = surviving_client
@@ -258,7 +251,6 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
             .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
         assert_eq!(got_val, Some(*id * 7));
     }
-
     let post_count = surviving_client
         .query_any("SELECT COUNT(*) FROM items", None)
         .expect("post-kill count");

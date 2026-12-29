@@ -124,7 +124,6 @@ impl RedDBRuntime {
                         EntityData::Node(data) => data.properties,
                         _ => HashMap::new(),
                     };
-
                     let mut prop_keys: Vec<&String> = props.keys().collect();
                     prop_keys.sort();
                     let mut columns: Vec<String> = Vec::with_capacity(3 + prop_keys.len());
@@ -1990,7 +1989,6 @@ mod spatial_cold_reopen_tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-
         let sp_nw = (-23.40_f64, -46.80_f64);
         let sp_se = (-23.70_f64, -46.45_f64);
         let pad = "x".repeat(256);
@@ -2023,7 +2021,6 @@ mod spatial_cold_reopen_tests {
                 .expect("create h3 index");
             seed.checkpoint().expect("checkpoint");
         }
-
         let mut rt = RedDBRuntime::with_options(opts).expect("cold reopen");
         rt.stop_background_tasks_for_test();
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -2050,7 +2047,6 @@ mod spatial_cold_reopen_tests {
         let nearest_h3 = "SEARCH SPATIAL NEAREST -23.42 -46.47 K 5 COLLECTION places_h3 COLUMN loc";
         let radius_h3 =
             "SEARCH SPATIAL RADIUS -23.42 -46.47 2.0 COLLECTION places_h3 COLUMN loc LIMIT 50";
-
         let q1 = rt.execute_query(bbox_unindexed).expect("unindexed bbox q1");
         assert_eq!(
             q1.result.records.len(),
@@ -2059,7 +2055,6 @@ mod spatial_cold_reopen_tests {
         );
         let q2 = rt.execute_query(bbox_unindexed).expect("unindexed bbox q2");
         assert_eq!(q2.result.records.len(), 15);
-
         let h3_bbox_cands =
             rt.h3_bbox_candidate_ids("places_h3", "loc", -23.44, -46.49, -23.40, -46.45);
         assert!(
@@ -2074,7 +2069,6 @@ mod spatial_cold_reopen_tests {
         );
         let h3_rad_res = rt.execute_query(radius_h3).expect("h3 radius");
         assert_eq!(h3_rad_res.result.records.len(), 15);
-
         let nearest_u = rt
             .execute_query(nearest_unindexed)
             .expect("nearest unindexed");
@@ -2114,7 +2108,6 @@ mod spatial_cold_reopen_tests {
             })
             .collect();
         assert_eq!(dists_u, dists_i);
-
         rt.execute_query(
             r#"INSERT INTO places_h3 DOCUMENT VALUES ({"loc":{"lat":-23.4201,"lon":-46.4701},"pad":"live_overlay"})"#,
         )

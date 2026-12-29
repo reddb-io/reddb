@@ -71,7 +71,6 @@ pub fn execute_vector_query(
     for col_name in &collections {
         if let Some(manager) = store.get_collection(col_name) {
             let entities = manager.query_all(|_| true);
-
             let entities: Vec<_> = if has_filters {
                 entities
                     .into_iter()
@@ -130,7 +129,6 @@ pub fn execute_vector_query(
                     continue;
                 }
             }
-
             for entity in entities {
                 scanned += 1;
 
@@ -170,7 +168,6 @@ pub fn execute_graph_query(
     let start = Instant::now();
     let mut matches = Vec::new();
     let mut scanned = 0;
-
     let start_entities: Vec<UnifiedEntity> = match &query.start {
         GraphStartPoint::EntityId(id) => {
             if let Some((_, entity)) = store.get_any(*id) {
@@ -226,7 +223,6 @@ pub fn execute_graph_query(
             found
         }
     };
-
     for entity in start_entities {
         if apply_filters(&entity, &query.filters) {
             let score = if let Some(ref vec) = query.ranking_vector {
@@ -287,7 +283,6 @@ pub fn execute_table_query(
     }
 
     normalize_query_matches(&mut matches, None);
-
     matches = matches.into_iter().skip(query.offset).collect();
     if let Some(limit) = query.limit {
         matches.truncate(limit);
@@ -373,7 +368,6 @@ pub fn execute_ref_query(
                     path: None,
                 });
             }
-
             for (target_id, ref_type, _) in store.get_refs_from(current_id) {
                 if ref_type == query.ref_type {
                     frontier.push((target_id, depth + 1));
@@ -429,11 +423,9 @@ pub(crate) fn execute_text_query_filtered(
                 let text = {
                     let row = stored.map(|stored| stored.read(&entity));
                     let row = row.as_deref().unwrap_or(&entity);
-
                     if !allowed(row) {
                         return true;
                     }
-
                     match fields {
                         Some(fields) => {
                             extract_field_text(row, columns.as_deref().map(Vec::as_slice), fields)
@@ -442,7 +434,6 @@ pub(crate) fn execute_text_query_filtered(
                     }
                 };
                 let text_lower = text.to_lowercase();
-
                 let mut words: Option<Vec<&str>> = None;
                 let mut found = 0.0;
                 for term in &query_terms {
@@ -506,7 +497,6 @@ pub fn execute_hybrid_query(
     let collections = query
         .collections
         .unwrap_or_else(|| store.list_collections());
-
     if let Some((ref vec, _k)) = query.vector_query {
         for col_name in &collections {
             if let Some(manager) = store.get_collection(col_name) {
@@ -525,7 +515,6 @@ pub fn execute_hybrid_query(
             }
         }
     }
-
     if let Some(ref pattern) = query.graph_pattern {
         for col_name in &collections {
             if let Some(manager) = store.get_collection(col_name) {
@@ -550,7 +539,6 @@ pub fn execute_hybrid_query(
             }
         }
     }
-
     let mut matches: Vec<ScoredMatch> = entity_scores
         .into_iter()
         .filter(|(_, (entity, score, _))| {
@@ -586,9 +574,7 @@ pub fn execute_three_way_join(
 ) -> Result<QueryResult, ExecutionError> {
     let start_time = Instant::now();
     let mut scanned = 0;
-
     let mut results: HashMap<EntityId, CrossModalMatch> = HashMap::new();
-
     let start_phase = query
         .start
         .ok_or_else(|| ExecutionError::new("Three-way join requires a start phase"))?;
@@ -677,7 +663,6 @@ pub fn execute_three_way_join(
             }
         }
     }
-
     for step in &query.pipeline {
         let current_ids: Vec<EntityId> = results.keys().cloned().collect();
 
@@ -842,7 +827,6 @@ pub fn execute_three_way_join(
                         }
                     }
                 }
-
                 for (id, m) in new_results {
                     merge_cross_modal_match(&mut results, id, m);
                 }
@@ -900,7 +884,6 @@ pub fn execute_three_way_join(
                             }
                         }
                     }
-
                     for (id, m) in new_results {
                         merge_cross_modal_match(&mut results, id, m);
                     }
@@ -956,14 +939,12 @@ pub fn execute_three_way_join(
                         }
                     }
                 }
-
                 for (id, m) in new_results {
                     merge_cross_modal_match(&mut results, id, m);
                 }
             }
         }
     }
-
     let mut matches: Vec<ScoredMatch> = results
         .into_iter()
         .filter(|(_, m)| apply_filters(&m.entity, &query.filters))

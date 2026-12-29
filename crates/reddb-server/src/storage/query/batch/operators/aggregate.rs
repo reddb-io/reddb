@@ -199,7 +199,6 @@ pub fn aggregate_morsel_into_with_stats(
     }
     let morsel_len = end - start;
     let selection_is_local = selection.is_some_and(|mask| mask.len() == morsel_len);
-
     if group_columns.is_empty() {
         let mut any_selected = false;
         let mut local_accs: Option<&mut Vec<PartialAggregateState>> = None;
@@ -223,7 +222,6 @@ pub fn aggregate_morsel_into_with_stats(
         }
         return;
     }
-
     if group_columns.len() == 1 {
         if let Some(col) = batch.columns.get(group_columns[0]) {
             match col {
@@ -1204,7 +1202,6 @@ mod tests {
                 op: AggregateOp::Max,
             },
         ];
-
         let n = 4_096;
         let keys: Vec<i64> = (0..n).map(|i| (i as i64 % 32) - 16).collect();
         let key_valid: Vec<bool> = (0..n).map(|i| i % 29 != 0).collect();
@@ -1256,7 +1253,6 @@ mod tests {
             &finalize_group_map(hash_map, &specs),
             &finalize_group_map(dense_map, &specs),
         );
-
         let sparse_b = ColumnBatch::new(
             schema,
             vec![
@@ -1346,7 +1342,6 @@ mod tests {
                 },
             ],
         );
-
         let mut bool_map = IndexMap::new();
         let mut bool_stats = DenseGroupStats::default();
         aggregate_morsel_into_with_stats(
@@ -1365,7 +1360,6 @@ mod tests {
             &finalize_group_map(bool_hash, &specs),
             &finalize_group_map(bool_map, &specs),
         );
-
         let mut text_map = IndexMap::new();
         let mut text_stats = DenseGroupStats::default();
         aggregate_morsel_into_with_stats(

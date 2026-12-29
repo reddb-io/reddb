@@ -68,7 +68,6 @@ fn commit_during_wait_wakes_reader_but_rollback_does_not() {
     let rt = Arc::new(runtime());
     exec(&rt, "CREATE QUEUE qwait_commit");
     exec(&rt, "QUEUE GROUP CREATE qwait_commit workers");
-
     let producer_rt = rt.clone();
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(60));
@@ -93,7 +92,6 @@ fn commit_during_wait_wakes_reader_but_rollback_does_not() {
         elapsed >= Duration::from_millis(380),
         "rollback should not short-circuit the WAIT (elapsed={elapsed:?})"
     );
-
     let producer_rt = rt.clone();
     let producer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));
@@ -175,6 +173,5 @@ fn shutdown_during_wait_returns_explicit_cancellation_error() {
         msg.contains("WAIT cancelled") || msg.contains("shutting down"),
         "cancellation error should be explicit, got {msg:?}"
     );
-
     rt.queue_wait_registry().reset_cancelled();
 }

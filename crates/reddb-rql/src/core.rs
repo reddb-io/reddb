@@ -561,7 +561,6 @@ pub enum ProbabilisticCommand {
         name: String,
         if_exists: bool,
     },
-
     CreateSketch {
         name: String,
         width: usize,
@@ -588,7 +587,6 @@ pub enum ProbabilisticCommand {
         name: String,
         if_exists: bool,
     },
-
     CreateFilter {
         name: String,
         capacity: usize,
@@ -1860,7 +1858,6 @@ impl Filter {
     pub fn or(self, other: Filter) -> Self {
         Self::Or(Box::new(self), Box::new(other))
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn not(self) -> Self {
         Self::Not(Box::new(self))

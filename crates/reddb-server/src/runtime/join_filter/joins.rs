@@ -78,7 +78,6 @@ pub(crate) fn execute_runtime_nested_loop_join(
             records,
         );
     }
-
     let target = typed_join_target(
         (
             left_records,
@@ -241,7 +240,6 @@ pub(crate) fn execute_runtime_hash_join(
     let right_col = DirectColumn::new(right_join_field, right_table_name, right_table_alias);
     let left_col = DirectColumn::new(left_join_field, left_table_name, left_table_alias);
     let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
-
     let mut right_is_pure_int =
         !right_records.is_empty() && right_records.len() < u32::MAX as usize;
     let mut right_int_entries: Vec<(i64, u32)> = Vec::new();
@@ -291,7 +289,6 @@ pub(crate) fn execute_runtime_hash_join(
             records,
         );
     }
-
     let mut heads: crate::runtime::fast_hash::FastHashMap<String, u32> =
         crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
             right_records.len(),
@@ -471,7 +468,6 @@ fn execute_int_hash_join(
 
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(left_records.len());
         pairs.extend_from_slice(&special_pairs);
-
         let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
             crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(avg_cap * 2, hasher);
         let mut next: Vec<u32> = Vec::with_capacity(avg_cap * 2);
@@ -506,7 +502,6 @@ fn execute_int_hash_join(
                 }
             }
         }
-
         pairs.sort_unstable();
 
         let track_left = !left_matched.is_empty();
@@ -556,7 +551,6 @@ fn execute_int_hash_join(
         }
         return Ok(());
     }
-
     let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
         crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
             right_int_entries.len(),
@@ -809,7 +803,6 @@ pub(crate) fn execute_runtime_indexed_join(
     }
     let right_column = DirectColumn::new(right_join_field, right_table_name, right_table_alias);
     let left_column = DirectColumn::new(left_join_field, left_table_name, left_table_alias);
-
     let mut right_pure_int = !right_records.is_empty() && right_records.len() < u32::MAX as usize;
     let mut right_int_keys: Vec<(i64, u32)> = Vec::new();
     if right_pure_int {

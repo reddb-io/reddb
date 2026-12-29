@@ -640,14 +640,12 @@ fn show_stats_row_table_returns_long_format_metric_set() {
         rows.iter().all(|row| row[0] == Value::text("users")),
         "every SHOW STATS row is scoped to the requested collection: {rows:?}"
     );
-
     let row_count = rows
         .iter()
         .find(|row| row[2] == Value::text("row_count"))
         .expect("row_count metric present");
     assert_eq!(row_count[1], Value::Null);
     assert_eq!(row_count[3], Value::UnsignedInteger(3));
-
     let email_nulls = rows
         .iter()
         .find(|row| row[1] == Value::text("email") && row[2] == Value::text("null_count"))
@@ -658,14 +656,12 @@ fn show_stats_row_table_returns_long_format_metric_set() {
         .find(|row| row[1] == Value::text("email") && row[2] == Value::text("distinct_count"))
         .expect("email distinct_count present");
     assert_eq!(email_distinct[3], Value::UnsignedInteger(2));
-
     assert!(
         rows.iter().any(|row| row[1] == Value::text("email")
             && row[2] == Value::text("most_common_values")
             && matches!(row[3], Value::Array(_))),
         "email most_common_values array present: {rows:?}"
     );
-
     let (_, filtered) = query_snapshot(
         &rt,
         "SELECT * FROM red.stats WHERE collection = 'users' AND metric = 'distinct_count'",
@@ -761,7 +757,6 @@ fn show_stats_returns_model_specific_metric_sets() {
         &rt,
         "INSERT INTO counters KV (key, value) VALUES ('label', 'blue')",
     );
-
     exec(&rt, "CREATE GRAPH graph_stats");
     exec(
         &rt,
@@ -775,7 +770,6 @@ fn show_stats_returns_model_specific_metric_sets() {
         &rt,
         "INSERT INTO graph_stats EDGE (label, from_rid, to_rid, weight) VALUES ('CONNECTS', 'alpha', 'beta', 1.0)",
     );
-
     exec(&rt, "CREATE VECTOR embeddings DIM 2 METRIC cosine");
     exec(
         &rt,
@@ -785,7 +779,6 @@ fn show_stats_returns_model_specific_metric_sets() {
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.0, 1.0], 'b')",
     );
-
     exec(&rt, "CREATE QUEUE jobs");
     exec(&rt, "QUEUE PUSH jobs 'one'");
     exec(&rt, "QUEUE PUSH jobs 'two'");
@@ -914,13 +907,11 @@ fn show_stats_requires_tenant_for_non_admin_identity() {
     exec(&rt, "CREATE TABLE users (id INT)");
     set_current_connection_id(24403);
     set_current_auth_identity("alice".to_string(), Role::Read);
-
     let err = rt
         .execute_query("SHOW STATS")
         .expect_err("tenant-less non-admin should be rejected")
         .to_string();
     assert!(err.contains("active tenant"), "error was: {err}");
-
     set_current_tenant("acme".to_string());
     let scoped = rt
         .execute_query(
@@ -1150,7 +1141,6 @@ fn red_policy_actions_virtual_table_surfaces_catalog() {
     assert_eq!(result.columns, POLICY_ACTION_COLUMNS.map(str::to_string));
     let catalog_len = reddb::auth::action_catalog::ACTIONS.len();
     assert_eq!(result.records.len(), catalog_len);
-
     for record in &result.records {
         assert!(matches!(record.get("name"), Some(Value::Text(_))));
         assert!(matches!(record.get("category"), Some(Value::Text(_))));
@@ -1163,7 +1153,6 @@ fn red_policy_actions_virtual_table_surfaces_catalog() {
             Some(Value::Text(_))
         ));
     }
-
     let vault = rt
         .execute_query("SELECT * FROM red.policy.actions WHERE category = 'vault'")
         .expect("vault filter")
@@ -1172,7 +1161,6 @@ fn red_policy_actions_virtual_table_surfaces_catalog() {
     for record in &vault.records {
         assert_eq!(record.get("category"), Some(&Value::text("vault")));
     }
-
     let dep = rt
         .execute_query("SELECT * FROM red.policy.actions WHERE name = 'vault:unseal_history'")
         .expect("deprecated lookup")
@@ -1185,7 +1173,6 @@ fn red_policy_actions_virtual_table_surfaces_catalog() {
         Some(&Value::text("vault:reveal_history"))
     );
     assert_eq!(row.get("since_version"), Some(&Value::text("0.5.0")));
-
     let active = rt
         .execute_query("SELECT * FROM red.policy.actions WHERE name = 'policy:put'")
         .expect("active lookup")
@@ -1248,7 +1235,6 @@ fn lint_policy_by_id_matches_lint_policy_json() {
     let policy = Policy::from_json_str(policy_json).expect("policy parse");
     auth.put_policy(policy).expect("put policy");
     rt.set_auth_store(auth.clone());
-
     let by_id = rt
         .execute_query("LINT POLICY 'shadowed'")
         .expect("LINT POLICY id")
@@ -1258,7 +1244,6 @@ fn lint_policy_by_id_matches_lint_policy_json() {
         .execute_query(&by_json_sql)
         .expect("LINT POLICY JSON")
         .result;
-
     assert!(!by_id.records.is_empty());
     assert_eq!(by_id.records.len(), by_json.records.len());
     for (a, b) in by_id.records.iter().zip(by_json.records.iter()) {
@@ -1452,7 +1437,6 @@ fn select_from_red_stats_materializes_long_format_profiling_rows() {
         .records
         .iter()
         .all(|row| row.get("collection") == Some(&Value::text("users"))));
-
     let row_count = result
         .result
         .records
@@ -1461,7 +1445,6 @@ fn select_from_red_stats_materializes_long_format_profiling_rows() {
         .expect("row_count metric present");
     assert_eq!(row_count.get("entity"), Some(&Value::Null));
     assert_eq!(row_count.get("value"), Some(&Value::UnsignedInteger(1)));
-
     assert!(result.result.records.iter().any(|row| {
         row.get("entity") == Some(&Value::text("name"))
             && row.get("metric") == Some(&Value::text("distinct_count"))
@@ -1614,7 +1597,6 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
         metrics, expected_metrics,
         "documented budget field names, in order"
     );
-
     let pools = result
         .result
         .records
@@ -1629,10 +1611,8 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
         .flat_map(|pool| [pool.to_string(), pool.to_string()])
         .collect::<Vec<_>>();
     assert_eq!(pools, expected_pools);
-
     let resolved = budget_unsigned(&rt, "resolved_bytes");
     assert!(resolved > 0, "resolved budget must be positive");
-
     match budget_metric(&rt, "source") {
         Value::Text(source) => {
             assert!(
@@ -1643,7 +1623,6 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
         }
         other => panic!("source should be text, got {other:?}"),
     }
-
     let total_share = budget_unsigned(&rt, "total_share_bytes");
     let summed_shares: u64 = MEMORY_POOL_NAMES
         .iter()
@@ -1701,7 +1680,6 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
         used_of(&Value::text("wal_buffers"), "used_bytes") > 0,
         "the paged store accounts for its resident WAL writer"
     );
-
     let (_, all_stats) = query_snapshot(&rt, "SHOW STATS");
     assert!(
         all_stats
@@ -1793,7 +1771,6 @@ fn scrub_reports_corrupt_manifest_finding_without_repairing_store() {
         exec(&rt, "INSERT INTO events (id, name) VALUES (1, 'created')");
         rt.checkpoint().expect("checkpoint before corruption");
     }
-
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1813,7 +1790,6 @@ fn scrub_reports_corrupt_manifest_finding_without_repairing_store() {
     }
     file.sync_all().expect("sync corruption");
     drop(file);
-
     let open_err = RedDBRuntime::with_options(
         RedDBOptions::persistent(&db_path).with_bounded_disk_residency(false),
     )
@@ -1878,7 +1854,6 @@ fn scrub_background_tick_is_bounded_and_visible_in_red_stats() {
         other => panic!("unexpected background total: {other:?}"),
     };
     assert!(total > 1, "small budget should leave work for later ticks");
-
     let mut ticks = 0;
     while stat_value(&rt, "red.scrub", Value::Null, "background_status") != Value::text("complete")
     {
@@ -1918,20 +1893,17 @@ fn segment_and_index_usage_move_under_load() {
             &format!("INSERT INTO hosts (id, region) VALUES ({id}, 'eu-west-{id}')"),
         );
     }
-
     let loaded_segment = pool_metric(&rt, "segment_arena", "used_bytes");
     assert!(
         loaded_segment > baseline_segment,
         "segment arena should grow under insert load: {baseline_segment} -> {loaded_segment}"
     );
-
     exec(&rt, "CREATE INDEX hosts_region ON hosts (region)");
     let indexed = pool_metric(&rt, "index_memory", "used_bytes");
     assert!(
         indexed > baseline_index,
         "index memory should grow when an index is built: {baseline_index} -> {indexed}"
     );
-
     exec(&rt, "DELETE FROM hosts WHERE id > 0");
     let after_delete = pool_metric(&rt, "index_memory", "used_bytes");
     assert!(
@@ -1939,7 +1911,6 @@ fn segment_and_index_usage_move_under_load() {
         "index memory should shrink when the indexed rows go: {indexed} -> {after_delete}"
     );
     assert!(pool_metric(&rt, "segment_arena", "used_bytes") >= loaded_segment);
-
     let section = rt
         .execute_query(&format!(
             "SELECT * FROM red.stats WHERE collection = '{MEMORY_BUDGET_COLLECTION}'"
@@ -2040,7 +2011,6 @@ fn small_budget_denies_live_entity_growth_didactically_and_keeps_serving() {
     drop(readback);
 
     assert_eq!(budget_unsigned(&rt, "admissions_denied"), 1);
-
     rt.execute_query("CREATE TABLE still_writable (id INT)")
         .expect("runtime remains writable after a denial");
 
@@ -2098,7 +2068,6 @@ fn sealed_deletes_allow_growth_under_memory_pressure() {
             );
         }
     }
-
     let pressure_rows = (10_000..10_048)
         .map(|id| format!("({id}, 'pressure')"))
         .collect::<Vec<_>>()
@@ -2497,13 +2466,11 @@ fn red_collections_requires_tenant_for_non_admin_identity() {
     exec(&rt, "CREATE TABLE events (id INT)");
     set_current_connection_id(24401);
     set_current_auth_identity("alice".to_string(), Role::Read);
-
     let err = rt
         .execute_query("SELECT * FROM red.collections")
         .expect_err("tenant-less non-admin should be rejected")
         .to_string();
     assert!(err.contains("active tenant"), "error was: {err}");
-
     set_current_tenant("acme".to_string());
     let result = rt
         .execute_query("SELECT tenant_id FROM red.collections WHERE name = 'events'")
@@ -2629,7 +2596,6 @@ fn red_stats_exposes_the_process_consolidation_thresholds() {
     for row in &result.result.records {
         assert_eq!(row.get("entity"), Some(&Value::Null));
     }
-
     for metric in ["tombstone_ratio_threshold", "fragmentation_ratio_threshold"] {
         let value = result
             .result
@@ -2683,7 +2649,6 @@ fn red_stats_exposes_per_collection_consolidation_counters() {
         assert_eq!(row.get("entity"), Some(&Value::Null));
         assert_eq!(row.get("value"), Some(&Value::UnsignedInteger(0)));
     }
-
     assert!(
         !result
             .result

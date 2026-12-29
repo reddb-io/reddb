@@ -42,7 +42,6 @@ impl RedDBRuntime {
             None,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn delete_entities_batch_holding(
         &self,
@@ -132,10 +131,8 @@ impl RedDBRuntime {
         let resolver = super::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(snapshot);
         let versioned_collection = self.vcs_is_versioned(collection)?;
         let stored = super::record_search::StoredRows::of(&self.db(), collection);
-
         let recheck_expiry = super::retention_sweeper::ttl_expiry_now_ms().is_some()
             || super::retention_sweeper::explicit_retention_now_ms(collection).is_some();
-
         let compiled_delete_filter = filter.and_then(|pred| {
             if recheck_expiry || pred.exists.is_some() {
                 return None;
@@ -155,11 +152,9 @@ impl RedDBRuntime {
             };
             (!compiled.has_fallback()).then_some(compiled)
         });
-
         let mut records = (!UnifiedStore::deferred_store_wal_capture_active())
             .then(|| self.statement_records(ids.len()))
             .flatten();
-
         let can_zero_clone_bulk = bulk_table_lock
             && !capture_pre_images
             && !capture_returning
@@ -284,7 +279,6 @@ impl RedDBRuntime {
                 });
             }
         }
-
         let bounds_can_grow = store.config().resident_memory_bytes_max.is_some();
         for &id in ids {
             let Some(mut entity) = manager.try_get(id, usize::MAX)? else {
@@ -831,14 +825,12 @@ impl RedDBRuntime {
         if post.is_empty() {
             return Ok(());
         }
-
         let indexed_cols = self
             .index_store_ref()
             .indexed_columns_set_with_parents(&applied.collection);
         if indexed_cols.is_empty() {
             return Ok(());
         }
-
         let pre_logical_id = applied
             .replaced_entity
             .as_ref()

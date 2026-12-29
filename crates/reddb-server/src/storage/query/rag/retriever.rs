@@ -51,18 +51,15 @@ impl MultiSourceRetriever {
     ) -> Result<RetrievalContext, ExecutionError> {
         let start = std::time::Instant::now();
         let mut context = RetrievalContext::new(query);
-
         match analysis.primary_strategy {
             RetrievalStrategy::VectorFirst | RetrievalStrategy::VectorOnly => {
                 self.retrieve_vector(query, analysis, config, &mut context)?;
-
                 if analysis.primary_strategy != RetrievalStrategy::VectorOnly {
                     self.expand_with_graph(&mut context, config)?;
                 }
             }
             RetrievalStrategy::GraphFirst | RetrievalStrategy::GraphOnly => {
                 self.retrieve_graph(query, analysis, config, &mut context)?;
-
                 if analysis.primary_strategy != RetrievalStrategy::GraphOnly {
                     self.expand_with_vectors(&mut context, config)?;
                 }
@@ -75,16 +72,13 @@ impl MultiSourceRetriever {
                 self.retrieve_table(query, analysis, config, &mut context)?;
             }
         }
-
         if config.expand_cross_refs {
             self.expand_cross_refs(&mut context, config)?;
         }
-
         context.sort_by_relevance();
         context.limit(config.max_total_chunks);
         context.calculate_overall_relevance();
         context.retrieval_time_us = start.elapsed().as_micros() as u64;
-
         let explanation = format!(
             "Retrieved {} chunks using {} strategy. Sources: {:?}",
             context.len(),
@@ -119,7 +113,6 @@ impl MultiSourceRetriever {
                 .map(|t| t.collection_name())
                 .collect()
         };
-
         for collection in collections {
             if self.vector_store.get(collection).is_some() {
                 let results = self.search_collection_by_keywords(
@@ -157,7 +150,6 @@ impl MultiSourceRetriever {
         context: &mut RetrievalContext,
     ) -> Result<(), ExecutionError> {
         let start_nodes = self.find_graph_start_nodes(analysis, config);
-
         for (node_id, node_type) in start_nodes {
             self.traverse_and_collect(
                 &node_id,
@@ -177,21 +169,18 @@ impl MultiSourceRetriever {
         config: &RagConfig,
     ) -> Vec<(String, EntityType)> {
         let mut nodes = Vec::new();
-
         for keyword in &analysis.keywords {
             if keyword.to_uppercase().starts_with("CVE-") {
                 if let Some(node) = self.graph.get_node(&keyword.to_uppercase()) {
                     nodes.push((node.id.clone(), EntityType::Vulnerability));
                 }
             }
-
             if keyword.contains('.') && keyword.chars().all(|c| c.is_ascii_digit() || c == '.') {
                 if let Some(node) = self.graph.get_node(keyword) {
                     nodes.push((node.id.clone(), EntityType::Host));
                 }
             }
         }
-
         nodes.truncate(config.max_chunks_per_source);
         nodes
     }
@@ -209,14 +198,12 @@ impl MultiSourceRetriever {
         }
 
         visited.insert(node_id.to_string());
-
         if let Some(node) = self.graph.get_node(node_id) {
             let content = self.node_to_content(&node);
 
             let chunk = ContextChunk::from_graph(content, max_depth - 1, entity_type, node_id);
 
             context.add_chunk(chunk);
-
             let edges = self.graph.outgoing_edges(node_id);
             for (edge_type, target_id, _weight) in edges {
                 if !visited.contains(&target_id) {
@@ -314,7 +301,6 @@ impl MultiSourceRetriever {
         for (vector_id, collection) in vector_entities {
             if let Some(node_id) = self.unified_index.get_vector_node(&collection, vector_id) {
                 let _entity_type = EntityType::from_str(&collection);
-
                 let edges = self.graph.outgoing_edges(&node_id);
                 for (edge_type, target_id, _weight) in edges.into_iter().take(3) {
                     if let Some(target_node) = self.graph.get_node(&target_id) {
@@ -395,7 +381,6 @@ impl MultiSourceRetriever {
     ) -> Result<RetrievalContext, ExecutionError> {
         let start = std::time::Instant::now();
         let mut context = RetrievalContext::new(format!("vector search in {}", collection));
-
         if let Some(coll) = self.vector_store.get(collection) {
             let results = coll.search_with_filter(vector, k, None);
 
@@ -404,7 +389,6 @@ impl MultiSourceRetriever {
                 if relevance < config.min_relevance {
                     continue;
                 }
-
                 let content = result
                     .metadata
                     .as_ref()
@@ -418,11 +402,9 @@ impl MultiSourceRetriever {
                 context.add_chunk(chunk);
             }
         }
-
         if config.expand_cross_refs {
             self.expand_with_graph(&mut context, config)?;
         }
-
         context.sort_by_relevance();
         context.calculate_overall_relevance();
         context.retrieval_time_us = start.elapsed().as_micros() as u64;
@@ -443,7 +425,6 @@ impl MultiSourceRetriever {
             entity_type.collection_name(),
             entity_id
         ));
-
         self.traverse_and_collect(
             entity_id,
             entity_type,
@@ -451,7 +432,6 @@ impl MultiSourceRetriever {
             &mut context,
             &mut HashSet::new(),
         )?;
-
         let vec_refs = self.unified_index.get_node_vectors(entity_id);
         if !vec_refs.is_empty() {}
 
@@ -471,7 +451,6 @@ impl MultiSourceRetriever {
         self.vector_store
             .get(collection)
             .ok_or_else(|| ExecutionError::new(format!("Collection not found: {}", collection)))?;
-
         Ok(Vec::new())
     }
 }
@@ -540,7 +519,6 @@ impl InMemoryRetriever {
                 context.add_chunk(ctx_chunk);
             }
         }
-
         context.sort_by_relevance();
         context.limit(limit);
         context.calculate_overall_relevance();
@@ -622,7 +600,6 @@ mod tests {
 
         let context = retriever.search_vector("vulns", &[1.0, 0.0, 0.0], 2);
         assert_eq!(context.len(), 2);
-
         let top = context.top_chunk().unwrap();
         assert!(top.content.contains("1234"));
     }

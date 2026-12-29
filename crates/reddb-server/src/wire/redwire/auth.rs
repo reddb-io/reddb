@@ -349,7 +349,6 @@ mod tests {
         let bytes = build_hello_ack(1, "bearer", 0, Some(&topo));
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(s.contains("\"topology\""), "missing topology key in {s}");
-
         let v: JsonValue = crate::serde_json::from_slice(&bytes).unwrap();
         let field = v
             .as_object()

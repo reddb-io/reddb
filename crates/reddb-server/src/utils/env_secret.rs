@@ -399,7 +399,6 @@ pub(crate) mod tests {
         assert_eq!(check(certificate, &missing, false), Ok(()));
         check(certificate, &empty, false).expect_err("empty");
         assert_eq!(check("REDDB_CONFIG_FILE", &missing, false), Ok(()));
-
         for name in ["RED_ADMIN_TOKEN", "RED_ADMIN_TOKEN_FILE", "REDDB_ANY"] {
             let error = check(name, &not_text(), false).expect_err(name);
             assert!(error.starts_with(&format!("{name} is set, but")), "{error}");

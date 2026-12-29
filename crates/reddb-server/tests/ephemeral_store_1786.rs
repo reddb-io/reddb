@@ -32,17 +32,14 @@ fn csv_materializes_as_row_table_addressable_by_stem_and_alias() {
     assert_eq!(table.collection, "people");
     assert_eq!(table.alias, POSITIONAL_ALIAS);
     assert_eq!(table.rows_imported, 2);
-
     let by_stem = rt
         .execute_query("SELECT * FROM people")
         .expect("select by stem");
     assert_eq!(by_stem.result.records.len(), 2);
-
     let by_alias = rt
         .execute_query("SELECT * FROM t")
         .expect("select by alias");
     assert_eq!(by_alias.result.records.len(), 2);
-
     let filtered_stem = rt
         .execute_query("SELECT name FROM people WHERE age > 26")
         .expect("numeric filter by stem");
@@ -52,7 +49,6 @@ fn csv_materializes_as_row_table_addressable_by_stem_and_alias() {
         .execute_query("SELECT name FROM t WHERE age > 26")
         .expect("numeric filter by alias");
     assert_eq!(filtered_alias.result.records.len(), 1);
-
     let count_alias = rt
         .execute_query("SELECT count(*) AS n FROM t")
         .expect("aggregate by alias");
@@ -91,7 +87,6 @@ fn ndjson_materializes_as_document_collection() {
     assert_eq!(table.collection, "events");
     assert_eq!(table.alias, POSITIONAL_ALIAS);
     assert_eq!(table.rows_imported, 2);
-
     let by_stem = rt
         .execute_query("SELECT name FROM events WHERE UserId = 8")
         .expect("query ndjson by exact body key");

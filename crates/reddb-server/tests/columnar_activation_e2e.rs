@@ -26,16 +26,13 @@ fn columnar_hypertable_seals_through_columnar_arm_and_reads_back() {
         "CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'",
         "cpu",
     );
-
     let sealed = rt.seal_hypertable_chunks("cpu").expect("seal cpu");
     assert_eq!(sealed, 1, "the single chunk must seal columnar");
-
     assert_eq!(
         rt.columnar_chunk_count("cpu"),
         1,
         "columnar chunk must record ChunkMeta.columnar_page"
     );
-
     let got = rt
         .columnar_chunk_points("cpu", 0, 0, u64::MAX)
         .expect("columnar chunk decodes back to points");
@@ -51,7 +48,6 @@ fn non_columnar_hypertable_seals_row_oriented() {
         "CREATE HYPERTABLE mem TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR",
         "mem",
     );
-
     let sealed = rt.seal_hypertable_chunks("mem").expect("seal mem");
     assert_eq!(sealed, 0, "opted-out chunks must not seal columnar");
     assert_eq!(

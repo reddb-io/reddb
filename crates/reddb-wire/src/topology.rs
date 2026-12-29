@@ -105,7 +105,6 @@ pub fn decode_topology(bytes: &[u8]) -> Result<Option<Topology>, TopologyError> 
     if version > MAX_KNOWN_TOPOLOGY_VERSION {
         return Ok(None);
     }
-
     let mut cur = Cursor::new(body);
     let epoch = cur.read_u64()?;
     let primary_addr = cur.read_str()?;

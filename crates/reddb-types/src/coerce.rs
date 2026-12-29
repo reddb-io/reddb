@@ -10,16 +10,13 @@ pub fn coerce_via_catalog(
     if src_type == target {
         return Ok(value.clone());
     }
-
     let input = match value {
         Value::Text(text) => text.to_string(),
         _ => value.display_string(),
     };
-
     if find_cast(src_type, target, CastContext::Assignment).is_some() {
         return coerce(&input, target, enum_variants);
     }
-
     coerce(&input, target, enum_variants)
 }
 

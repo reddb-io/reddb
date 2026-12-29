@@ -309,16 +309,13 @@ async fn wait_opened_then_post_open_push_is_delivered() {
         .expect("create group");
 
     let mut client = connect_and_handshake(server.addr).await;
-
     let open = queue_wait_open_with(77, 3, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
-
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server
         .runtime
         .execute_query("QUEUE PUSH jobs 'hello-live'")
         .expect("push");
-
     let push = read_frame(&mut client).await;
     assert_eq!(
         push.kind,
@@ -647,7 +644,6 @@ async fn wait_times_out_with_distinct_frame() {
         .expect("create group");
 
     let mut client = connect_and_handshake(server.addr).await;
-
     let open = queue_wait_open_with(42, 9, "jobs", "c1", 1, 300);
     let started = std::time::Instant::now();
     write_frame(&mut client, &open).await;
@@ -687,7 +683,6 @@ async fn wait_times_out_with_distinct_frame() {
         elapsed >= Duration::from_millis(250),
         "should park ~the budget before timing out, elapsed={elapsed:?}"
     );
-
     write_frame(&mut client, &build_ping_frame(43).expect("ping frame")).await;
     let pong = read_frame(&mut client).await;
     assert_eq!(
@@ -734,7 +729,6 @@ async fn wait_cancelled_records_prometheus_counter() {
     let mut client = connect_and_handshake(server.addr).await;
     let open = queue_wait_open_with(66, 13, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
-
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server.runtime.queue_wait_registry().cancel_all();
 
@@ -845,7 +839,6 @@ async fn wait_above_server_cap_is_rejected() {
         .expect("create group");
 
     let mut client = connect_and_handshake(server.addr).await;
-
     let open = queue_wait_open_with(55, 11, "jobs", "c1", 1, 3_600_000);
     let started = std::time::Instant::now();
     write_frame(&mut client, &open).await;
@@ -892,10 +885,8 @@ async fn server_shutdown_mid_wait_emits_distinct_cancellation_error() {
         .expect("create group");
 
     let mut client = connect_and_handshake(server.addr).await;
-
     let open = queue_wait_open_with(91, 4, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
-
     wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server.runtime.queue_wait_registry().cancel_all();
 
@@ -935,12 +926,10 @@ async fn connection_close_mid_wait_releases_registry_slot() {
         .expect("create group");
 
     let mut client = connect_and_handshake(server.addr).await;
-
     let open = queue_wait_open_with(55, 6, "jobs", "c1", 1, 30_000);
     write_frame(&mut client, &open).await;
 
     let registry = server.runtime.queue_wait_registry();
-
     let mut parked = false;
     for _ in 0..200 {
         if registry.live_waiters("", "jobs") == 1 {
@@ -950,9 +939,7 @@ async fn connection_close_mid_wait_releases_registry_slot() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(parked, "waiter should be parked before we close the socket");
-
     drop(client);
-
     let mut released = false;
     for _ in 0..300 {
         if registry.live_waiters("", "jobs") == 0 {
@@ -1056,7 +1043,6 @@ async fn open_waits_end_when_the_right_to_read_is_revoked() {
         let sql = format!("QUEUE PUSH jobs '{text}'");
         server.runtime.execute_query(&sql).expect("push");
     };
-
     let mut without_credit = connect_and_handshake_bearer(server.addr, &token).await;
     subscribe(&mut without_credit, "busy", 1).await;
     push("before");
@@ -1092,7 +1078,6 @@ async fn open_waits_end_when_the_user_is_deleted() {
     let mut subscribed = connect_and_handshake_bearer(server.addr, &token).await;
     subscribe(&mut subscribed, "idle", 8).await;
     let sql = sql_wait_of_alice(&server).await;
-
     store.delete_user("alice").expect("delete alice");
     store.create_user("alice", "new", Role::Write).unwrap();
     store
@@ -1164,7 +1149,6 @@ async fn a_read_only_server_delivers_nothing_to_waits() {
     for stream in [&mut subscribed, &mut waiting] {
         assert_ends_with(stream, MessageKind::StreamError, "read_only").await;
     }
-
     gate.set_read_only(false);
     server
         .runtime

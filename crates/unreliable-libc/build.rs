@@ -8,7 +8,6 @@ fn main() {
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let so_path = out_dir.join("libunreliable_libc.so");
-
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "linux" {
         let compiler = cc::Build::new().get_compiler();

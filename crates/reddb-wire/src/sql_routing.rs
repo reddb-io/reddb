@@ -687,7 +687,6 @@ mod tests {
                 "expected Primary fail-closed route for: {sql}"
             );
         }
-
         for sql in [
             "KV GET bench_kv.k1; DROP TABLE users",
             "KV GET bench_kv.k1; KV PUT bench_kv.k1 = 'x'",

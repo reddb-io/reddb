@@ -122,15 +122,12 @@ pub fn lint_value(policy: &Value) -> Vec<Diagnostic> {
         });
         return finalize(out);
     };
-
     let mut parsed_statements: Vec<ParsedStatement> = Vec::with_capacity(statements.len());
     for (s_idx, st) in statements.iter().enumerate() {
         let parsed = lint_statement(s_idx, st, &mut out);
         parsed_statements.push(parsed);
     }
-
     lint_no_effect(&parsed_statements, &mut out);
-
     lint_self_lock(policy, &parsed_statements, &mut out);
 
     finalize(out)
@@ -331,7 +328,6 @@ fn lint_self_lock(
     let Some(message) = format_block_error(&outcome) else {
         return;
     };
-
     let location = sid.as_ref().and_then(|target| {
         parsed_statements
             .iter()
@@ -546,13 +542,11 @@ mod tests {
                 "resources": ["*"]
             }]
         }"#;
-
         let diags = lint(raw);
         let d = diags
             .iter()
             .find(|d| d.code == DiagnosticCode::SelfLockRisk)
             .expect("self-lock diagnostic");
-
         let policy = Arc::new(Policy::from_json_str(raw).expect("parses"));
         let outcome = check_self_lock_invariant(&[policy]);
         let attach_msg = format_block_error(&outcome).expect("blocked carries a message");

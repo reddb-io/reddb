@@ -797,7 +797,6 @@ impl AuthStore {
             .copied()
             .unwrap_or(0)
     }
-
     #[doc(hidden)]
     pub fn password_verification_count(&self) -> u64 {
         self.password_verifications.load(Ordering::Relaxed)
@@ -867,7 +866,6 @@ impl AuthStore {
         certificate_hex: Option<&str>,
     ) -> Result<Self, AuthError> {
         let mut store = Self::new(config);
-
         if Vault::has_saved_state(&pager) {
             let vault = match certificate_hex {
                 Some(certificate) => Vault::with_certificate(&pager, certificate)?,
@@ -1003,7 +1001,6 @@ impl AuthStore {
                 "bootstrap already completed — sealed permanently".to_string(),
             ));
         }
-
         {
             let users = self.users.read().map_err(lock_err)?;
             if !users.is_empty() {
@@ -1021,7 +1018,6 @@ impl AuthStore {
             Role::Admin,
             None,
         )?;
-
         let credential_result = (|| -> Result<Option<String>, AuthError> {
             let certificate = if let Some(pager) = self.pager() {
                 let keypair = KeyPair::generate();
@@ -1678,7 +1674,6 @@ impl AuthStore {
     fn snapshot(&self) -> VaultState {
         let users_guard = self.users.read().unwrap_or_else(|e| e.into_inner());
         let users: Vec<User> = users_guard.values().cloned().collect();
-
         let mut api_keys = Vec::new();
         for user in &users {
             let owner = UserId::from_parts(user.tenant_id.as_deref(), &user.username);
@@ -1686,7 +1681,6 @@ impl AuthStore {
                 api_keys.push((owner.clone(), key.clone()));
             }
         }
-
         let master_secret = self
             .keypair
             .read()
@@ -1733,7 +1727,6 @@ impl AuthStore {
                 .unwrap_or_else(|e| e.into_inner()) = index;
             std::mem::replace(&mut *users, restored)
         };
-
         for (id, old) in &previous {
             let unchanged = self.get_user_cloned(id).is_some_and(|new| {
                 new.enabled && new.role == old.role && account_stamp(&new) == account_stamp(old)
@@ -1793,7 +1786,6 @@ impl AuthStore {
             self.create_user_in_tenant_unaudited(tenant_id, username, password, role)
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn create_user_in_tenant_with_control_events(
         &self,
@@ -2111,7 +2103,6 @@ impl AuthStore {
         let user = users
             .remove(&id)
             .ok_or_else(|| AuthError::UserNotFound(id.to_string()))?;
-
         if let Ok(mut idx) = self.api_key_index.write() {
             for api_key in &user.api_keys {
                 idx.remove(&api_key.key);
@@ -2197,7 +2188,6 @@ impl AuthStore {
             config,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn change_password_in_tenant(
         &self,
@@ -2229,7 +2219,6 @@ impl AuthStore {
             )
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn change_password_in_tenant_with_control_events(
         &self,
@@ -2435,7 +2424,6 @@ impl AuthStore {
         }
         user.role = new_role;
         user.updated_at = now_ms();
-
         if new_role == Role::Admin && prior_role != Role::Admin {
             crate::telemetry::operator_event::OperatorEvent::AdminCapabilityGranted {
                 granted_to: id.to_string(),
@@ -2444,13 +2432,11 @@ impl AuthStore {
             }
             .emit_global();
         }
-
         for key in &mut user.api_keys {
             if key.role > new_role {
                 key.role = new_role;
             }
         }
-
         if let Ok(mut idx) = self.api_key_index.write() {
             for key in &user.api_keys {
                 if let Some(entry) = idx.get_mut(&key.key) {
@@ -2458,7 +2444,6 @@ impl AuthStore {
                 }
             }
         }
-
         if prior_role != new_role {
             self.purge_sessions_for(&id);
         }
@@ -2646,7 +2631,6 @@ impl AuthStore {
         if !account_enabled || !password_matches {
             return Err(AuthError::InvalidCredentials);
         }
-
         let users = self.users.read().map_err(lock_err)?;
         let Some(user) = users
             .get(&id)
@@ -2654,7 +2638,6 @@ impl AuthStore {
         else {
             return Err(AuthError::InvalidCredentials);
         };
-
         let token = match self.keypair.read().ok().and_then(|g| {
             g.as_ref().map(|kp| {
                 let token_id = random_hex(16);
@@ -2685,7 +2668,6 @@ impl AuthStore {
             created_at: now,
             expires_at: now + (u128::from(self.session_ttl_secs()) * 1000),
         };
-
         let durable_grant = registry.map(|registry| {
             let revocations = self.durable_revocation_count(&id);
             let grant = SessionGrant {
@@ -2726,7 +2708,6 @@ impl AuthStore {
                 return Err(AuthError::InvalidCredentials);
             }
         }
-
         if password_hash_needs_upgrade(&stored_hash) && self.refuse_on_replica().is_ok() {
             let upgraded = hash_password(password);
             let store = self.data_store();
@@ -2793,7 +2774,6 @@ impl AuthStore {
             }
             return None;
         }
-
         if token.starts_with("rk_") {
             let id = api_key_credential_id(token);
             let (owner, role) = self
@@ -2946,7 +2926,6 @@ impl AuthStore {
             self.create_api_key_in_tenant_unaudited(tenant_id, username, name, role, expires_at)
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn create_api_key_in_tenant_with_control_events(
         &self,
@@ -2981,7 +2960,6 @@ impl AuthStore {
         let user = users
             .get_mut(&id)
             .ok_or_else(|| AuthError::UserNotFound(id.to_string()))?;
-
         if role > user.role {
             return Err(AuthError::RoleExceeded {
                 requested: role,
@@ -3000,7 +2978,6 @@ impl AuthStore {
 
         user.api_keys.push(stored.clone());
         user.updated_at = now_ms();
-
         if let Ok(mut idx) = self.api_key_index.write() {
             idx.insert(stored.key.clone(), (id.clone(), stored.role));
         }
@@ -3100,7 +3077,6 @@ impl AuthStore {
         let store = self.data_store();
         let _change = lock_changes(&store);
         let mut users = self.users.write().map_err(lock_err)?;
-
         let owner_id: UserId = {
             if let Ok(idx) = self.api_key_index.read() {
                 if let Some((id, _)) = idx.get(key) {
@@ -3124,7 +3100,6 @@ impl AuthStore {
             .ok_or_else(|| AuthError::KeyNotFound(key.to_string()))?;
         user.api_keys.retain(|k| k.key != key);
         user.updated_at = now_ms();
-
         if let Ok(mut idx) = self.api_key_index.write() {
             idx.remove(key);
         }
@@ -3254,7 +3229,6 @@ impl AuthStore {
             None,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn grant_with_columns(
         &self,
@@ -3273,7 +3247,6 @@ impl AuthStore {
                 granter, granter_role
             )));
         }
-
         if granter.tenant.is_some() && granter.tenant != tenant {
             return Err(AuthError::Forbidden(format!(
                 "cross-tenant GRANT denied: granter tenant `{:?}` != grant tenant `{:?}`",
@@ -3352,7 +3325,6 @@ impl AuthStore {
                 ));
             }
         }
-
         self.invalidate_visible_collections_for_tenant(g.tenant.as_deref());
 
         self.persist_acl_to_kv()?;
@@ -3367,7 +3339,6 @@ impl AuthStore {
         actions: &[Action],
     ) -> bool {
         use crate::auth::policies::Effect;
-
         if !self.iam_authorization_enabled() {
             return true;
         }
@@ -3454,7 +3425,6 @@ impl AuthStore {
                 granter, granter_role
             )));
         }
-
         if let GrantPrincipal::User(uid) = principal {
             if granter.tenant.is_some() && granter.tenant != uid.tenant {
                 return Err(AuthError::Forbidden(format!(
@@ -3654,7 +3624,6 @@ impl AuthStore {
         }
 
         let uid = UserId::from_parts(ctx.tenant, ctx.principal);
-
         if let Ok(cache) = self.permission_cache.read() {
             if let Some(pc) = cache.get(&uid) {
                 if pc.allows(resource, action) {
@@ -3662,7 +3631,6 @@ impl AuthStore {
                 }
             }
         }
-
         let grants = self.grants.read().ok();
         let public = self.public_grants.read().ok();
         let user_grants = grants
@@ -3967,7 +3935,6 @@ impl AuthStore {
             fields,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     fn emit_user_lifecycle_outcome(
         &self,
@@ -3981,7 +3948,6 @@ impl AuthStore {
     ) {
         let _ = self.emit_user_lifecycle_event(control, outcome, kind, action, id, reason, fields);
     }
-
     #[allow(clippy::too_many_arguments)]
     fn emit_user_lifecycle_event(
         &self,
@@ -4003,7 +3969,6 @@ impl AuthStore {
             fields,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     fn emit_control_event(
         &self,
@@ -4871,7 +4836,6 @@ impl AuthStore {
             Err(_) => Ok(()),
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     fn emit_policy_denied(
         &self,
@@ -5216,10 +5180,8 @@ impl AuthStore {
             break_glass_audit_fields, unlock_policy, PLATFORM_OWNER_UNLOCK_POLICY_ID,
             PLATFORM_OWNER_USERNAME,
         };
-
         let policy = unlock_policy();
         self.put_policy_internal(policy)?;
-
         let owner_id = UserId::platform(PLATFORM_OWNER_USERNAME);
         {
             let mut users = self.users.write().unwrap_or_else(|e| e.into_inner());
@@ -5235,12 +5197,10 @@ impl AuthStore {
                 enabled: false,
             });
         }
-
         self.attach_policy(
             PrincipalRef::User(owner_id.clone()),
             PLATFORM_OWNER_UNLOCK_POLICY_ID,
         )?;
-
         let fields_raw = break_glass_audit_fields(boot_ts_ms);
         let mut fields: HashMap<String, Sensitivity> = HashMap::new();
         for (k, v) in fields_raw {
@@ -5642,7 +5602,6 @@ impl AuthStore {
         self.iam_authorization_enabled
             .store(enabled, Ordering::Release);
         self.invalidate_iam_cache(None);
-
         let mode = self
             .vault_kv_get(ENFORCEMENT_MODE_KEY)
             .and_then(|stored| PolicyEnforcementMode::parse(&stored));
@@ -5651,7 +5610,6 @@ impl AuthStore {
             .write()
             .unwrap_or_else(|e| e.into_inner()) =
             mode.unwrap_or_else(PolicyEnforcementMode::default_existing_install);
-
         if self.take_legacy_rbac_warn_once() {
             tracing::warn!(
                 target: "reddb::auth::enforcement_mode",
@@ -5677,7 +5635,6 @@ impl AuthStore {
         } else {
             "false"
         };
-
         let policies_obj = {
             let map = self.policies.read().unwrap_or_else(|e| e.into_inner());
             let mut obj = crate::serde_json::Map::new();
@@ -5689,7 +5646,6 @@ impl AuthStore {
             }
             crate::serde_json::Value::Object(obj).to_string_compact()
         };
-
         let users_obj = {
             let map = self
                 .user_attachments
@@ -5706,7 +5662,6 @@ impl AuthStore {
             }
             crate::serde_json::Value::Object(obj).to_string_compact()
         };
-
         let groups_obj = {
             let map = self
                 .group_attachments
@@ -6605,7 +6560,6 @@ mod tests {
             store.validate_token(&key.key).is_none(),
             "an expired key must not validate"
         );
-
         store.revoke_api_key(&stored.key).unwrap();
         assert!(store.revoke_api_key(&key.key).is_err());
     }
@@ -6796,7 +6750,6 @@ mod tests {
         store.create_user("alice", "old", Role::Write).unwrap();
 
         store.change_password("alice", "old", "new").unwrap();
-
         assert!(store.authenticate("alice", "old").is_err());
         assert!(store.authenticate("alice", "new").is_ok());
     }
@@ -6808,11 +6761,9 @@ mod tests {
         store.create_api_key("alice", "key1", Role::Admin).unwrap();
 
         store.change_role("alice", Role::Read).unwrap();
-
         let users = store.list_users();
         let alice = users.iter().find(|u| u.username == "alice").unwrap();
         assert_eq!(alice.role, Role::Read);
-
         assert_eq!(alice.api_keys[0].role, Role::Read);
     }
 
@@ -7138,7 +7089,6 @@ mod tests {
 
         assert!(store.needs_bootstrap());
         assert!(!store.is_bootstrapped());
-
         let result = store.bootstrap("admin", "secret");
         assert!(result.is_ok());
         let br = result.unwrap();
@@ -7146,15 +7096,12 @@ mod tests {
         assert_eq!(br.user.role, Role::Admin);
         assert!(br.api_key.key.starts_with("rk_"));
         assert!(br.certificate.is_none());
-
         assert!(!store.needs_bootstrap());
         assert!(store.is_bootstrapped());
-
         let result = store.bootstrap("admin2", "secret2");
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("sealed permanently"));
-
         assert_eq!(store.list_users().len(), 1);
         assert_eq!(store.list_users()[0].username, "admin");
     }
@@ -7300,7 +7247,6 @@ mod tests {
         with_key.bind_bearer(&key.key);
         ends(with_key.account()).await;
         assert!(!without_key.account().ended());
-
         expire_user_at(Some(soon()));
         ends(without_key.account()).await;
         expire_user_at(Some(now_ms() + 60_000));
@@ -7341,7 +7287,6 @@ mod tests {
         let kept = store
             .create_api_key("reader", "current", Role::Read)
             .expect("current key");
-
         let (done, finished) = std::sync::mpsc::channel();
         let (revoking, key) = (Arc::clone(&store), revoked.key.clone());
         std::thread::spawn(move || {
@@ -7361,9 +7306,7 @@ mod tests {
     #[test]
     fn test_bootstrap_after_manual_user_creation() {
         let store = AuthStore::new(test_config());
-
         store.create_user("existing", "pass", Role::Read).unwrap();
-
         assert!(!store.needs_bootstrap());
     }
 
@@ -7376,17 +7319,14 @@ mod tests {
         store
             .create_user_in_tenant(Some("globex"), "alice", "pw-globex", Role::Read)
             .unwrap();
-
         let users = store.list_users();
         assert_eq!(users.len(), 2);
-
         assert!(store
             .authenticate_in_tenant(Some("acme"), "alice", "pw-acme")
             .is_ok());
         assert!(store
             .authenticate_in_tenant(Some("globex"), "alice", "pw-globex")
             .is_ok());
-
         assert!(store
             .authenticate_in_tenant(Some("acme"), "alice", "pw-globex")
             .is_err());
@@ -7430,13 +7370,10 @@ mod tests {
         store
             .create_user_in_tenant(Some("acme"), "admin", "pw", Role::Admin)
             .unwrap();
-
         let v = store.lookup_scram_verifier_global("admin");
         assert!(v.is_some());
-
         let v_acme = store.lookup_scram_verifier(&UserId::scoped("acme", "admin"));
         assert!(v_acme.is_some());
-
         assert_ne!(v.unwrap().salt, v_acme.unwrap().salt);
     }
 
@@ -7451,7 +7388,6 @@ mod tests {
             .unwrap();
 
         store.delete_user_in_tenant(Some("acme"), "alice").unwrap();
-
         assert!(store
             .authenticate_in_tenant(Some("globex"), "alice", "pw")
             .is_ok());
@@ -7669,7 +7605,6 @@ mod tests {
 
         let uid = UserId::platform("carol");
         store.set_user_enabled(&uid, false).unwrap();
-
         assert!(
             store.validate_token(&key).is_none(),
             "an API key must stop working the moment its owner is disabled"
@@ -8180,7 +8115,6 @@ mod tests {
         };
         use std::path::Path;
         use std::sync::{Condvar, Mutex};
-
         #[derive(Default)]
         struct Gate {
             state: Mutex<(bool, bool)>,
@@ -8396,12 +8330,10 @@ mod tests {
             assert!(!works(&session), "expired");
             store.purge_expired_sessions();
             assert_eq!(unsaved(), 0);
-
             let session = store.authenticate("gail", "pw").unwrap();
             assert!(works(&session));
             store.unsaved_logins.lock().grants.clear();
             assert!(!works(&session));
-
             let now = now_ms();
             let grant = SessionGrant {
                 account: None,
@@ -8419,7 +8351,6 @@ mod tests {
             expire(1);
             store.authenticate("gail", "pw").expect("room again");
             assert_eq!(unsaved(), 1);
-
             full(false);
             assert!(store.unsaved_logins.lock().reported);
             let session = store.authenticate("gail", "pw").unwrap();

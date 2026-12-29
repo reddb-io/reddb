@@ -302,7 +302,6 @@ impl ReddbStmt {
                 "embedded database is closed".to_string(),
             ));
         }
-
         let current_epoch = engine.runtime.ddl_epoch();
         if self.ddl_epoch != current_epoch {
             self.reprepare(&engine)?;

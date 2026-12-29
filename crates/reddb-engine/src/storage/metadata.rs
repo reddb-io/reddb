@@ -548,7 +548,6 @@ mod tests {
             assert_eq!(fields.get(key), Some(value));
         }
         assert_eq!(fields.get("d"), None);
-
         storage.set(first, "b", MetadataValue::Int(7));
         storage.set(first, "aa", MetadataValue::Bool(true));
         assert_eq!(storage.get(first, "b"), Some(MetadataValue::Int(7)));

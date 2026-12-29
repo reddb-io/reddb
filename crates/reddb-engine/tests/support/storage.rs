@@ -8,7 +8,6 @@ pub fn page_layout_and_corruption() {
     page.insert_cell(b"key", b"value").expect("cell fits");
     page.set_lsn(0x001f_ffff_ffff_ffff);
     page.update_checksum();
-
     let header_bytes = page.as_bytes()[..HEADER_SIZE]
         .try_into()
         .expect("page has a complete header");
@@ -28,7 +27,6 @@ pub fn page_layout_and_corruption() {
         Page::from_slice(&page.as_bytes()[1..]),
         Err(PageError::InvalidSize(_))
     ));
-
     for offset in [8, PAGE_SIZE - 1] {
         let mut corrupt = restored.clone();
         corrupt.as_bytes_mut()[offset] ^= 1;

@@ -13,7 +13,6 @@ fn main() {
         query: "CREATE TABLE t (id INT, name TEXT)".into(),
     })
     .expect("create");
-
     let rows: Vec<_> = (0..100u64)
         .map(|i| CreateRowInput {
             collection: "t".into(),
@@ -39,12 +38,10 @@ fn main() {
         r.len(),
         found_a
     );
-
     uc_q.execute(ExecuteQueryInput {
         query: "CREATE INDEX idx_name ON t (name) USING HASH".into(),
     })
     .expect("idx");
-
     for i in 10..13u64 {
         let r = uc_e
             .create_rows_batch(CreateRowsBatchInput {
@@ -69,7 +66,6 @@ fn main() {
             rt.db().store().get("t", r[0].id).is_some()
         );
     }
-
     let rows: Vec<_> = (20..23u64)
         .map(|i| CreateRowInput {
             collection: "t".into(),

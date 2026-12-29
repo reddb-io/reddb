@@ -1025,7 +1025,6 @@ impl QueueHotIndex {
         let state = slot.lock();
         let ready = state.ready.as_ref()?;
         let pending = state.pending.as_ref()?;
-
         if !acked_msg_ids
             .iter()
             .all(|id| ready.id_to_pos.contains_key(id))
@@ -1118,7 +1117,6 @@ impl QueueHotIndex {
             absorbed_acked_ids: absorbed_old,
         })
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_fanout_watermark_ack(
         &self,
@@ -1330,7 +1328,6 @@ mod tests {
         assert!(!sel.has_delayed);
         assert!(!sel.has_ordering_keys);
         assert!(!sel.needs_refill);
-
         for (side, order) in [
             (QueueSide::Left, [101, 103, 104]),
             (QueueSide::Right, [104, 103, 101]),
@@ -1359,7 +1356,6 @@ mod tests {
         let items: Vec<(u64, u64)> = (1..=5_000).map(|i| (i, i)).collect();
         hot.seed_ready("bigq", items, true, false, false, None);
         hot.seed_pending("bigq", PendingSeed::default());
-
         let reserved: HashSet<u64> = (1..=4_096).collect();
         let sel = hot
             .select_available_candidates("bigq", QueueSide::Left, None, &reserved, None, 4)
@@ -1393,7 +1389,6 @@ mod tests {
         hot.record_popped("q", &[7, 2, 3]);
         hot.record_pushed("q", &[(17, 8)], false, false);
         assert_eq!(entries(), (vec![], false));
-
         hot.seed_ready("q", vec![(1, 11), (2, 12)], true, false, false, None);
         hot.record_pushed("q", &[(13, 3)], false, false);
         assert_eq!(entries(), (vec![1, 2, 3], true));

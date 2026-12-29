@@ -4,7 +4,6 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 fn issue_704_rebuild_preserves_value_above_overflow_threshold() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("rebuild_spill.rdb");
-
     let pattern: Vec<u8> = (0..256).map(|i| i as u8).collect();
     let mut payload: Vec<u8> = Vec::with_capacity(8 * 1024);
     while payload.len() < 8 * 1024 {
@@ -25,7 +24,6 @@ fn issue_704_rebuild_preserves_value_above_overflow_threshold() {
             "INSERT INTO big_rows (tag, blob) VALUES ('legacy', '{hex_value}')"
         ))
         .expect("insert oversized row");
-
         rt.checkpoint().expect("checkpoint succeeds");
         drop(rt);
     }

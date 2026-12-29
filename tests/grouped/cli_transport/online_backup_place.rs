@@ -129,7 +129,6 @@ fn round(store: (&str, &str)) {
     let answer = server.json("POST", "/admin/backup", "");
     assert_eq!(answer["uploaded"], true, "{answer}");
     assert!(answer.get("warning").is_none(), "{answer}");
-
     let place = shared.join("clusters").join("dev");
     let found = snapshots(&place.join("snapshots"));
     assert_eq!(found.len(), 1, "{answer}");

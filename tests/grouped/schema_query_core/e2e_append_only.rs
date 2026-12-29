@@ -111,7 +111,6 @@ fn alter_table_set_append_only_flips_on() {
     exec(&q, "ALTER TABLE flips SET APPEND_ONLY = true");
     let err = exec_err(&q, "UPDATE flips SET v = 'c' WHERE id = 1");
     assert!(err.contains("APPEND ONLY"), "error should cite flag: {err}");
-
     let sel = q
         .execute(ExecuteQueryInput {
             query: "SELECT v FROM flips WHERE id = 1".into(),

@@ -126,7 +126,6 @@ impl NotificationRegistry {
         let Some(sender) = sender else {
             return 0;
         };
-
         if sender.receiver_count() == 0 {
             self.inner.lock().remove(&key);
             return 0;
@@ -216,7 +215,6 @@ mod tests {
         let reg = NotificationRegistry::new();
         let mut rx_acme = reg.subscribe(NotificationScope::Tenant("acme".into()), "deploys");
         let mut rx_globex = reg.subscribe(NotificationScope::Tenant("globex".into()), "deploys");
-
         reg.publish(
             NotificationScope::Tenant("acme".into()),
             "deploys",
@@ -246,11 +244,9 @@ mod tests {
     #[test]
     fn offline_listeners_miss_notifications_no_replay() {
         let reg = NotificationRegistry::new();
-
         {
             let _rx = reg.subscribe(NotificationScope::Tenant("acme".into()), "deploys");
         }
-
         let delivered = reg.publish(
             NotificationScope::Tenant("acme".into()),
             "deploys",
@@ -258,13 +254,11 @@ mod tests {
             now(),
         );
         assert_eq!(delivered, 0, "publish with no listeners delivers 0");
-
         let mut rx = reg.subscribe(NotificationScope::Tenant("acme".into()), "deploys");
         assert!(
             rx.try_recv().is_err(),
             "reconnected listener must not receive pre-reconnect notifications",
         );
-
         reg.publish(
             NotificationScope::Tenant("acme".into()),
             "deploys",
@@ -391,7 +385,6 @@ mod tests {
             )
             .expect_err("targeting Global from a tenant must require cap");
         assert!(matches!(err, NotificationError::CrossTenantDenied { .. }));
-
         let _ = reg
             .publish_authorized(
                 None,

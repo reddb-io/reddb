@@ -270,7 +270,6 @@ fn operational_store_from_embedded_artifact(
         source.apply_encoded_store_wal_action(&payload)?;
     }
     source.normalize_red_config_keys()?;
-
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -562,7 +561,6 @@ impl RedDB {
                 }
             }
         }
-
         let mut bootstrap_writer_lock = None;
         if let Some(backend) = &options.remote_backend {
             let local_path = options.resolved_path(reddb_file::default_database_path());
@@ -612,7 +610,6 @@ impl RedDB {
                         std::fs::create_dir_all(parent)?;
                     }
                 }
-
                 let auto_restore_requested = std::env::var("RED_AUTO_RESTORE")
                     .ok()
                     .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
@@ -1036,7 +1033,6 @@ impl RedDB {
             }
             _ => None,
         };
-
         let quorum = replication.as_ref().map(|primary| {
             Arc::new(crate::replication::quorum::QuorumCoordinator::new(
                 Arc::clone(primary),
@@ -2028,7 +2024,6 @@ impl RedDB {
 
             return (query_allowed, write_allowed, repair_allowed);
         }
-
         let native_bootstrap_ready = self
             .native_physical_state()
             .as_ref()
@@ -2222,7 +2217,6 @@ mod b73_embedded_atomicity_tests {
             .expect("disable result cache");
         rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, payload TEXT)")
             .expect("create table");
-
         rt.execute_query("BEGIN").expect("begin seed1");
         for id in 1..=25_i64 {
             rt.execute_query_with_params(
@@ -2238,7 +2232,6 @@ mod b73_embedded_atomicity_tests {
         }
         rt.execute_query("COMMIT").expect("commit seed1");
         rt.checkpoint().expect("checkpoint seed1");
-
         rt.execute_query("BEGIN").expect("begin seed2");
         for id in 26..=50_i64 {
             rt.execute_query_with_params(
@@ -2260,7 +2253,6 @@ mod b73_embedded_atomicity_tests {
             .expect("read wal before")
             .len();
         let before = std::fs::read(&path).expect("read before image");
-
         rt.execute_query("BEGIN").expect("begin txn");
         for i in 1..=100_i64 {
             let id = baseline + i;
@@ -2309,7 +2301,6 @@ mod b73_embedded_atomicity_tests {
             before_wal_frames + 1,
             "100-statement transaction must emit exactly ONE V3 WAL frame (before={before_wal_frames}, after={after_wal_frames})"
         );
-
         for (label, cut) in torn_cuts(diff_start, diff_end) {
             let torn_path = dir.path().join(format!("torn_{label}.rdb"));
             let mut torn = before.clone();
@@ -2330,7 +2321,6 @@ mod b73_embedded_atomicity_tests {
             );
             verify_baseline_rows(&reopened, "items", baseline);
         }
-
         {
             let corrupt_path = dir.path().join("corrupt_tail.rdb");
             let mut corrupt = after.clone();
@@ -2344,7 +2334,6 @@ mod b73_embedded_atomicity_tests {
             assert_eq!(query_count(&reopened, "items"), baseline);
             verify_baseline_rows(&reopened, "items", baseline);
         }
-
         {
             let intact_path = dir.path().join("intact.rdb");
             std::fs::write(&intact_path, &after).expect("write intact image");
@@ -2396,7 +2385,6 @@ mod b73_embedded_atomicity_tests {
             .expect("wal before")
             .len();
             let before = std::fs::read(&path).expect("read before");
-
             rt.execute_query("BEGIN").expect("begin strict txn");
             for id in 11..=70_i64 {
                 rt.execute_query_with_params(
@@ -2453,7 +2441,6 @@ mod b73_embedded_atomicity_tests {
             .expect("reopen intact strict");
             assert_eq!(query_count(&reopened, "items"), 70);
         }
-
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("async_atomic.rdb");
@@ -2560,7 +2547,6 @@ mod b73_embedded_atomicity_tests {
         rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, val INT, payload TEXT)")
             .expect("create table");
         rt.checkpoint().expect("initial checkpoint");
-
         let mut next_id = 1_i64;
         let filler_payload = "W".repeat(900);
         loop {
@@ -2600,7 +2586,6 @@ mod b73_embedded_atomicity_tests {
             wal_end - tail_start
         );
         let before = std::fs::read(&path).expect("read before wrap");
-
         rt.execute_query("BEGIN").expect("begin wrapped txn");
         for i in 0..100_i64 {
             let id = baseline + 1 + i;
@@ -2632,7 +2617,6 @@ mod b73_embedded_atomicity_tests {
         let after = std::fs::read(&path).expect("read after wrap");
         drop(rt);
         assert_eq!(before.len(), after.len());
-
         let tear_cases: Vec<(&str, Vec<u8>)> = vec![
             ("tail_512b", {
                 let mut img = before.clone();
@@ -2680,7 +2664,6 @@ mod b73_embedded_atomicity_tests {
             );
             verify_baseline_rows(&reopened, "items", baseline);
         }
-
         let intact_path = dir.path().join("wrap_intact.rdb");
         std::fs::write(&intact_path, &after).expect("write wrapped intact");
         let reopened = crate::RedDBRuntime::with_options(
@@ -2707,7 +2690,6 @@ mod b73_embedded_atomicity_tests {
                 rt.execute_query("CREATE TABLE blobs (id INT PRIMARY KEY, body TEXT)")
                     .expect("create table");
                 rt.checkpoint().expect("checkpoint empty table");
-
                 rt.execute_query("BEGIN").expect("begin oversized txn");
                 for id in 1..=120_i64 {
                     let mut state = (id as u64)
@@ -2728,7 +2710,6 @@ mod b73_embedded_atomicity_tests {
                     .expect("insert oversized row");
                 }
                 rt.execute_query("COMMIT").expect("commit oversized txn");
-
                 rt.execute_query("BEGIN").expect("begin followup txn");
                 for id in 121..=140_i64 {
                     rt.execute_query_with_params(
@@ -2777,7 +2758,6 @@ mod b73_embedded_atomicity_tests {
             rt.checkpoint().expect("checkpoint seed");
             rt.db().store().format_version()
         };
-
         let legacy_1 = {
             let mut e = UnifiedEntity::table_row(
                 EntityId::new(1001),
@@ -2804,7 +2784,6 @@ mod b73_embedded_atomicity_tests {
             EmbeddedRdbArtifact::append_wal_payloads(&path, &[legacy])
                 .expect("append legacy v3 frame");
         }
-
         {
             let rt = crate::RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
@@ -2818,7 +2797,6 @@ mod b73_embedded_atomicity_tests {
                 .expect("insert 5");
             rt.execute_query("COMMIT").expect("commit mixed txn");
         }
-
         let rt = crate::RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
@@ -2841,7 +2819,6 @@ mod b73_embedded_atomicity_tests {
             .expect("disable result cache");
         rt.execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, grp INT, val INT, body TEXT)")
             .expect("create table");
-
         let mut seed_sql = String::from("INSERT INTO accounts (id, grp, val, body) VALUES ");
         for id in 1..=6_000_i64 {
             if id > 1 {
@@ -2895,7 +2872,6 @@ mod b73_embedded_atomicity_tests {
             "dynamic embedded WAL region must grow within [2 MiB, 8 MiB] (got {})",
             open_after_200.manifest.wal_region_bytes
         );
-
         let before = std::fs::read(&path).expect("read before 201st txn");
         rt.execute_query("BEGIN").expect("begin 201st txn");
         for slot in 0..100_i64 {
@@ -3040,7 +3016,6 @@ mod b73_embedded_atomicity_tests {
                 live.result.records[0].get("units"),
                 Some(&Value::Integer(40))
             );
-
             let before_drop = EmbeddedRdbArtifact::open(&path).expect("open artifact before drop");
             assert!(
                 before_drop.manifest.snapshot_bytes > 0,
@@ -3126,7 +3101,6 @@ mod b73_embedded_atomicity_tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b88d_legacy_wal_only.rdb");
-
         EmbeddedRdbArtifact::create_with_snapshot(&path, &[]).expect("create snapshotless");
         let legacy_row = UnifiedEntity::table_row(
             EntityId::new(1),

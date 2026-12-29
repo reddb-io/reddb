@@ -74,7 +74,6 @@ fn boot_with_health_cap(
 fn health_reserve_is_exact_bounded_and_independent() {
     let (_db, addr, server) = boot_with_health_cap(1, 1);
     server.set_test_slow_inject_ms(2_000);
-
     let held_health_addr = addr.clone();
     let held_health = thread::spawn(move || send_request(&held_health_addr, "/health/live"));
     for _ in 0..50 {
@@ -85,14 +84,12 @@ fn health_reserve_is_exact_bounded_and_independent() {
     }
     assert_eq!(server.health_limiter().current(), 1);
     assert_eq!(server.http_limiter().current(), 0);
-
     let rejected_health = send_request(&addr, "/health/startup");
     assert!(
         rejected_health.starts_with("HTTP/1.1 503"),
         "full health reserve must reject another probe: {rejected_health:?}"
     );
     assert!(rejected_health.contains("health_reserve_exhausted"));
-
     let held_query_addr = addr.clone();
     let held_query = thread::spawn(move || send_request(&held_query_addr, "/__test/normal-query"));
     for _ in 0..50 {
@@ -103,7 +100,6 @@ fn health_reserve_is_exact_bounded_and_independent() {
     }
     assert_eq!(server.http_limiter().current(), 1);
     assert_eq!(server.health_limiter().current(), 1);
-
     for (method, path) in [("GET", "/health/live/extra"), ("POST", "/health/live")] {
         let rejected = send_method(&addr, method, path);
         assert!(
@@ -129,7 +125,6 @@ fn health_reserve_is_exact_bounded_and_independent() {
 fn rejects_with_503_when_cap_saturated_then_recovers() {
     let cap = 1;
     let (_db, addr, server) = boot(cap);
-
     server.set_test_slow_inject_ms(u64::MAX);
     let mut held = Vec::new();
     for _ in 0..cap {
@@ -146,7 +141,6 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
         cap,
         "cap should be saturated by the held request"
     );
-
     let text = send_request(&addr, "/__test/rejected-query");
     assert!(
         text.starts_with("HTTP/1.1 503"),
@@ -163,7 +157,6 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
     );
     assert!(text.contains("\"resource\":\"http_inflight_requests\""));
     assert!(text.contains("\"incident_id\":\"overload-"));
-
     let health = send_request(&addr, "/health/ready");
     assert_eq!(
         server.http_limiter().current(),
@@ -174,7 +167,6 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
         health.starts_with("HTTP/1.1 2"),
         "health must remain available while normal capacity is saturated: {health:?}"
     );
-
     server.set_test_slow_inject_ms(0);
     for handle in held {
         let body = handle.join().expect("held request thread");
@@ -194,9 +186,7 @@ fn rejects_with_503_when_cap_saturated_then_recovers() {
         0,
         "permits should drain back to zero"
     );
-
     thread::sleep(Duration::from_millis(100));
-
     let mut tcp = TcpStream::connect(&addr).expect("connect-recovered");
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -246,7 +236,6 @@ fn queues_admitted_requests_without_exceeding_execution_workers() {
         rejected.starts_with("HTTP/1.1 503"),
         "the request envelope should reject only after its active and queued slots fill: {rejected:?}"
     );
-
     server.set_test_slow_inject_ms(0);
     for handle in held {
         let response = handle.join().expect("admitted request thread");

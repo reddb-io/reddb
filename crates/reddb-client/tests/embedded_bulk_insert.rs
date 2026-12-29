@@ -59,7 +59,6 @@ fn rows(n: usize) -> Vec<JsonValue> {
 #[test]
 fn bulk_insert_emits_one_wal_record_per_batch() {
     const N: usize = 50;
-
     let bulk_path = unique_db_path("bulk");
     let bulk_lag = {
         let db = EmbeddedClient::open(bulk_path.to_path_buf()).expect("open bulk db");
@@ -77,7 +76,6 @@ fn bulk_insert_emits_one_wal_record_per_batch() {
         drop(db);
         after
     };
-
     let perrow_path = unique_db_path("perrow");
     let perrow_lag = {
         let db = EmbeddedClient::open(perrow_path.to_path_buf()).expect("open perrow db");
@@ -97,7 +95,6 @@ fn bulk_insert_emits_one_wal_record_per_batch() {
         "pending WAL records for {N} rows: bulk_insert={bulk_lag}, per-row={perrow_lag} (delta {})",
         perrow_lag.saturating_sub(bulk_lag)
     );
-
     assert!(
         perrow_lag >= bulk_lag + N as u64 / 2,
         "expected per-row pending WAL records ({perrow_lag}) to dwarf batch pending WAL records ({bulk_lag}) by ~N; bulk_insert likely regressed back to a per-row loop"
@@ -194,7 +191,6 @@ fn insert_and_one_row_bulk_insert_advance_projection_lag_equally() {
         drop(db);
         after
     };
-
     let bulk_path = unique_db_path("bulk-one");
     let bulk_lag = {
         let db = EmbeddedClient::open(bulk_path.to_path_buf()).expect("open bulk db");
@@ -215,7 +211,6 @@ fn insert_and_one_row_bulk_insert_advance_projection_lag_equally() {
     };
 
     eprintln!("pending WAL records for 1 row: insert={insert_lag}, bulk_insert(1)={bulk_lag}");
-
     assert_eq!(
         insert_lag, bulk_lag,
         "insert pending WAL records ({insert_lag}) should match 1-row bulk_insert ({bulk_lag})"

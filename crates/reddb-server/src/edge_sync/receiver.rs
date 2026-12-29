@@ -266,7 +266,6 @@ impl EdgeStreamStore for InMemoryEdgeStore {
 
         let mut candidate = guard.streams.get(stream).cloned().unwrap_or_default();
         let outcome = apply_records_to_state(&mut candidate, records, now_ms)?;
-
         guard.streams.insert(stream.clone(), candidate);
 
         if guard.fail_after_commit_before_reply {

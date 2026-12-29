@@ -52,7 +52,6 @@ impl RedDBServer {
             Ok(p) => p,
             Err(resp) => return resp,
         };
-
         for field in PULL_REJECTED_PLAINTEXT_FIELDS {
             if payload.get(field).is_some() {
                 return json_error(
@@ -75,7 +74,6 @@ impl RedDBServer {
             }
             Err(err) => return json_error(500, err),
         };
-
         let credential_alias = payload
             .get("credential_alias")
             .and_then(JsonValue::as_str)
@@ -492,7 +490,6 @@ fn install_artifacts(
             staging_dir.display()
         )
     })?;
-
     let result = (|| -> Result<Manifest, String> {
         let mut files = Vec::new();
         let mut total: u64 = 0;
@@ -568,7 +565,6 @@ fn install_artifacts(
             return Err(err);
         }
     };
-
     promote_ai_model_cache_staging(cache_root, &name, &unique, &staging_dir, model_dir)
         .map_err(|err| format!("failed to promote staging dir: {err}"))?;
 

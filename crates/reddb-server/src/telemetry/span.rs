@@ -104,7 +104,6 @@ mod tests {
         entered: Vec<String>,
         created: usize,
     }
-
     #[derive(Clone, Default)]
     struct Seen(Arc<Mutex<Log>>);
 

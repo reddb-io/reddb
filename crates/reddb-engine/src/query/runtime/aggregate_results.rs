@@ -123,7 +123,6 @@ fn append_group_records<'a, H: AggregateResultHost>(
 
     for group in groups {
         let mut record = UnifiedRecord::new();
-
         if has_group_by {
             for (index, binding) in runtime_plan.group_bindings.iter().enumerate() {
                 let Some(value) = group.group_values.get(index).cloned() else {
@@ -137,7 +136,6 @@ fn append_group_records<'a, H: AggregateResultHost>(
                 record.set(label, value);
             }
         }
-
         for proj in effective_projections {
             if let Some((result_name, result_val)) =
                 aggregate_projection_result_with_host(host, proj, group.state, agg_plan)
@@ -193,7 +191,6 @@ fn finish_group_records<H: AggregateResultHost>(
         sensitivity_source,
     } = context;
     let has_group_by = !runtime_plan.group_bindings.is_empty();
-
     let empty_state = SlottedAggState::new(agg_plan);
     if group_count == 0 && !has_group_by {
         let mut record = UnifiedRecord::new();

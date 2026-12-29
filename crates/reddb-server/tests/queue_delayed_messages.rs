@@ -19,7 +19,6 @@ fn delayed_message_is_not_returned_by_read_before_due() {
     exec(&rt, "CREATE QUEUE qdelay_read");
     exec(&rt, "QUEUE GROUP CREATE qdelay_read workers");
     exec(&rt, "QUEUE PUSH qdelay_read 'late' DELAY 5s");
-
     let read = rt
         .execute_query("QUEUE READ qdelay_read GROUP workers CONSUMER c1 COUNT 1")
         .expect("read");
@@ -51,7 +50,6 @@ fn immediate_message_is_still_deliverable_alongside_delayed_one() {
     exec(&rt, "QUEUE GROUP CREATE qdelay_mix workers");
     exec(&rt, "QUEUE PUSH qdelay_mix 'now'");
     exec(&rt, "QUEUE PUSH qdelay_mix 'later' DELAY 10s");
-
     let read = rt
         .execute_query("QUEUE READ qdelay_mix GROUP workers CONSUMER c1 COUNT 10")
         .expect("read");
@@ -117,14 +115,12 @@ fn delayed_message_becomes_deliverable_after_due() {
     exec(&rt, "CREATE QUEUE qdelay_due");
     exec(&rt, "QUEUE GROUP CREATE qdelay_due workers");
     exec(&rt, "QUEUE PUSH qdelay_due 'soon' DELAY 150ms");
-
     let read = rt
         .execute_query("QUEUE READ qdelay_due GROUP workers CONSUMER c1 COUNT 1")
         .expect("read");
     assert!(read.result.records.is_empty());
 
     thread::sleep(Duration::from_millis(220));
-
     let read = rt
         .execute_query("QUEUE READ qdelay_due GROUP workers CONSUMER c1 COUNT 1")
         .expect("read");
@@ -142,7 +138,6 @@ fn absolute_available_at_in_the_past_delivers_immediately() {
     exec(&rt, "CREATE QUEUE qdelay_past");
     exec(&rt, "QUEUE GROUP CREATE qdelay_past workers");
     exec(&rt, "QUEUE PUSH qdelay_past 'historic' AVAILABLE AT 1");
-
     let read = rt
         .execute_query("QUEUE READ qdelay_past GROUP workers CONSUMER c1 COUNT 1")
         .expect("read");
@@ -188,7 +183,6 @@ fn projection_exposes_available_at_for_delayed_message() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qdelay_proj");
     exec(&rt, "QUEUE PUSH qdelay_proj 'visible' DELAY 30s");
-
     let select = rt
         .execute_query("SELECT id, available_at, enqueued_at FROM QUEUE qdelay_proj")
         .expect("select");

@@ -48,7 +48,6 @@ fn refresh_writes_through_backing_collection_and_scrapes_live_count_impl() {
         "CREATE MATERIALIZED VIEW paid_orders AS \
          SELECT id, total FROM orders WHERE status = 'paid'",
     );
-
     let pre = exec(&rt, "SELECT * FROM paid_orders");
     assert_eq!(pre.result.records.len(), 0);
     let pre_count = rt
@@ -58,7 +57,6 @@ fn refresh_writes_through_backing_collection_and_scrapes_live_count_impl() {
         .expect("metadata before refresh")
         .current_row_count;
     assert_eq!(pre_count, 0, "live scrape: empty backing = 0 rows");
-
     exec(&rt, "REFRESH MATERIALIZED VIEW paid_orders");
     let post = exec(&rt, "SELECT * FROM paid_orders");
     assert_eq!(post.result.records.len(), 2);
@@ -72,7 +70,6 @@ fn refresh_writes_through_backing_collection_and_scrapes_live_count_impl() {
         post_count, 2,
         "live scrape reflects backing-collection count"
     );
-
     exec(
         &rt,
         "INSERT INTO orders (id, total, status) VALUES (4, 400, 'paid')",
@@ -116,7 +113,6 @@ fn concurrent_reader_sees_old_or_new_never_partial_impl() {
     exec(&rt, "REFRESH MATERIALIZED VIEW mv");
     let after_first = exec(&rt, "SELECT * FROM mv");
     assert_eq!(after_first.result.records.len(), initial as usize);
-
     let grow: i32 = 250;
     let mut values = String::new();
     for i in initial..(initial + grow) {
@@ -141,7 +137,6 @@ fn concurrent_reader_sees_old_or_new_never_partial_impl() {
             observations
         }));
     }
-
     std::thread::sleep(Duration::from_millis(20));
     exec(&rt, "REFRESH MATERIALIZED VIEW mv");
     std::thread::sleep(Duration::from_millis(20));
@@ -182,7 +177,6 @@ fn refresh_survives_clean_restart() {
 
 fn refresh_survives_clean_restart_impl() {
     let path = persistent_path("mv_atomic_refresh_clean");
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("open");
         exec(&rt, "CREATE TABLE orders (id INT, status TEXT)");
@@ -201,7 +195,6 @@ fn refresh_survives_clean_restart_impl() {
         assert_eq!(r.result.records.len(), 2);
         rt.checkpoint().expect("checkpoint before restart");
     }
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("reopen");
         let r = exec(&rt, "SELECT * FROM paid_orders");
@@ -236,11 +229,9 @@ fn refresh_failure_leaves_prior_backing_intact_impl() {
     exec(&rt, "REFRESH MATERIALIZED VIEW mv");
     let before = exec(&rt, "SELECT * FROM mv");
     assert_eq!(before.result.records.len(), 3);
-
     exec(&rt, "DROP TABLE src");
     let result = rt.execute_query("REFRESH MATERIALIZED VIEW mv");
     assert!(result.is_err(), "refresh against missing source must error");
-
     let after = exec(&rt, "SELECT * FROM mv");
     assert_eq!(
         after.result.records.len(),

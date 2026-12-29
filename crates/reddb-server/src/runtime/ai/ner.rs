@@ -126,7 +126,6 @@ impl LlmNer {
         if !auth.has_capability(NER_CAPABILITY) {
             return Err(NerError::AuthDenied);
         }
-
         let result = match &self.provider {
             NerProvider::Stub(behavior) => self.run_stub(behavior, question),
             NerProvider::OpenAiCompat { endpoint, model } => {

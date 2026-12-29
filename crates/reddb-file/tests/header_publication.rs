@@ -68,7 +68,6 @@ fn existing_header_api_supports_publication_aware_updates() {
         database_header_dwb_publication(&slot).expect("recovery authority"),
         Some(publication)
     );
-
     slot[256..292].fill(0);
     slot[256] = 70;
     assert!(matches!(

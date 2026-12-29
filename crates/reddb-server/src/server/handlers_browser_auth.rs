@@ -164,7 +164,6 @@ impl RedDBServer {
                 return json_error(401, "invalid or expired refresh token");
             }
         };
-
         let Some(auth_store) = self.runtime.auth_store() else {
             return json_error(503, "authentication is not configured");
         };

@@ -225,7 +225,6 @@ async fn sslmode_require_negotiates_tls_and_runs_full_session() {
 async fn plaintext_still_works_on_loopback_when_tls_configured() {
     let server = start_server(true).await;
     let mut tcp = TcpStream::connect(server.addr).await.unwrap();
-
     write_startup(&mut tcp).await;
     let ready = read_until_ready(&mut tcp).await;
     assert!(
@@ -247,7 +246,6 @@ async fn ssl_request_declined_when_no_tls_configured() {
         verdict, b'N',
         "listener without TLS must decline SSLRequest with 'N'"
     );
-
     write_startup(&mut tcp).await;
     let ready = read_until_ready(&mut tcp).await;
     assert!(

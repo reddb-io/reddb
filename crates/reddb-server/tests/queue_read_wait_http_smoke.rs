@@ -203,7 +203,6 @@ fn http_wait_cancellation_returns_explicit_error_not_empty_timeout() {
     assert_eq!(s, 200);
     let (s, _) = post_query(h.addr, "QUEUE GROUP CREATE qhttp_cancel workers");
     assert_eq!(s, 200);
-
     let registry = Arc::clone(&h.server.runtime().queue_wait_registry());
     let canceler = thread::spawn(move || {
         thread::sleep(Duration::from_millis(120));
@@ -224,6 +223,5 @@ fn http_wait_cancellation_returns_explicit_error_not_empty_timeout() {
         body.contains("WAIT cancelled") || body.contains("shutting down"),
         "cancellation error should be explicit over HTTP, body={body}"
     );
-
     h.server.runtime().queue_wait_registry().reset_cancelled();
 }

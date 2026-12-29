@@ -1458,7 +1458,6 @@ fn stale_synopsis_bits_after_delete_cannot_produce_present() {
         )
         .unwrap();
     assert_eq!(cache.invalidate_key("n", "deleted"), 1);
-
     assert_eq!(cache.exists("n", "deleted"), CachePresence::MaybePresent);
     assert!(cache.get("n", "deleted").is_none());
     let stats = cache.stats();
@@ -1485,7 +1484,6 @@ fn stale_synopsis_bits_after_expiry_cannot_produce_present() {
             1_000,
         )
         .unwrap();
-
     assert_eq!(
         cache.exists_at("n", "expired", 1_010),
         CachePresence::MaybePresent
@@ -1620,7 +1618,6 @@ fn invalidate_tags_batched_call_removes_keys_from_multiple_labels() {
             BlobCachePut::new(b"c".to_vec()).with_tags(["blue"]),
         )
         .unwrap();
-
     assert_eq!(cache.invalidate_tags("n", &["red", "green"]), 2);
     assert!(cache.get("n", "a").is_none());
     assert!(cache.get("n", "b").is_none());
@@ -1638,7 +1635,6 @@ fn invalidate_dependencies_batched_call_dedups_multi_label_keys() {
             BlobCachePut::new(b"x".to_vec()).with_dependencies(["row:1", "row:2"]),
         )
         .unwrap();
-
     assert_eq!(cache.invalidate_dependencies("n", &["row:1", "row:2"]), 1);
     assert!(cache.get("n", "shared").is_none());
 }
@@ -1820,7 +1816,6 @@ async fn l2_hit_with_async_on_returns_immediately() {
         elapsed < std::time::Duration::from_millis(20),
         "hot path should not block on slow executor; elapsed={elapsed:?}"
     );
-
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while executed.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -1897,7 +1892,6 @@ async fn drop_on_saturation_never_loses_correctness() {
         },
         slow_executor(std::time::Duration::from_millis(500), Arc::clone(&blocked)),
     );
-
     for i in 0..32 {
         let hit = cache.get("ns", &format!("k{i}")).expect("L2 hit");
         assert_eq!(&*hit.bytes, &vec![i as u8; 4][..]);
@@ -1975,17 +1969,13 @@ async fn no_arc_cycle_executor_holds_only_weak_reference() {
         queue_capacity: 4,
         worker_count: 1,
     });
-
     let canary: Weak<BlobCache> = Arc::downgrade(&cache);
     assert!(canary.upgrade().is_some());
-
     drop(cache);
-
     assert!(
         canary.upgrade().is_none(),
         "BlobCache leaked: executor closure still holds a strong reference"
     );
-
     Arc::clone(&pool).shutdown();
     cleanup_l2(&path);
 }
@@ -2041,10 +2031,8 @@ fn l2_round_trip_compresses_text_payload_and_returns_original_bytes() {
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
         .expect("put");
-
     let hit = cache.get("n", "doc").expect("L2 hit");
     assert_eq!(&*hit.bytes, &payload[..]);
-
     let stats = cache.stats();
     assert!(
         stats.l2_bytes_in_use < payload.len() as u64,
@@ -2074,10 +2062,8 @@ fn l2_round_trip_with_compression_off_stores_raw_bytes() {
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
         .expect("put");
-
     let hit = cache.get("n", "doc").expect("L2 hit");
     assert_eq!(&*hit.bytes, &payload[..]);
-
     let stats = cache.stats();
     assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
     assert_eq!(stats.l2_compression_skipped_total(), 1);
@@ -2104,10 +2090,8 @@ fn l2_round_trip_with_image_content_type_stores_raw() {
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
         .expect("put");
-
     let hit = cache.get("n", "img").expect("L2 hit");
     assert_eq!(&*hit.bytes, &payload[..]);
-
     let stats = cache.stats();
     assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
     assert_eq!(stats.l2_compression_skipped_total(), 1);
@@ -2131,10 +2115,8 @@ fn l2_round_trip_with_high_entropy_payload_falls_back_to_raw_via_ratio_gate() {
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
         .expect("put");
-
     let hit = cache.get("n", "noise").expect("L2 hit");
     assert_eq!(&*hit.bytes, &payload[..]);
-
     let stats = cache.stats();
     assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
     assert_eq!(stats.l2_compression_skipped_total(), 1);
@@ -2151,7 +2133,6 @@ fn l2_forward_compat_reads_legacy_v1_entry_written_before_compression() {
     cache
         .inject_l2_v1_entry("n", "legacy", &payload)
         .expect("inject v1");
-
     let hit = cache.get("n", "legacy").expect("L2 hit");
     assert_eq!(&*hit.bytes, &payload[..]);
 
@@ -2205,7 +2186,6 @@ fn l2_budget_amplifies_when_entries_compress() {
 fn l2_compression_metrics_partition_compressible_and_skipped_entries() {
     let path = l2_path("compression-metrics");
     let cache = l2_cache_with_compression(&path, L2Compression::On);
-
     let payload = lorem_4kb();
     for i in 0..10 {
         cache

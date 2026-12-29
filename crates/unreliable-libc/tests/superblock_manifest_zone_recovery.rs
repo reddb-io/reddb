@@ -60,7 +60,6 @@ fn crash_at_every_point_of_the_superblock_and_manifest_sequence_recovers() {
                  {err}\nreproduce: SEED={CAMPAIGN_SEED} crash_after={crash_after}"
             )
         });
-
         let manifest = std::fs::read(crash_dir.path().join(MANIFEST_FILE_NAME)).unwrap_or_default();
         if let Some((generation, committed_lsn)) = decode_manifest(&manifest) {
             assert!(
@@ -180,7 +179,6 @@ fn every_fault_class_against_one_superblock_copy_is_detected_and_survived() {
             class,
             &genesis[usize::from(newest)],
         );
-
         let recovered = EmbeddedRdbArtifact::open(&path)
             .unwrap_or_else(|err| panic!("{class} on one copy must survive: {err}"));
         assert_ne!(
@@ -201,10 +199,8 @@ fn a_misdirected_superblock_write_is_detected_not_read_as_an_older_generation() 
         .expect("create_with_snapshot() should succeed");
     EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-v2")
         .expect("write_snapshot() should succeed");
-
     let copy_zero = read_at(&path, EMBEDDED_RDB_SUPERBLOCK_0_OFFSET, SUPERBLOCK_LEN);
     write_at(&path, EMBEDDED_RDB_SUPERBLOCK_1_OFFSET, &copy_zero);
-
     let recovered = EmbeddedRdbArtifact::open(&path).expect("copy 0 still roots the store");
     assert_eq!(recovered.selected_superblock.copy_index, 0);
 }
@@ -270,27 +266,22 @@ fn paged_zone_fault_classes_leave_exactly_one_trustworthy_copy() {
             .generation,
         5
     );
-
     let mut torn = pristine.clone();
     torn[PAGED_SUPERBLOCK_SLOT_SIZE + PAGED_SUPERBLOCK_SLOT_SIZE / 2..].fill(0);
     let selected = select_paged_superblock(&torn).expect("the stale copy survives a torn write");
     assert_eq!((selected.copy_index, selected.generation), (0, 4));
-
     let mut rotted = pristine.clone();
     rotted[PAGED_SUPERBLOCK_SLOT_SIZE + 40] ^= 0x01;
     let selected = select_paged_superblock(&rotted).expect("the stale copy survives bit rot");
     assert_eq!((selected.copy_index, selected.generation), (0, 4));
-
     let mut misdirected = pristine.clone();
     let (copy_zero, copy_one) = misdirected.split_at_mut(PAGED_SUPERBLOCK_SLOT_SIZE);
     copy_one.copy_from_slice(copy_zero);
     let selected = select_paged_superblock(&misdirected).expect("copy 0 still roots the store");
     assert_eq!((selected.copy_index, selected.generation), (0, 4));
-
     let lost = paged_zone([4, 3]);
     let selected = select_paged_superblock(&lost).expect("a lost write is not corruption");
     assert_eq!((selected.copy_index, selected.generation), (0, 4));
-
     let mut both = pristine;
     both[40] ^= 0x01;
     both[PAGED_SUPERBLOCK_SLOT_SIZE + 40] ^= 0x01;

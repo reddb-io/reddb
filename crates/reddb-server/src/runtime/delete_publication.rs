@@ -216,7 +216,6 @@ impl DeletePublication {
         let _publication = store.vault_publication_lock.lock();
         self.branch_epoch = self.runtime.vcs_writer_epoch(&self.collection)?;
         let mut postimages = Vec::with_capacity(self.preimages.len());
-
         let can_fast_stamp = !self.preimages.is_empty()
             && self.preimages.iter().all(|original| {
                 let xmax = self

@@ -372,7 +372,6 @@ mod tests {
             !whole.is_finished(),
             "this test needs the lock that the whole report waits for"
         );
-
         let kept = &runtime.inner.probe_answers.status;
         let earlier = |minutes: u64| Instant::now().checked_sub(Duration::from_secs(minutes * 60));
         kept.state.lock().waiting_since = earlier(4);
@@ -386,7 +385,6 @@ mod tests {
         whole.join().expect("whole report");
         let status = runtime.probe_status_within(LONG);
         assert!(status.is_ready(), "{:?}", status.health.issues);
-
         let held = store.vault_publication_lock.lock();
         store.fail_writes_for_test("bad sector, on purpose");
         let status = runtime.probe_status_within(SHORT);

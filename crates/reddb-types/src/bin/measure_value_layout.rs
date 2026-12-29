@@ -11,7 +11,6 @@ fn main() {
 fn print_report() {
     let enum_size = size_of::<Value>();
     let enum_align = align_of::<Value>();
-
     let variants: &[(&str, &str, usize)] = &[
         ("Null", "zero", 0),
         ("Boolean", "scalar", size_of::<bool>()),
@@ -95,7 +94,6 @@ fn print_report() {
         waste_per_scalar, scalar_payload
     );
     println!();
-
     let mut sorted = variants.to_vec();
     sorted.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
 
@@ -130,7 +128,6 @@ fn print_report() {
     println!("──────────────────────────────────────────────────────────────────");
     println!("Verdict");
     println!("──────────────────────────────────────────────────────────────────");
-
     let justified = waste_per_scalar >= 24;
 
     if justified {

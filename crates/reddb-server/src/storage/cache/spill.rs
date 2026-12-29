@@ -131,7 +131,6 @@ impl SegmentInfo {
     fn coldness_score(&self) -> u64 {
         let access = self.access_score.load(Ordering::Relaxed).max(1);
         let size = self.size.load(Ordering::Relaxed) as u64;
-
         size / access
     }
 }
@@ -259,7 +258,6 @@ impl SpillManager {
             if let Some(info) = segments.remove(name) {
                 let size = info.size.load(Ordering::Relaxed);
                 self.current_memory.fetch_sub(size, Ordering::Relaxed);
-
                 let path = recover_read_guard(&info.spill_path);
                 if let Some(p) = path.as_ref() {
                     let _ = fs::remove_file(p);
@@ -294,7 +292,6 @@ impl SpillManager {
         if let Some(info) = segments.get(name) {
             info.touch();
         }
-
         let mut history = recover_write_guard(&self.access_history);
         history.push_back(name.to_string());
         while history.len() > 10000 {
@@ -309,16 +306,13 @@ impl SpillManager {
         if current < threshold {
             return None;
         }
-
         self.decay_all_scores();
-
         let target = (self.config.max_memory as f64 * self.config.target_after_spill) as usize;
         let to_free = current.saturating_sub(target);
 
         if to_free == 0 {
             return None;
         }
-
         let mut candidates: Vec<(String, u64, usize)> = Vec::new();
 
         let segments = recover_read_guard(&self.segments);
@@ -335,9 +329,7 @@ impl SpillManager {
             let coldness = info.coldness_score();
             candidates.push((name.clone(), coldness, size));
         }
-
         candidates.sort_by_key(|b| std::cmp::Reverse(b.1));
-
         let mut freed = 0usize;
         let mut to_spill = Vec::new();
 
@@ -364,22 +356,17 @@ impl SpillManager {
         let info = segments
             .get(name)
             .ok_or_else(|| SpillError::SegmentNotFound(name.to_string()))?;
-
         if *read_guard_or_err(&info.is_spilled, "spill manager segment flag")? {
             return Err(SpillError::AlreadySpilled(name.to_string()));
         }
-
         sanitize_spill_name(name)?;
-
         let filename = reddb_file::spill_file_name(name, reddb_file::host::instance_id());
         let path = self.config.spill_dir.join(&filename);
-
         if !path.starts_with(&self.config.spill_dir) {
             return Err(SpillError::InvalidName(name.to_string()));
         }
 
         fs::write(&path, reddb_file::encode_spill_file_frame(data))?;
-
         drop(segments);
 
         let segments = read_guard_or_err(&self.segments, "spill manager segments")?;
@@ -388,12 +375,9 @@ impl SpillManager {
             *write_guard_or_err(&info.spill_path, "spill manager segment spill path")? =
                 Some(path.clone());
         }
-
         self.current_memory.fetch_sub(data.len(), Ordering::Relaxed);
-
         write_guard_or_err(&self.spilled_segments, "spill manager spilled set")?
             .insert(name.to_string());
-
         let mut stats = write_guard_or_err(&self.stats, "spill manager stats")?;
         stats.spill_operations += 1;
         stats.bytes_spilled += data.len() as u64;
@@ -412,7 +396,6 @@ impl SpillManager {
         let info = segments
             .get(name)
             .ok_or_else(|| SpillError::SegmentNotFound(name.to_string()))?;
-
         if !*read_guard_or_err(&info.is_spilled, "spill manager segment flag")? {
             return Ok(None);
         }
@@ -427,7 +410,6 @@ impl SpillManager {
         let raw = fs::read(&path)?;
         let data =
             reddb_file::decode_spill_file_frame(&raw).map_err(|_| SpillError::ChecksumMismatch)?;
-
         drop(segments);
 
         let segments = read_guard_or_err(&self.segments, "spill manager segments")?;
@@ -435,13 +417,9 @@ impl SpillManager {
             *write_guard_or_err(&info.is_spilled, "spill manager segment flag")? = false;
             *write_guard_or_err(&info.spill_path, "spill manager segment spill path")? = None;
         }
-
         self.current_memory.fetch_add(data.len(), Ordering::Relaxed);
-
         write_guard_or_err(&self.spilled_segments, "spill manager spilled set")?.remove(name);
-
         let _ = fs::remove_file(&path);
-
         let mut stats = write_guard_or_err(&self.stats, "spill manager stats")?;
         stats.reload_operations += 1;
         stats.bytes_reloaded += data.len() as u64;
@@ -499,7 +477,6 @@ impl SpillManager {
                 }
             }
         }
-
         let segments = recover_read_guard(&self.segments);
         for info in segments.values() {
             *recover_write_guard(&info.is_spilled) = false;
@@ -624,12 +601,9 @@ mod tests {
     #[test]
     fn test_needs_spill() {
         let (_dir, manager) = test_manager();
-
         manager.register_segment("seg1", 400_000);
         assert!(manager.needs_spill().is_none());
-
         manager.register_segment("seg2", 200_000);
-
         for _ in 0..100 {
             manager.access("seg1");
         }
@@ -661,12 +635,10 @@ mod tests {
     #[test]
     fn test_checksum_validation() {
         let (_dir, manager) = test_manager();
-
         manager.register_segment("checksum_test_seg", 100);
 
         let data = b"test data for checksum validation";
         manager.spill("checksum_test_seg", data).unwrap();
-
         let reloaded = manager.reload("checksum_test_seg").unwrap();
         assert!(reloaded.is_some());
         assert_eq!(&reloaded.unwrap()[..], data);
@@ -707,7 +679,6 @@ mod tests {
     #[test]
     fn test_cleanup() {
         let (_dir, manager) = test_manager();
-
         manager.register_segment("seg1", 100);
         manager.spill("seg1", b"test data").unwrap();
 
@@ -745,7 +716,6 @@ mod tests {
         manager.register_segment("mut_seg", 100);
         let data = b"hello world mutation test data!!";
         let path = manager.spill("mut_seg", data).unwrap();
-
         let mut raw = std::fs::read(&path).unwrap();
         raw[reddb_file::SPILL_FILE_HEADER_LEN] ^= 0xFF;
         std::fs::write(&path, &raw).unwrap();
@@ -764,7 +734,6 @@ mod tests {
         manager.register_segment("perm_seg", 100);
         let data = b"abcdefghij";
         let path = manager.spill("perm_seg", data).unwrap();
-
         let mut raw = std::fs::read(&path).unwrap();
         raw.swap(
             reddb_file::SPILL_FILE_HEADER_LEN,

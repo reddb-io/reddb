@@ -75,7 +75,6 @@ fn evaluator_divergence_matrix_matches_v1_report() {
         std::fs::write(MATRIX_PATH, produced).expect("write evaluator divergence matrix");
         return;
     }
-
     let committed = COMMITTED_MATRIX.replace("\r\n", "\n");
     assert_eq!(
         produced, committed,

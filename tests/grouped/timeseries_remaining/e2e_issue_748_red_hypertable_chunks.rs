@@ -184,20 +184,17 @@ fn red_timeseries_surfaces_downsample_policies_and_continuous_aggregates() {
         .iter()
         .find(|r| matches!(r.get("name"), Some(Value::Text(t)) if &**t == "metrics"))
         .expect("metrics row");
-
     let policies = match row.get("downsample_policies") {
         Some(Value::Text(t)) => t.to_string(),
         other => panic!("expected text downsample_policies, got {other:?}"),
     };
     assert_eq!(policies, "1d:1h:max,1h:5m:avg");
-
     assert_eq!(uint(row, "continuous_aggregate_count"), 2);
     let names = match row.get("continuous_aggregate_names") {
         Some(Value::Text(t)) => t.to_string(),
         other => panic!("expected text continuous_aggregate_names, got {other:?}"),
     };
     assert_eq!(names, "one_hour_load,one_min_load");
-
     assert!(matches!(row.get("last_sweep_ms"), Some(Value::Null)));
 }
 
@@ -236,7 +233,6 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
             &format!("INSERT INTO metrics (ts, value) VALUES ({ts_ns}, 1)"),
         );
     }
-
     let result = select(&rt, "SELECT * FROM red.timeseries_writes");
     assert_columns(&result.result.columns, &TIMESERIES_WRITES_COLUMNS);
 
@@ -258,7 +254,6 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
     assert_eq!(totals_by_cohort.get(&60_000).copied(), Some(4));
     assert_eq!(totals_by_cohort.get(&300_000).copied(), Some(4));
     assert_eq!(totals_by_cohort.get(&600_000).copied(), Some(4));
-
     let one_min = select(
         &rt,
         "SELECT * FROM red.timeseries_writes WHERE bucket_size_ms = 60000",
@@ -274,7 +269,6 @@ fn red_timeseries_writes_buckets_rows_at_canonical_cohort_sizes() {
         HashSet::from([60_000]),
         "WHERE bucket_size_ms = 60000 narrows to that cohort: {bucket_sizes:?}"
     );
-
     let mut one_min_buckets: Vec<(u64, u64)> = one_min
         .result
         .records

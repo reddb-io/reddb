@@ -1992,7 +1992,6 @@ fn redwire_ws_edge_contracts_live_in_reddb_wire() {
     let wire_gate = read(root.join("crates/reddb-wire/src/redwire/ws_gate.rs"));
     let ws_edge = read(root.join("crates/reddb-server/src/server/ws_edge.rs"));
     let detector = read(root.join("crates/reddb-server/src/service_router/detector.rs"));
-
     for required in ["REDWIRE_WS_SUBPROTOCOL", "REDWIRE_WS_PATH"] {
         assert!(
             wire_mod.contains(&format!("pub const {required}")),
@@ -2011,7 +2010,6 @@ fn redwire_ws_edge_contracts_live_in_reddb_wire() {
         ws_edge.contains("use reddb_wire::redwire::{REDWIRE_WS_PATH, REDWIRE_WS_SUBPROTOCOL}"),
         "ws_edge should source the WS constants from reddb-wire"
     );
-
     for required in ["pub fn evaluate_ws_upgrade", "pub enum WsUpgradeRefusal"] {
         assert!(
             wire_gate.contains(required),
@@ -2026,7 +2024,6 @@ fn redwire_ws_edge_contracts_live_in_reddb_wire() {
         !non_test_source(&ws_edge).contains("allowlist.iter().any(|allowed| allowed == o)"),
         "ws_edge must not re-implement the origin allowlist match inline"
     );
-
     for required in ["pub fn redwire_magic_match", "pub enum RedWireMagicMatch"] {
         assert!(
             wire_mod.contains(required),

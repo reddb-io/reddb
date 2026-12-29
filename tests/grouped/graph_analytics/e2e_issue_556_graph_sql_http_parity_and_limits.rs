@@ -98,7 +98,6 @@ fn match_query_returns_same_envelope_via_sql_dsl_and_http() {
 
     let sql_result = exec(&rt, query);
     let http_result = post_query(&http, query);
-
     let sql_columns: Vec<String> = sql_result
         .result
         .columns
@@ -115,7 +114,6 @@ fn match_query_returns_same_envelope_via_sql_dsl_and_http() {
         sql_columns, http_columns,
         "MATCH column envelope must match across SQL/DSL and HTTP"
     );
-
     assert_eq!(
         sql_result.result.records.len(),
         1,
@@ -191,7 +189,6 @@ fn graph_centrality_implicit_top_100_cap_is_enforced_at_runtime() {
         "implicit cap must hold: got {} rows",
         result.result.records.len()
     );
-
     let zero = exec(&rt, "GRAPH CENTRALITY ALGORITHM degree LIMIT 0");
     assert_eq!(
         zero.result.records.len(),

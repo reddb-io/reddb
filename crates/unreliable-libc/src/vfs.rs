@@ -40,7 +40,6 @@ impl SimFaultConfig {
             power_cut_after: None,
         }
     }
-
     #[must_use]
     pub fn with_fault_class(mut self, class: FaultClass, ppm: u64) -> Self {
         match class {
@@ -344,7 +343,6 @@ impl VfsFile for SimFileHandle {
         let lost = state.roll(FaultClass::LostWrite, offset, length);
         let misdirected = state.roll(FaultClass::MisdirectedWrite, offset, length);
         let torn = state.roll(FaultClass::TornWrite, offset, length);
-
         let (target, persisted, decision) = match (lost, misdirected, torn) {
             (Some(decision), _, _) => (offset, 0, Some(decision)),
             (_, Some(decision @ FaultDecision::MisdirectedWrite { actual_offset }), _) => {
@@ -366,7 +364,6 @@ impl VfsFile for SimFileHandle {
         if let Some(decision) = decision {
             state.record(&self.path, offset, length, decision);
         }
-
         let crashing_tear = state.cfg.torn_write_crashes
             && matches!(decision, Some(FaultDecision::TornWrite { .. }));
         if crashing_tear {

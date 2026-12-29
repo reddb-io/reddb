@@ -644,7 +644,6 @@ mod tests {
             };
             assert_eq!(position, bytes.len(), "{value:?}");
             assert_eq!(decoded, shown(&value), "{value:?}");
-
             let mut converted = Vec::new();
             encode_value(&mut converted, &WireValue::from(&value));
             assert_eq!(converted, bytes, "{value:?}");

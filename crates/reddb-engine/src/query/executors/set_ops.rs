@@ -55,7 +55,6 @@ pub fn set_union(
         result.extend(right);
         return (result, 0);
     }
-
     let mut seen: HashSet<u64> = HashSet::new();
     let mut result: Vec<Binding> = Vec::new();
     let mut duplicates = 0;
@@ -74,7 +73,6 @@ pub fn set_union(
 
 pub fn set_intersect(left: Vec<Binding>, right: Vec<Binding>) -> Vec<Binding> {
     let right_hashes: HashSet<u64> = right.iter().map(binding_hash).collect();
-
     let mut seen: HashSet<u64> = HashSet::new();
     let mut result: Vec<Binding> = Vec::new();
 
@@ -90,7 +88,6 @@ pub fn set_intersect(left: Vec<Binding>, right: Vec<Binding>) -> Vec<Binding> {
 
 pub fn set_except(left: Vec<Binding>, right: Vec<Binding>) -> Vec<Binding> {
     let right_hashes: HashSet<u64> = right.iter().map(binding_hash).collect();
-
     let mut seen: HashSet<u64> = HashSet::new();
     let mut result: Vec<Binding> = Vec::new();
 
@@ -106,7 +103,6 @@ pub fn set_except(left: Vec<Binding>, right: Vec<Binding>) -> Vec<Binding> {
 
 fn binding_hash(binding: &Binding) -> u64 {
     let mut hasher = DefaultHasher::new();
-
     let mut vars: Vec<_> = binding.all_vars();
     vars.sort_by_key(|v| v.name());
 

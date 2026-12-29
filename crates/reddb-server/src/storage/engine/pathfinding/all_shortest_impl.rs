@@ -8,7 +8,6 @@ impl AllShortestPaths {
                 nodes_visited: 1,
             };
         }
-
         let first_result = BFS::shortest_path(graph, source, target);
         let min_distance = match &first_result.path {
             Some(p) => p.len(),
@@ -19,7 +18,6 @@ impl AllShortestPaths {
                 }
             }
         };
-
         let mut paths: Vec<Path> = Vec::new();
         let mut nodes_visited = 0;
 

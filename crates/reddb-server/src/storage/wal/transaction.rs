@@ -84,13 +84,10 @@ impl Transaction {
         if self.state != TxState::Active {
             return Err(TxError::NotActive);
         }
-
         if let Some(buffered) = self.write_set.get(&page_id) {
             return Ok(Page::from_bytes(buffered.data));
         }
-
         self.read_set.push(page_id);
-
         self.manager
             .pager
             .read_page(page_id)
@@ -101,7 +98,6 @@ impl Transaction {
         if self.state != TxState::Active {
             return Err(TxError::NotActive);
         }
-
         let mut data = [0u8; PAGE_SIZE];
         data.copy_from_slice(page.as_bytes());
 
@@ -119,14 +115,12 @@ impl Transaction {
                 _ => Err(TxError::NotActive),
             };
         }
-
         if self.write_set.is_empty() {
             self.state = TxState::Committed;
             self.manager.unregister_transaction(self.id);
             self.manager.snapshot_manager.commit(self.id);
             return Ok(());
         }
-
         let mut blob = Vec::with_capacity(64 + self.write_set.len() * (PAGE_SIZE + 32));
         for (page_id, buffered) in &self.write_set {
             let record = WalRecord::PageWrite {
@@ -137,14 +131,11 @@ impl Transaction {
             record.encode_into(&mut blob);
         }
         WalRecord::Commit { tx_id: self.id }.encode_into(&mut blob);
-
         let commit_lsn = self.manager.coordinator.reserve_and_enqueue(blob);
-
         self.manager
             .coordinator
             .commit_at_least(commit_lsn, &self.manager.wal)
             .map_err(TxError::Io)?;
-
         for (page_id, buffered) in &self.write_set {
             let page = Page::from_bytes(buffered.data);
             self.manager
@@ -154,7 +145,6 @@ impl Transaction {
         }
 
         self.state = TxState::Committed;
-
         self.manager.unregister_transaction(self.id);
         self.manager.snapshot_manager.commit(self.id);
 
@@ -169,17 +159,14 @@ impl Transaction {
                 _ => Err(TxError::NotActive),
             };
         }
-
         let blob = WalRecord::Rollback { tx_id: self.id }.encode();
         let target = self.manager.coordinator.reserve_and_enqueue(blob);
         self.manager
             .coordinator
             .commit_at_least(target, &self.manager.wal)
             .map_err(TxError::Io)?;
-
         self.write_set.clear();
         self.state = TxState::Aborted;
-
         self.manager.unregister_transaction(self.id);
         self.manager.snapshot_manager.rollback(self.id);
 
@@ -254,10 +241,8 @@ impl TransactionManager {
 
     pub fn begin(self: &Arc<Self>) -> Result<Transaction, TxError> {
         let tx_id = self.snapshot_manager.begin();
-
         let blob = WalRecord::Begin { tx_id }.encode();
         let _begin_lsn = self.coordinator.reserve_and_enqueue(blob);
-
         {
             let mut active = self.active_transactions_write();
             active.push(tx_id);
@@ -328,31 +313,23 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "commit");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
-
         let page = pager
             .allocate_page(PageType::BTreeLeaf)
             .expect("allocate_page() should succeed");
         let page_id = page.page_id();
-
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
         );
-
         let mut tx = tm.begin().expect("begin() should succeed");
         assert!(tx.is_active());
-
         let mut page = Page::new(PageType::BTreeLeaf, page_id);
         page.as_bytes_mut()[100] = 0xAB;
         tx.write_page(page_id, page)
             .expect("write_page() should succeed");
-
         let read_page = tx.read_page(page_id).expect("read_page() should succeed");
         assert_eq!(read_page.as_bytes()[100], 0xAB);
-
         tx.commit().expect("commit() should succeed");
-
         let final_page = pager
             .read_page(page_id)
             .expect("read_page() should succeed");
@@ -367,9 +344,7 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "rollback");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
-
         let mut page = pager
             .allocate_page(PageType::BTreeLeaf)
             .expect("allocate_page() should succeed");
@@ -378,23 +353,17 @@ mod tests {
         pager
             .write_page(page_id, page)
             .expect("write_page() should succeed");
-
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
         );
-
         let mut tx = tm.begin().expect("begin() should succeed");
-
         let mut page = Page::new(PageType::BTreeLeaf, page_id);
         page.as_bytes_mut()[100] = 0xAB;
         tx.write_page(page_id, page)
             .expect("write_page() should succeed");
-
         let read_page = tx.read_page(page_id).expect("read_page() should succeed");
         assert_eq!(read_page.as_bytes()[100], 0xAB);
-
         tx.rollback().expect("rollback() should succeed");
-
         let final_page = pager
             .read_page(page_id)
             .expect("read_page() should succeed");
@@ -409,9 +378,7 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "multiple");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
-
         let page1 = pager
             .allocate_page(PageType::BTreeLeaf)
             .expect("allocate_page() should succeed");
@@ -420,25 +387,21 @@ mod tests {
             .expect("allocate_page() should succeed");
         let page1_id = page1.page_id();
         let page2_id = page2.page_id();
-
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
         );
-
         let mut tx1 = tm.begin().expect("begin() should succeed");
         let mut page1 = Page::new(PageType::BTreeLeaf, page1_id);
         page1.as_bytes_mut()[100] = 0x11;
         tx1.write_page(page1_id, page1)
             .expect("write_page() should succeed");
         tx1.commit().expect("commit() should succeed");
-
         let mut tx2 = tm.begin().expect("begin() should succeed");
         let mut page2 = Page::new(PageType::BTreeLeaf, page2_id);
         page2.as_bytes_mut()[100] = 0x22;
         tx2.write_page(page2_id, page2)
             .expect("write_page() should succeed");
         tx2.commit().expect("commit() should succeed");
-
         let final_page1 = pager
             .read_page(page1_id)
             .expect("read_page() should succeed");
@@ -457,9 +420,7 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "isolation");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
-
         let mut page = pager
             .allocate_page(PageType::BTreeLeaf)
             .expect("allocate_page() should succeed");
@@ -468,27 +429,21 @@ mod tests {
         pager
             .write_page(page_id, page)
             .expect("write_page() should succeed");
-
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
         );
-
         let mut tx1 = tm.begin().expect("begin() should succeed");
         let mut page1 = Page::new(PageType::BTreeLeaf, page_id);
         page1.as_bytes_mut()[100] = 0x11;
         tx1.write_page(page_id, page1)
             .expect("write_page() should succeed");
-
         let tx1_read = tx1.read_page(page_id).expect("read_page() should succeed");
         assert_eq!(tx1_read.as_bytes()[100], 0x11);
-
         let pager_read = pager
             .read_page(page_id)
             .expect("read_page() should succeed");
         assert_eq!(pager_read.as_bytes()[100], 0x00);
-
         tx1.commit().expect("commit() should succeed");
-
         let final_read = pager
             .read_page(page_id)
             .expect("read_page() should succeed");
@@ -503,7 +458,6 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "tracking");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
@@ -536,7 +490,6 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "snapshot-xid");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
         let snapshot_manager =
             Arc::new(crate::storage::transaction::snapshot::SnapshotManager::new());
@@ -551,7 +504,6 @@ mod tests {
             )
             .expect("new() should succeed"),
         );
-
         let tx = tm.begin().expect("begin() should succeed");
         assert_eq!(tx.id(), row_xid + 1);
         tx.commit().expect("commit() should succeed");
@@ -566,12 +518,10 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "double-commit");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
         );
-
         let tx = tm.begin().expect("begin() should succeed");
         tx.commit().expect("commit() should succeed");
 
@@ -584,7 +534,6 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "panic-lock-holder");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
@@ -596,7 +545,6 @@ mod tests {
             panic!("would-poison the wal mutex on std::sync");
         })
         .join();
-
         match tm.begin() {
             Ok(_) => {}
             Err(err) => panic!("begin must succeed despite prior panic: {err:?}"),
@@ -611,12 +559,10 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("ro_durable.db");
         let wal_path = temp_wal_path(&dir, "ro-durable");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
         );
-
         let before = {
             let wal = tm.wal_writer().expect("wal_writer() should succeed");
             wal.durable_lsn()
@@ -624,7 +570,6 @@ mod tests {
 
         let tx = tm.begin().expect("begin() should succeed");
         tx.commit().expect("commit() should succeed");
-
         let after = {
             let wal = tm.wal_writer().expect("wal_writer() should succeed");
             wal.durable_lsn()
@@ -644,12 +589,10 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("ro_size.db");
         let wal_path = temp_wal_path(&dir, "ro-size");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
         );
-
         let size_before = std::fs::metadata(&wal_path)
             .expect("metadata() should succeed")
             .len();
@@ -658,7 +601,6 @@ mod tests {
             reddb_file::WAL_FILE_HEADER_BYTES as u64,
             "fresh WAL must be exactly the 8-byte header"
         );
-
         for _ in 0..100 {
             let tx = tm.begin().expect("begin() should succeed");
             tx.commit().expect("commit() should succeed");
@@ -680,16 +622,13 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("ro_state.db");
         let wal_path = temp_wal_path(&dir, "ro-state");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
         );
-
         let tx = tm.begin().expect("begin() should succeed");
         let id = tx.id();
         tx.commit().expect("commit() should succeed");
-
         assert!(
             !tm.active_transactions().contains(&id),
             "RO-committed txn {id} must no longer be active in the manager"
@@ -704,7 +643,6 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("rw_after_ro.db");
         let wal_path = temp_wal_path(&dir, "rw-after-ro");
-
         let pager = Arc::new(Pager::open_default(&db_path).expect("open_default() should succeed"));
         let allocated = pager
             .allocate_page(PageType::BTreeLeaf)
@@ -713,22 +651,18 @@ mod tests {
         let tm = Arc::new(
             TransactionManager::new(Arc::clone(&pager), &wal_path).expect("new() should succeed"),
         );
-
         let ro = tm.begin().expect("begin() should succeed");
         ro.commit().expect("commit() should succeed");
-
         let mut rw = tm.begin().expect("begin() should succeed");
         let mut page = Page::new(PageType::BTreeLeaf, page_id);
         page.as_bytes_mut()[42] = 0x77;
         rw.write_page(page_id, page)
             .expect("write_page() should succeed");
         rw.commit().expect("commit() should succeed");
-
         let size = std::fs::metadata(&wal_path)
             .expect("metadata() should succeed")
             .len();
         assert!(size > 8, "writing commit should grow the WAL");
-
         let read_back = pager
             .read_page(page_id)
             .expect("read_page() should succeed");

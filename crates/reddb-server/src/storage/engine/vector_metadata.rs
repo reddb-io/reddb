@@ -191,7 +191,6 @@ impl MetadataStore {
                 }
             }
         }
-
         for key in entry.keys() {
             if let Some(value) = entry.get(&key) {
                 self.indexes
@@ -459,15 +458,12 @@ mod tests {
             entry.insert("score", MetadataValue::Integer(i));
             store.insert(i as u64, entry);
         }
-
         let filter = MetadataFilter::gt("score", MetadataValue::Integer(5));
         let results = store.filter(&filter);
         assert_eq!(results.len(), 4);
-
         let filter = MetadataFilter::gte("score", MetadataValue::Integer(5));
         let results = store.filter(&filter);
         assert_eq!(results.len(), 5);
-
         let filter = MetadataFilter::lt("score", MetadataValue::Integer(3));
         let results = store.filter(&filter);
         assert_eq!(results.len(), 3);

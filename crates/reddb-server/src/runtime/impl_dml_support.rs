@@ -932,7 +932,6 @@ pub(crate) fn merge_dotted_tenant(
             )));
         }
     };
-
     let segments: Vec<&str> = tail.split('.').collect();
     let mut cursor: &mut crate::json::Value = &mut root;
     for (i, seg) in segments.iter().enumerate() {

@@ -62,15 +62,11 @@ impl IndexStats {
         if heap_pages <= 0.0 || result_rows <= 0.0 {
             return 0.0;
         }
-
         let frac = result_rows / heap_pages;
         let pages_fetched = heap_pages * (1.0 - (-frac).exp());
         let pages_fetched = pages_fetched.min(heap_pages);
-
         let random_cost = RANDOM_PAGE_COST * pages_fetched;
-
         let seq_cost = SEQ_PAGE_COST * pages_fetched;
-
         let corr2 = self.index_correlation.powi(2).clamp(0.0, 1.0);
         seq_cost * corr2 + random_cost * (1.0 - corr2)
     }

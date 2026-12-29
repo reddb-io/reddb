@@ -814,7 +814,6 @@ impl LogicalChangeApplier {
         let _apply = self.apply_lock.lock().expect("apply mutex");
         let last = self.last_applied_lsn.load(Ordering::Acquire);
         let last_term = self.last_applied_term.load(Ordering::Acquire);
-
         if let Some(fence) = range_fence {
             if let Err(reason) = fence.admit(record) {
                 self.metrics.record(ApplyErrorKind::Fenced);
@@ -825,7 +824,6 @@ impl LogicalChangeApplier {
                 });
             }
         }
-
         if let FenceVerdict::Fenced(rejection) = self
             .term_fence
             .admit_record(record.term)
@@ -1058,7 +1056,6 @@ impl LogicalChangeApplier {
         let initial_last = self.last_applied_lsn.load(Ordering::Acquire);
         let last_term = self.last_applied_term.load(Ordering::Acquire);
         let initial_hash = *self.last_payload_hash.lock().expect("payload hash mutex");
-
         let mut expected_last = initial_last;
         let mut expected_hash = initial_hash;
         let mut expected_record: Option<&ChangeRecord> = None;
@@ -1405,7 +1402,6 @@ impl LogicalChangeApplier {
             self.publish_applied(last_rec, last_hash);
             return Ok((to_apply.len(), None));
         }
-
         Err(LogicalApplyError::Apply {
             lsn: last_rec.lsn,
             source: RedDBError::Internal("a batch of rows contains a catalog change".into()),
@@ -2549,7 +2545,6 @@ mod tests {
                 .apply(db, &version(db, lsn, id, row), ApplyMode::Replica)
                 .expect("apply");
         };
-
         let applier = LogicalChangeApplier::new(0);
         for row in 1..=ROWS {
             apply(&db, &applier, row, row, row);
@@ -2565,7 +2560,6 @@ mod tests {
         assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
         let expected: Vec<_> = (1..=ROWS).map(|row| (row, 3000 + row)).collect();
         assert_eq!(live(&db), expected);
-
         ROW_VERSION_WALKS.with(|walks| walks.set(0));
         db.flush().expect("flush");
         drop(db);
@@ -2578,7 +2572,6 @@ mod tests {
         assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
         let expected: Vec<_> = (1..=ROWS).map(|row| (row, 4000 + row)).collect();
         assert_eq!(live(&db), expected);
-
         db.flush().expect("flush");
         drop(db);
         let db = RedDB::open(&path).expect("reopen");
@@ -2593,7 +2586,6 @@ mod tests {
         assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
         let expected: Vec<_> = (1..=ROWS).map(|row| (row, 5000 + row)).collect();
         assert_eq!(live(&db), expected);
-
         let applier = LogicalChangeApplier::new(lsn - ROWS);
         for row in 1..=ROWS {
             apply(&db, &applier, lsn - ROWS + row, 5000 + row, row);
@@ -3351,11 +3343,9 @@ mod tests {
         let (db, path) = open_db();
         let metrics = Arc::new(ReplicaApplyMetrics::default());
         let applier = LogicalChangeApplier::with_metrics(0, Arc::clone(&metrics));
-
         let r1 = record(1, b"hello");
         let r2 = record(2, b"world-longer-payload");
         let r3 = record(3, b"x");
-
         let expected_bytes: u64 = [&r1, &r2, &r3]
             .iter()
             .map(|r| r.entity_bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0))
@@ -3379,7 +3369,6 @@ mod tests {
             expected_bytes,
             "bytes counter must match the sum of entity_bytes across applied records"
         );
-
         assert_eq!(
             applier.apply(&db, &r3, ApplyMode::Replica).unwrap(),
             ApplyOutcome::Idempotent
@@ -3394,7 +3383,6 @@ mod tests {
             expected_bytes,
             "idempotent replay must not increment the bytes counter"
         );
-
         let del = delete_record(4, "ghost_collection", 999);
         applier
             .apply(&db, &del, ApplyMode::Replica)
@@ -3575,13 +3563,11 @@ mod tests {
     fn apply_fences_stale_term_record() {
         let (db, path) = open_db();
         let applier = LogicalChangeApplier::new(0);
-
         applier
             .apply(&db, &record(1, b"a").with_term(5), ApplyMode::Replica)
             .unwrap();
         assert_eq!(applier.last_applied_term(), 5);
         assert_eq!(applier.last_applied_lsn(), 1);
-
         let before = applier.metrics().fenced_total.load(Ordering::Relaxed);
         let err = applier
             .apply(&db, &record(2, b"b").with_term(4), ApplyMode::Replica)
@@ -3617,7 +3603,6 @@ mod tests {
     fn apply_admits_same_term_and_adopts_higher_term() {
         let (db, path) = open_db();
         let applier = LogicalChangeApplier::new(0);
-
         applier
             .apply(&db, &record(1, b"a").with_term(3), ApplyMode::Replica)
             .unwrap();
@@ -3630,7 +3615,6 @@ mod tests {
             .unwrap();
         assert_eq!(applier.last_applied_term(), 7);
         assert_eq!(applier.last_applied_lsn(), 3);
-
         let err = applier
             .apply(&db, &record(4, b"d").with_term(3), ApplyMode::Replica)
             .unwrap_err();
@@ -3724,7 +3708,6 @@ mod tests {
             min_term: 1,
             min_ownership_epoch: 5,
         };
-
         applier
             .apply_fenced(
                 &db,
@@ -3734,7 +3717,6 @@ mod tests {
             )
             .expect("current record applies");
         assert_eq!(applier.last_applied_lsn(), 1);
-
         applier
             .apply_fenced(
                 &db,
@@ -3753,7 +3735,6 @@ mod tests {
 
         let (db, path) = open_db();
         let applier = LogicalChangeApplier::new(0);
-
         let stream = vec![
             record(1, b"a").with_range_authority(7, 5),
             record(2, b"b").with_range_authority(7, 5),
@@ -3762,10 +3743,8 @@ mod tests {
             record(5, b"e").with_range_authority(9, 2),
             record(6, b"f").with_range_authority(7, 4),
         ];
-
         let position = RangeStreamPosition::new(7, 0, 1, 5);
         let plan = plan_range_catchup(&position, &stream);
-
         assert_eq!(plan.apply, vec![0, 1, 2]);
         assert_eq!(
             plan.rejected,
@@ -3778,7 +3757,6 @@ mod tests {
             }]
         );
         assert_eq!(plan.resume.applied_lsn, 3);
-
         let fence = position.authority();
         for index in &plan.apply {
             applier
@@ -3786,7 +3764,6 @@ mod tests {
                 .expect("planned record applies through the fence");
         }
         assert_eq!(applier.last_applied_lsn(), 3);
-
         let stale = &stream[5];
         let err = applier
             .apply_fenced(&db, stale, ApplyMode::Replica, Some(&fence))
@@ -3859,7 +3836,6 @@ mod tests {
             rec.ownership_epoch = Some(epoch);
             rec
         };
-
         let batch = vec![
             stamped(1, 2, 3, b"r1"),
             stamped(2, 2, 3, b"r2"),
@@ -3872,13 +3848,11 @@ mod tests {
             .expect("valid batch applies");
         assert_eq!(applied, 5);
         assert_eq!(applier.last_applied_lsn(), 5);
-
         let replayed = applier
             .apply_fenced_batch(&db, &batch, ApplyMode::Replica, Some(&fence))
             .expect("idempotent batch replay");
         assert_eq!(replayed, 0);
         assert_eq!(applier.last_applied_lsn(), 5);
-
         let poisoned = vec![stamped(6, 2, 3, b"r6"), stamped(7, 2, 2, b"stale")];
         let err = applier
             .apply_fenced_batch(&db, &poisoned, ApplyMode::Replica, Some(&fence))
@@ -3888,7 +3862,6 @@ mod tests {
             LogicalApplyError::RangeFenced { range_id: 4, .. }
         ));
         assert_eq!(applier.last_applied_lsn(), 5);
-
         let gapped = vec![stamped(6, 2, 3, b"r6"), stamped(8, 2, 3, b"gap")];
         let err = applier
             .apply_fenced_batch(&db, &gapped, ApplyMode::Replica, Some(&fence))
@@ -4122,7 +4095,6 @@ mod tests {
                 rec.ownership_epoch = Some(1);
                 rec
             };
-
         let inserts: Vec<ChangeRecord> = (1..=64)
             .map(|i| make_row_record(i, ChangeOperation::Insert, i, i, i as i64 * 10))
             .collect();
@@ -4140,7 +4112,6 @@ mod tests {
                 .len(),
             64
         );
-
         let divergent_cross = vec![make_row_record(
             64,
             ChangeOperation::Insert,
@@ -4160,7 +4131,6 @@ mod tests {
             matches!(err, LogicalApplyError::Divergence { lsn: 64, .. }),
             "expected cross-batch divergence at LSN 64, got {err:?}"
         );
-
         let divergent_in_batch = vec![
             make_row_record(65, ChangeOperation::Insert, 65, 65, 650),
             make_row_record(65, ChangeOperation::Insert, 65, 65, 651),
@@ -4178,7 +4148,6 @@ mod tests {
             "expected in-batch divergence at LSN 65, got {err:?}"
         );
         assert_eq!(applier.last_applied_lsn(), 64);
-
         let update_batch = vec![make_row_record(
             65,
             ChangeOperation::Update,
@@ -4375,7 +4344,6 @@ mod tests {
             env.entity_kind = "transaction".into();
             env
         };
-
         let applier = LogicalChangeApplier::new(0);
         let seed_id = 400u64;
         applier
@@ -4394,13 +4362,11 @@ mod tests {
                 .get("value"),
             Some(&Value::text("v0"))
         );
-
         let wave = vec![
             make_kv_insert(2, 500, "beta", "b0"),
             make_compact_kv_replace(3, seed_id, 501, "alpha", "v1"),
             make_compact_kv_replace(4, 501, 502, "alpha", "v2"),
         ];
-
         let mut fail_progress = |_actions: crate::storage::unified::DeferredStoreWalActions| {
             Err(RedDBError::Internal("injected progress failure".into()))
         };
@@ -4422,7 +4388,6 @@ mod tests {
             Some(&Value::text("v0")),
             "failed wave must roll back transaction XIDs and preserve prior live value"
         );
-
         let mut publish_calls = 0usize;
         let mut ok_progress = |actions: crate::storage::unified::DeferredStoreWalActions| {
             publish_calls += 1;

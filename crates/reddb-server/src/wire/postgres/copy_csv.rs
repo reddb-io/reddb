@@ -847,7 +847,6 @@ impl StreamingCopyDecoder {
                     _ => {}
                 }
             }
-
             let mut pos = 0usize;
             let skip_header = self.header_pending;
             let mut row: Vec<Value> = if skip_header {
@@ -1564,7 +1563,6 @@ mod tests {
             "CREATE TABLE ledger (id BIGINT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN)",
         )
         .expect("create table");
-
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let handle_task = tokio::spawn(async move {
@@ -1585,7 +1583,6 @@ mod tests {
         assert_eq!(tag, b'C');
         assert_eq!(&body, b"COPY 2\0");
         assert!(handle_task.await.unwrap().unwrap());
-
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let handle_task = tokio::spawn(async move {
@@ -1604,7 +1601,6 @@ mod tests {
         assert_eq!(tag, b'C');
         assert_eq!(&body, b"COPY 1\0");
         assert!(handle_task.await.unwrap().unwrap());
-
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let handle_task = tokio::spawn(async move {
@@ -1617,7 +1613,6 @@ mod tests {
         assert_eq!(tag, b'E', "CopyFail must yield ErrorResponse");
         assert!(String::from_utf8_lossy(&body).contains("57014"));
         assert!(handle_task.await.unwrap().unwrap());
-
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let handle_task = tokio::spawn(async move {
@@ -1634,7 +1629,6 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&body).contains("22P04"));
         assert!(handle_task.await.unwrap().unwrap());
-
         let res = rt
             .execute_query("SELECT id, label, active FROM ledger ORDER BY id ASC")
             .expect("select after copy");
@@ -1680,14 +1674,12 @@ mod tests {
         ];
         let mut opts = CopyOptions::defaults_for(CopyFormat::Text);
         opts.delimiter = b'|';
-
         let mut escaped = Vec::new();
         escape_pg_text_bytes(b"azul|verde", b'|', &mut escaped);
         assert_eq!(escaped, b"azul\\|verde");
         escaped.clear();
         escape_pg_text_bytes(b"azul\\", b'|', &mut escaped);
         assert_eq!(escaped, b"azul\\\\");
-
         let rows = decode_with(
             &[b"1|azul\\|verde|ok\n2|azul\\\\|verde\n3|\\N|tail\\|end\n"],
             &cols,
@@ -1728,7 +1720,6 @@ mod tests {
              (3, 'plain', NULL)",
         )
         .expect("seed rows");
-
         rt.execute_query(
             "CREATE TABLE items_text_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
         )
@@ -1804,7 +1795,6 @@ mod tests {
             Some(&Value::text("quote\"and!bang"))
         );
         assert_eq!(got.result.records[2].get("note"), Some(&Value::Null));
-
         rt.execute_query(
             "CREATE TABLE items_csv_rt (id BIGINT PRIMARY KEY, status TEXT, note TEXT)",
         )

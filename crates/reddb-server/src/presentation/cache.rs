@@ -180,10 +180,8 @@ pub(crate) fn write_cache_hit(
     now_ms: u64,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::{write_quoted_string, write_u64};
-
     let encoded_len = hit.value().len().div_ceil(3) * 4;
     out.reserve(encoded_len + key.len() + 192);
-
     let [expires_at, ttl_ms, version] = cache_hit_numbers(hit, now_ms);
     out.push_str(r#"{"expires_at_unix_ms":"#);
     expires_at.write_compact_to(out)?;
@@ -205,7 +203,6 @@ pub(crate) fn write_cache_hit(
 
 pub(crate) fn write_cache_miss(out: &mut String, key: &str) -> std::fmt::Result {
     use reddb_types::serde_json::write_quoted_string;
-
     out.push_str(r#"{"expires_at_unix_ms":null,"key":"#);
     write_quoted_string(out, key)?;
     out.push_str(r#","size_bytes":null,"stale":false,"ttl_ms":null,"value":null,"version":null}"#);
@@ -324,7 +321,6 @@ mod tests {
         let (miss_body, miss_allocs) = measure_allocations(|| cache_miss_body("missing-key"));
         assert_eq!(miss_allocs.allocs, 1);
         assert_eq!(miss_allocs.allocated_bytes, miss_body.capacity());
-
         let batch_items: Vec<(&str, Option<BlobCacheHit>)> = vec![
             (
                 "k0",
@@ -390,7 +386,6 @@ mod tests {
         }
         direct_batch.push_str("]}");
         assert_eq!(direct_batch, expected_batch);
-
         let keys_32: Vec<String> = (0..32).map(|i| format!("item:{i:04}")).collect();
         let hit_64 = BlobCacheHit::new(Arc::from([0xABu8; 64]), None, Some(42), Some(now + 5_000));
         let (buf_32, allocs_32) = measure_allocations(|| {

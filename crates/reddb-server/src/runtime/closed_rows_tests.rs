@@ -56,7 +56,6 @@ fn an_old_snapshot_finds_the_closed_rows_through_an_index() {
         check(&first, "after a checkpoint");
         server.runtime.try_reclaim_history_tick();
         check(&first, "after a cleanup");
-
         let before = LISTED_READS.get();
         assert_eq!(
             server.run(1, "UPDATE items SET v = 6 WHERE id = 125"),

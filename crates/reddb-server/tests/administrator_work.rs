@@ -217,7 +217,6 @@ fn a_tenant_administrator_stays_within_the_tenant() {
         assert!(!answer.contains("permission denied"), "{sql}: {answer}");
     }
     assert_eq!(server.stored("plain"), Some(2), "the file was loaded");
-
     allow(&server, TENANT_ADMINISTRATOR, "all", "*", "*");
     allow(&server, TENANT_WRITER, "all", "*", "*");
     check(true);
@@ -286,18 +285,15 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
         ids.collect::<Option<Vec<_>>>().expect("id")
     };
     let is_user = |name: &str| server.users.get_user(None, name).is_some();
-
     server.accepts(
         &writer,
         "CREATE MIGRATION m_good AS INSERT INTO plain (id, v) VALUES (2, 'x')",
     );
     applied("APPLY MIGRATION m_good", "applied");
     assert_eq!(values("plain"), [Value::Integer(1), Value::Integer(2)]);
-
     server.accepts(&writer, "CREATE MIGRATION m_quiet AS DELETE FROM guarded");
     applied("APPLY MIGRATION m_quiet", "applied");
     assert_eq!(server.stored("guarded"), Some(1));
-
     for sql in [
         "CREATE TABLE staff (id INT, v TEXT)",
         "INSERT INTO staff (id, v) VALUES (1, 'hidden')",
@@ -326,7 +322,6 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
     }
     assert_eq!(server.stored("copied"), Some(1));
     assert_eq!(server.stored("staff"), Some(0));
-
     let make_user = "CREATE USER mallory WITH PASSWORD 'long-password' ROLE admin";
     for (name, body) in [
         ("m_more_users", make_user.to_string()),
@@ -349,7 +344,6 @@ fn a_migration_runs_with_the_rights_of_the_user_who_stored_it() {
     }
     let (_, answer) = server.query(&writer, "SELECT v FROM guarded");
     assert!(!answer.contains("hidden"), "{answer}");
-
     server.accepts(
         &administrator,
         "CREATE MIGRATION m_staff AS CREATE USER carol WITH PASSWORD 'long-password' ROLE read",
@@ -405,7 +399,6 @@ fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
         "cannot switch tenant",
     );
     assert_eq!(server.stored("bills"), Some(1));
-
     server.accepts(
         &tenant,
         "CREATE MIGRATION m_orphan AS CREATE TABLE t_orphan (id INT)",
@@ -429,7 +422,6 @@ fn a_migration_keeps_to_the_tenant_and_the_present_rights_of_its_creator() {
     );
     assert_eq!(server.stored("t_orphan"), None);
     assert_eq!(server.stored("t_other"), Some(0));
-
     server.accepts(
         &writer,
         "CREATE MIGRATION m_late AS INSERT INTO plain (id) VALUES (3)",
@@ -675,7 +667,6 @@ fn a_collection_belongs_to_the_tenant_that_created_it_last() {
             NO_RECORD,
         );
         server.accepts(&administrator, "DROP TABLE reused");
-
         server.accepts(&chief, "CREATE TABLE reused (id INT, v TEXT)");
         let store = server.runtime.db().store();
         let key = "collection_tenants.red.created.reused";
@@ -773,7 +764,6 @@ fn a_collection_belongs_to_the_tenant_that_made_it_in_any_way() {
             server.accepts(&chief, change);
             server.accepts(&chief, drop);
             assert_eq!(server.stored("made"), None, "{create}");
-
             if create.contains("source") {
                 let kind = create.split(' ').nth(1).expect("kind");
                 server.accepts(&chief, &format!("DROP {kind} source"));
@@ -1469,7 +1459,6 @@ fn a_tenant_sweeps_its_own_hypertables() {
     assert_eq!(sweep(&chief), Some(1));
     assert_eq!(chunks(), [0, 1, 1]);
     assert_eq!(sweep(&chief), Some(0));
-
     let resource = "collection:server_ht";
     allow(&server, TENANT_ADMINISTRATOR, "sweeps", "alter", resource);
     assert_eq!(sweep(&chief), Some(1));

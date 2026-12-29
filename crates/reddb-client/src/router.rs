@@ -269,7 +269,6 @@ impl HealthAwareRouter {
         endpoints[chosen_idx].current_weight = endpoints[chosen_idx]
             .current_weight
             .saturating_sub(total_weight);
-
         let max_abs = eligible_indices
             .iter()
             .map(|&i| endpoints[i].current_weight.saturating_abs())
@@ -511,11 +510,9 @@ mod tests {
             router.observe_index(1, Outcome::Timeout);
         }
         assert_eq!(router.pick_read_index(), 2);
-
         let due = router.endpoints_due_for_probe();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].index, 1);
-
         router.record_probe_result(1, true);
         let snap = router.snapshot(1).unwrap();
         assert!(snap.healthy);
@@ -624,7 +621,6 @@ mod tests {
         assert_eq!(counts, vec![128, 128], "cold_1000us must split 128/128");
         assert_eq!(max_run, 1, "cold_1000us max_run must be 1");
         assert_eq!(first64_r1, 32, "cold_1000us first64");
-
         let router3 =
             HealthAwareRouter::new(membership("p", &["r1", "r2", "r3"])).with_phase_offset(0);
         let mut picks3 = Vec::with_capacity(300);
@@ -729,7 +725,6 @@ mod tests {
         );
         assert_eq!(max_run, 1, "two_of_three max_run must be 1");
         assert_eq!(first64_r1, 32, "two_of_three first64");
-
         let router2 = HealthAwareRouter::new(membership("p", &["r1", "r2"])).with_phase_offset(0);
         router2.observe_index(1, Outcome::Rtt(Duration::from_micros(1_000)));
         router2.observe_index(2, Outcome::Rtt(Duration::from_micros(1_000)));
@@ -741,10 +736,8 @@ mod tests {
         let (one_counts, one_max_run, _) = run_stats(&one_picks, 2);
         assert_eq!(one_counts, vec![0, 2_000]);
         assert_eq!(one_max_run, 2_000);
-
         assert_eq!(router.pick_read_index_where(|_| false), 0);
         assert_eq!(router.pick_read_url_where(|_| false), None);
-
         for _ in 0..DEFAULT_TIMEOUT_THRESHOLD {
             router.observe_index(1, Outcome::Timeout);
             router.observe_index(2, Outcome::Timeout);
@@ -776,7 +769,6 @@ mod tests {
         }
         assert_eq!(det_two, [4, 4]);
         assert_eq!(det_four, [2, 2, 2, 2]);
-
         let mut two_counts = [0usize; 2];
         for _ in 0..16 {
             let r = HealthAwareRouter::new(membership("p", &["r1", "r2"]));

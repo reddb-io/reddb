@@ -34,7 +34,6 @@ fn columnar_chunk_evicts_via_sweep_expired_over_sql() {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'".into(),
     })
     .expect("create ok");
-
     rt.db()
         .hypertables()
         .restore_chunk(columnar_chunk("metrics", 0, 0));
@@ -44,7 +43,6 @@ fn columnar_chunk_evicts_via_sweep_expired_over_sql() {
             .is_some(),
         "precondition: the chunk is columnar-backed"
     );
-
     let now_ns = 3 * HOUR_NS;
     let r = q
         .execute(ExecuteQueryInput {
@@ -100,7 +98,6 @@ fn columnar_chunk_is_pruned_outside_time_range_over_sql() {
     reg.restore_chunk(columnar_chunk("metrics", 0, 0));
     reg.restore_chunk(columnar_chunk("metrics", HOUR_NS, HOUR_NS));
     reg.restore_chunk(columnar_chunk("metrics", 2 * HOUR_NS, 2 * HOUR_NS));
-
     let r = q
         .execute(ExecuteQueryInput {
             query: format!(

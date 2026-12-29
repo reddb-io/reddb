@@ -573,7 +573,6 @@ pub fn pager_shadow_sidecar_paths(_data_path: &Path) -> [PathBuf; 0] {
 pub mod retired {
     use super::path_with_dash_suffix;
     use std::path::{Path, PathBuf};
-
     pub const PAGER_HEADER_EXTENSION_V0: &str = "rdb-hdr";
     pub const PAGER_META_EXTENSION_V0: &str = "rdb-meta";
     pub const PAGER_DWB_EXTENSION_V0: &str = "rdb-dwb";

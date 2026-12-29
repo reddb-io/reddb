@@ -807,7 +807,6 @@ impl SubtreeSummaryTree {
             cur_last.clear();
             cur_last.extend_from_slice(key);
             cur_raw_postings += 1;
-
             if !touched_seed.contains_key(&eid) {
                 match decode_ordered_numeric_column(key, agg_col_pos) {
                     Ok(val) => {
@@ -853,7 +852,6 @@ impl SubtreeSummaryTree {
             nodes,
             applied_overrides: HashMap::with_capacity(touched_seed.len()),
         };
-
         for (&eid, key_opt) in touched_seed {
             match key_opt {
                 None => {
@@ -984,7 +982,6 @@ impl SubtreeSummaryTree {
                         }
                     }
                 };
-
             if let Some((old_span_idx, old_key_opt, old_val, was_in_overlay)) = prev_live {
                 let span = &mut self.leaf_spans[old_span_idx];
                 if was_in_overlay {
@@ -997,7 +994,6 @@ impl SubtreeSummaryTree {
                 }
                 dirty_leaves.push(old_span_idx);
             }
-
             let new_override = match new_key_opt {
                 None => AppliedRowOverride { live: None },
                 Some(new_key) => {
@@ -1092,7 +1088,6 @@ impl SubtreeSummaryTree {
                 },
             }));
         }
-
         let first_span = match lower {
             Bound::Unbounded => 0,
             Bound::Included(lo) => self
@@ -1129,7 +1124,6 @@ impl SubtreeSummaryTree {
 
         let last_span = last_span_excl - 1;
         let covered_spans = last_span - first_span + 1;
-
         if covered_spans < MIN_SPANS_FOR_SUBTREE_FOLD {
             let Some(direct) = self.eval_direct_range(index, lower, upper)? else {
                 return Ok(None);
@@ -1147,7 +1141,6 @@ impl SubtreeSummaryTree {
                 },
             }));
         }
-
         let left_fully_covered = self.span_fully_above_lower(first_span, lower)
             && self.span_strictly_below_upper(first_span, upper)
             && (first_span == 0
@@ -1158,7 +1151,6 @@ impl SubtreeSummaryTree {
             && (last_span + 1 == total_leaves
                 || self.leaf_spans[last_span].base_last_key
                     < self.leaf_spans[last_span + 1].base_first_key);
-
         let mut full_lo = if left_fully_covered {
             first_span
         } else {
@@ -1169,7 +1161,6 @@ impl SubtreeSummaryTree {
         } else {
             last_span.saturating_sub(1)
         };
-
         while !left_fully_covered
             && full_lo <= full_hi
             && self.leaf_spans[full_lo - 1].base_last_key >= self.leaf_spans[full_lo].base_first_key
@@ -1204,7 +1195,6 @@ impl SubtreeSummaryTree {
                 },
             }));
         }
-
         let mut repaired_extreme_leaves = 0usize;
         if need_extremes || need_sum {
             let mut dirty_interior = Vec::new();
@@ -1230,13 +1220,11 @@ impl SubtreeSummaryTree {
                 repaired_extreme_leaves += 1;
             }
         }
-
         let Some(mut acc) = self.fold_tree_range(full_lo, full_hi) else {
             return Ok(None);
         };
         let leaves_skipped = full_hi - full_lo + 1;
         let mut leaves_visited = 0usize;
-
         if full_lo > first_span {
             let left_upper = Bound::Excluded(self.leaf_spans[full_lo].base_first_key.as_slice());
             if super::admits_a_key(lower, left_upper) {
@@ -1252,7 +1240,6 @@ impl SubtreeSummaryTree {
                 leaves_visited += full_lo - first_span;
             }
         }
-
         if full_hi < last_span {
             let right_lower =
                 Bound::Included(self.leaf_spans[full_hi + 1].base_first_key.as_slice());
@@ -1430,7 +1417,6 @@ impl SubtreeSummaryTree {
                         .map(|((k, _), _)| k.as_slice()),
                 }
             };
-
             let base_lo = match seek {
                 Bound::Unbounded => Bound::Included(span.base_first_key.as_slice()),
                 Bound::Included(lo) => {
@@ -1477,7 +1463,6 @@ impl SubtreeSummaryTree {
         }
         Ok(None)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_grouped<P: PageStore>(
         &mut self,
@@ -1518,7 +1503,6 @@ impl SubtreeSummaryTree {
                 },
             }));
         }
-
         let first_non_null = self
             .next_live_key_ge(index, Bound::Included(&[1u8]))
             .map_err(crate::RedDBError::from)?;
@@ -1541,7 +1525,6 @@ impl SubtreeSummaryTree {
         let mut total_leaves_skipped = 0usize;
         let mut total_leaves_visited = 0usize;
         let mut total_repaired_extreme = 0usize;
-
         let eval_group = |tree: &mut Self,
                           g_bytes: &[u8],
                           next_g: Option<&[u8]>,
@@ -1588,7 +1571,6 @@ impl SubtreeSummaryTree {
             *repaired_ext += res.telemetry.repaired_extreme_leaves;
             Ok(Some(res.summary))
         };
-
         let has_null_key = self
             .next_live_key_ge(index, Bound::Included(&[0u8]))
             .map_err(crate::RedDBError::from)?
@@ -1669,7 +1651,6 @@ impl SubtreeSummaryTree {
                     };
                     let g_bytes = &first_key[..prefix_len];
                     let next_g = successor(g_bytes.to_vec());
-
                     if v_range.is_none() && groups_seen < offset {
                         groups_seen += 1;
                         crate::runtime::materialization_limit::check(

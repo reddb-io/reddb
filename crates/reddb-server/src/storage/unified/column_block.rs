@@ -372,7 +372,6 @@ pub(crate) fn write_column_block_with_gauge_encoding(
     gauge_encoding: GaugeEncoding,
 ) -> Result<Vec<u8>, ColumnBlockError> {
     let column_count = columns.len();
-
     let mut streams: Vec<Vec<u8>> = Vec::with_capacity(column_count);
     let mut codec_tags: Vec<u8> = Vec::with_capacity(column_count);
     let mut granule_blobs: Vec<Vec<u8>> = Vec::with_capacity(column_count);
@@ -572,7 +571,6 @@ mod tests {
         assert_eq!(decoded.columns[1].codec_tag, ColumnCodec::Xor.tag());
         assert_eq!(decoded.columns[0].data, ts_raw);
         assert_eq!(decoded.columns[1].data, val_raw);
-
         for col in &decoded.columns {
             let gi = col
                 .granule_index
@@ -654,17 +652,14 @@ mod tests {
             ],
         )
         .unwrap();
-
         let projected = read_column_block_projected(&block, &[1]).unwrap();
         assert_eq!(projected.columns.len(), 1);
         assert_eq!(projected.columns[0].column_id, 1);
         assert_eq!(projected.columns[0].data, val_raw);
         assert_eq!(projected.row_count, 500);
-
         let full = read_column_block(&block).unwrap();
         let both = read_column_block_projected(&block, &[0, 1]).unwrap();
         assert_eq!(both, full);
-
         let none = read_column_block_projected(&block, &[99]).unwrap();
         assert!(none.columns.is_empty());
     }
@@ -838,7 +833,6 @@ mod tests {
         assert_eq!(as_u64(&gi.granules[0].max), 1_990);
         assert_eq!(as_u64(&gi.granules[2].min), 3_000);
         assert_eq!(as_u64(&gi.granules[2].max), 3_490);
-
         let survivors = gi.surviving_granules(|min, max| {
             let (lo, hi) = (2_100u64, 2_200u64);
             as_u64(min) <= hi && as_u64(max) >= lo
@@ -874,7 +868,6 @@ mod tests {
             .expect("numeric column must carry a granule bloom");
         assert_eq!(gb.granule_count(), 3);
         assert_eq!(gb.granule_size, 100);
-
         let target = keys[150];
         let survivors = gb.surviving_granules(&target.to_le_bytes());
         assert!(
@@ -882,7 +875,6 @@ mod tests {
             "granule holding the value was pruned: {survivors:?}"
         );
         assert_eq!(gb.row_range(1, keys.len()), (100, 200));
-
         for (row, &k) in keys.iter().enumerate() {
             let g = row / 100;
             let survivors = gb.surviving_granules(&k.to_le_bytes());

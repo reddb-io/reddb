@@ -882,7 +882,6 @@ mod checkpoint_route_tests {
 
         let (status, body) = post(&server, r#"{"defer_read_collections": "yes"}"#);
         assert_eq!(status, 400, "{body}");
-
         let mut resident = std::collections::HashSet::new();
         manager.for_each_entity(|entity| {
             resident.insert(entity.id);
@@ -912,14 +911,12 @@ mod checkpoint_route_tests {
             body.contains(r#""deferred_collections":["busy"]"#),
             "{body}"
         );
-
         let (status, body) = post(&server, "");
         assert_eq!(status, 200, "{body}");
         assert!(!body.contains("deferred_collections"), "{body}");
         let (status, body) = post(&server, r#"{"defer_read_collections": true}"#);
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""deferred_collections":[]"#), "{body}");
-
         for unparsable in ["{not json", "checkpoint please"] {
             let (status, body) = post(&server, unparsable);
             assert_eq!(status, 200, "{unparsable}: {body}");

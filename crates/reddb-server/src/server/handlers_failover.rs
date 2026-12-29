@@ -29,7 +29,6 @@ impl RedDBServer {
             }
             return json_error(409, reason);
         }
-
         let Some(backend) = self.runtime.db().options().remote_backend_atomic.clone() else {
             let reason = "promotion requires a CAS-capable remote backend (use s3, fs, or http with RED_HTTP_CONDITIONAL_WRITES=true)";
             if let Err(err) = self.runtime.emit_control_event(
@@ -49,7 +48,6 @@ impl RedDBServer {
         let last_seen_primary_lsn = self
             .runtime
             .config_u64("replication.last_seen_primary_lsn", 0);
-
         let health = self.runtime.replica_apply_health().unwrap_or_default();
         let reconnecting_after_sync = health == "connecting" && last_seen_primary_lsn > 0;
         if !matches!(health.as_str(), "ok" | "healthy") && !reconnecting_after_sync {
@@ -99,7 +97,6 @@ impl RedDBServer {
             }
             return json_error(409, reason);
         }
-
         let (holder_id, ttl_ms) = if body.is_empty() {
             (default_holder_id(), 60_000u64)
         } else {
@@ -617,7 +614,6 @@ mod tests {
                     .expect("report promotion result");
             })
         };
-
         waiting_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("promotion reached the replication progress read");

@@ -96,7 +96,6 @@ impl Checkpointer {
             }
             Err(e) => return Err(CheckpointError::Io(e)),
         };
-
         let mut tx_states: HashMap<u64, TxState> = HashMap::new();
         let mut pending_writes: Vec<PendingWrite> = Vec::new();
         let mut records_processed: u64 = 0;
@@ -156,13 +155,11 @@ impl Checkpointer {
                 }
             }
         }
-
         let committed_txs: HashSet<u64> = tx_states
             .iter()
             .filter(|(_, state)| **state == TxState::Committed)
             .map(|(tx_id, _)| *tx_id)
             .collect();
-
         let mut latest_writes: HashMap<u32, Vec<u8>> = HashMap::new();
 
         for write in pending_writes {
@@ -170,13 +167,11 @@ impl Checkpointer {
                 latest_writes.insert(write.page_id, write.data);
             }
         }
-
         if !latest_writes.is_empty() {
             pager
                 .set_checkpoint_in_progress(true, last_lsn)
                 .map_err(|e| CheckpointError::Pager(e.to_string()))?;
         }
-
         let mut pages_checkpointed: u64 = 0;
 
         for (page_id, data) in &latest_writes {
@@ -192,24 +187,20 @@ impl Checkpointer {
             let mut page_data = [0u8; PAGE_SIZE];
             page_data.copy_from_slice(data);
             let page = Page::from_bytes(page_data);
-
             pager
                 .write_page(*page_id, page)
                 .map_err(|e| CheckpointError::Pager(e.to_string()))?;
 
             pages_checkpointed += 1;
         }
-
         pager
             .sync()
             .map_err(|e| CheckpointError::Pager(e.to_string()))?;
-
         if !latest_writes.is_empty() {
             pager
                 .complete_checkpoint(last_lsn)
                 .map_err(|e| CheckpointError::Pager(e.to_string()))?;
         }
-
         let wal_truncated = matches!(
             self.mode,
             CheckpointMode::Restart | CheckpointMode::Truncate
@@ -218,7 +209,6 @@ impl Checkpointer {
         if wal_truncated {
             let mut wal_writer = WalWriter::open(wal_path)?;
             wal_writer.truncate()?;
-
             let checkpoint_record = WalRecord::Checkpoint { lsn: last_lsn };
             wal_writer.append(&checkpoint_record)?;
             wal_writer.sync()?;
@@ -280,12 +270,9 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "empty");
-
         let pager = Pager::open_default(&db_path).unwrap();
-
         let checkpointer = Checkpointer::default_mode();
         let result = checkpointer.checkpoint(&pager, &wal_path).unwrap();
-
         assert_eq!(result.transactions_processed, 0);
         assert_eq!(result.pages_checkpointed, 0);
 
@@ -298,17 +285,12 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "committed");
-
         let pager = Pager::open_default(&db_path).unwrap();
-
         let page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
         let page_id = page.page_id();
-
         {
             let mut wal_writer = WalWriter::open(&wal_path).unwrap();
-
             wal_writer.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
-
             wal_writer
                 .append(&WalRecord::PageWrite {
                     tx_id: 1,
@@ -316,19 +298,16 @@ mod tests {
                     data: page_image(page_id, 0x42),
                 })
                 .unwrap();
-
             wal_writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
 
             wal_writer.sync().unwrap();
         }
-
         let checkpointer = Checkpointer::new(CheckpointMode::Full);
         let result = checkpointer.checkpoint(&pager, &wal_path).unwrap();
 
         assert_eq!(result.transactions_processed, 1);
         assert_eq!(result.pages_checkpointed, 1);
         assert_eq!(result.records_processed, 3);
-
         let read_page = pager.read_page(page_id).unwrap();
         assert_eq!(read_page.as_bytes()[HEADER_SIZE], 0x42);
 
@@ -341,17 +320,12 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "aborted");
-
         let pager = Pager::open_default(&db_path).unwrap();
-
         let page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
         let page_id = page.page_id();
-
         {
             let mut wal_writer = WalWriter::open(&wal_path).unwrap();
-
             wal_writer.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
-
             wal_writer
                 .append(&WalRecord::PageWrite {
                     tx_id: 1,
@@ -359,20 +333,16 @@ mod tests {
                     data: page_image(page_id, 0x42),
                 })
                 .unwrap();
-
             wal_writer
                 .append(&WalRecord::Rollback { tx_id: 1 })
                 .unwrap();
 
             wal_writer.sync().unwrap();
         }
-
         let checkpointer = Checkpointer::new(CheckpointMode::Full);
         let result = checkpointer.checkpoint(&pager, &wal_path).unwrap();
-
         assert_eq!(result.transactions_processed, 0);
         assert_eq!(result.pages_checkpointed, 0);
-
         let read_page = pager.read_page(page_id).unwrap();
         assert_ne!(read_page.as_bytes()[HEADER_SIZE], 0x42);
 
@@ -385,17 +355,13 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "truncate");
-
         let pager = Pager::open_default(&db_path).unwrap();
-
         let page1 = pager.allocate_page(PageType::BTreeLeaf).unwrap();
         let page2 = pager.allocate_page(PageType::BTreeLeaf).unwrap();
         let page1_id = page1.page_id();
         let page2_id = page2.page_id();
-
         {
             let mut wal_writer = WalWriter::open(&wal_path).unwrap();
-
             wal_writer.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
             wal_writer
                 .append(&WalRecord::PageWrite {
@@ -405,7 +371,6 @@ mod tests {
                 })
                 .unwrap();
             wal_writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
-
             wal_writer.append(&WalRecord::Begin { tx_id: 2 }).unwrap();
             wal_writer
                 .append(&WalRecord::PageWrite {
@@ -417,7 +382,6 @@ mod tests {
             wal_writer
                 .append(&WalRecord::Rollback { tx_id: 2 })
                 .unwrap();
-
             wal_writer.append(&WalRecord::Begin { tx_id: 3 }).unwrap();
             wal_writer
                 .append(&WalRecord::PageWrite {
@@ -430,14 +394,11 @@ mod tests {
 
             wal_writer.sync().unwrap();
         }
-
         let checkpointer = Checkpointer::new(CheckpointMode::Full);
         let result = checkpointer.checkpoint(&pager, &wal_path).unwrap();
-
         assert_eq!(result.transactions_processed, 2);
         assert_eq!(result.max_transaction_id, 3);
         assert_eq!(result.pages_checkpointed, 2);
-
         let read_page1 = pager.read_page(page1_id).unwrap();
         assert_eq!(read_page1.as_bytes()[HEADER_SIZE], 0x11);
 
@@ -453,16 +414,13 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let db_path = dir.join("test.db");
         let wal_path = temp_wal_path(&dir, "full-page-images");
-
         let pager = Pager::open_default(&db_path).unwrap();
-
         {
             let mut wal_writer = WalWriter::open(&wal_path).unwrap();
             wal_writer.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
             wal_writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
             wal_writer.sync().unwrap();
         }
-
         let checkpointer = Checkpointer::new(CheckpointMode::Truncate);
         let result = checkpointer.checkpoint(&pager, &wal_path).unwrap();
 

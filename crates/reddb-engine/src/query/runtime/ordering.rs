@@ -172,7 +172,6 @@ pub fn try_sort_records_by_order_by_with_host<H: FallibleOrderingHost>(
         }
         return Ok(());
     }
-
     let n = records.len();
     let k = order_by.len();
     let mut keys_flat: Vec<SortKey> = Vec::with_capacity(n * k);
@@ -187,7 +186,6 @@ pub fn try_sort_records_by_order_by_with_host<H: FallibleOrderingHost>(
         }
     }
     let mut idxs: Vec<usize> = (0..n).collect();
-
     let cmp_keys = |a: usize, b: usize| -> Ordering {
         let la = a * k;
         let lb = b * k;
@@ -352,7 +350,6 @@ pub fn try_top_k_records_by_order_by_with_host<H: FallibleOrderingHost>(
         try_sort_records_by_order_by_with_host(host, records, order_by, table_name, table_alias)?;
         return Ok(());
     }
-
     let kc = order_by.len();
     let mut keys_flat: Vec<SortKey> = Vec::with_capacity(n * kc);
     for rec in records.iter() {
@@ -365,7 +362,6 @@ pub fn try_top_k_records_by_order_by_with_host<H: FallibleOrderingHost>(
             keys_flat.push(SortKey::new(v));
         }
     }
-
     let row_cmp = |a: usize, b: usize| -> Ordering {
         let la = a * kc;
         let lb = b * kc;

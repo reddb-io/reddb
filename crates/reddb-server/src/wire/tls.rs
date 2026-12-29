@@ -45,7 +45,6 @@ fn self_sign_dev_cert(
             rcgen::DnValue::Utf8String(org.to_string()),
         );
     }
-
     params
         .subject_alt_names
         .push(rcgen::SanType::DnsName(hostname.try_into()?));

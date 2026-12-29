@@ -1219,7 +1219,6 @@ impl Range {
             }
             exact_columns += 1;
         }
-
         let trailing_range = columns.get(exact_columns).and_then(|range_column| {
             leaves
                 .iter()
@@ -1247,7 +1246,6 @@ impl Range {
             range.may_lack = may_lack;
             return Some(range);
         }
-
         may_lack.extend(exact_columns..columns.len());
         (exact_columns > 0).then(|| Self {
             lower: Included(prefix.clone()),
@@ -1385,7 +1383,6 @@ impl SkipRange {
             return None;
         }
         let leaves = conjuncts(filter)?;
-
         let mut fixed_prefix = Vec::new();
         let mut prefix_families = Vec::new();
         let mut fixed_cols = 0usize;
@@ -1411,11 +1408,9 @@ impl SkipRange {
             fixed_prefix.extend_from_slice(&key);
             fixed_cols += 1;
         }
-
         if fixed_cols + 1 >= columns.len() {
             return None;
         }
-
         let skip_col_name = &columns[fixed_cols];
         let skip_col_range = leaves
             .iter()
@@ -1430,7 +1425,6 @@ impl SkipRange {
         } else {
             None
         };
-
         let mut chosen_seek: Option<(usize, Vec<Range>, bool)> = None;
         for (col_idx, seek_col_name) in columns.iter().enumerate().skip(fixed_cols + 1) {
             if let Some((key, require_family)) = leaves
@@ -1464,7 +1458,6 @@ impl SkipRange {
             !(*position == fixed_cols && skip_col_has_value
                 || *position == seek_col && seek_require_family)
         }));
-
         let outer_segments = if let Some(sr) = skip_col_range {
             let fam = sr.families[0].family;
             prefix_families.push(ScopedFamily {
@@ -1770,7 +1763,6 @@ impl RuntimeBtreeIndex {
             None,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     fn lookup_with_rows(
         &self,
@@ -1826,7 +1818,6 @@ impl RuntimeBtreeIndex {
             }
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     fn distinct_walk(
         &self,
@@ -1963,7 +1954,6 @@ impl RuntimeBtreeIndex {
         walk.found.set(Some((groups, exhausted)));
         Ok(Some(()))
     }
-
     #[allow(clippy::too_many_arguments)]
     fn unfenced_range(
         &self,
@@ -2144,7 +2134,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(Unfenced::Done(Some(ids)))
     }
-
     #[allow(clippy::too_many_arguments)]
     fn lookup_with_limit(
         &self,
@@ -3955,7 +3944,6 @@ impl IndexStore {
             record_covering_btree_skip(CoveringBtreeSkipReason::NoIndex);
             return Ok(None);
         }
-
         let chosen: Option<(Arc<RuntimeBtreeIndex>, Vec<usize>)> = {
             let guard = self.paged_btrees.read();
             let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, Vec<usize>)> = guard
@@ -4010,7 +3998,6 @@ impl IndexStore {
             .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
             .unwrap_or(0);
         let limit = req.limit.map(|v| usize::try_from(v).unwrap_or(usize::MAX));
-
         if req.elastic_enabled && (!req.ascending || limit.is_none()) {
             record_covering_btree_skip(CoveringBtreeSkipReason::CostGate);
             return Ok(None);
@@ -4029,7 +4016,6 @@ impl IndexStore {
         } else {
             COVERING_OVERLAY_MAX_TOUCHED_TIGHT
         };
-
         if runtime.inner.transaction_state.has_active_transactions()
             || self.indexed_mutation_active_for(req.table)
         {
@@ -4094,7 +4080,6 @@ impl IndexStore {
             record_covering_btree_skip(CoveringBtreeSkipReason::GenerationRace);
             return Ok(None);
         }
-
         let read_limit = usize::try_from(runtime.memory_budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
             .clamp(1, 16 * 1024 * 1024);
@@ -4112,7 +4097,6 @@ impl IndexStore {
             record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
             return Ok(None);
         }
-
         if !delta_overlay.touched.is_empty() {
             let mut drop_from_postings: Vec<(EntityId, Vec<u8>)> = Vec::new();
             let mut current = [0; SECONDARY_KEY_BYTES_MAX];
@@ -4180,7 +4164,6 @@ impl IndexStore {
             record_covering_btree_hit(0);
             return Ok(Some(Vec::new()));
         }
-
         let mut first_non_null_tag: Option<u8> = None;
         for_each_merged_posting(
             &index,
@@ -4639,7 +4622,6 @@ impl IndexStore {
         record_covering_btree_hit(postings_visited);
         Ok(Some(results))
     }
-
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn prepare_subtree_summary_provider(
         &self,
@@ -4700,7 +4682,6 @@ impl IndexStore {
         if provider.generation.load(Ordering::Acquire) != gen0 {
             return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
         }
-
         let read_limit = usize::try_from(runtime.memory_budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
             .clamp(1, 16 * 1024 * 1024);
@@ -4893,7 +4874,6 @@ impl IndexStore {
         if !self.has_paged_btrees.load(Ordering::Acquire) {
             return record_err(SubtreeFallbackReason::IncompleteCoverage);
         }
-
         let chosen: Option<(Arc<RuntimeBtreeIndex>, usize)> = {
             let guard = self.paged_btrees.read();
             let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, usize)> = guard
@@ -5024,7 +5004,6 @@ impl IndexStore {
         if !self.has_paged_btrees.load(Ordering::Acquire) {
             return record_err(SubtreeFallbackReason::IncompleteCoverage);
         }
-
         let chosen: Option<(Arc<RuntimeBtreeIndex>, usize)> = {
             let guard = self.paged_btrees.read();
             let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, usize)> = guard
@@ -6131,7 +6110,6 @@ mod tests {
         verify(&runtime, "before the checkpoint");
         runtime.flush().expect("checkpoint");
         verify(&runtime, "after the checkpoint");
-
         runtime
             .execute_query("INSERT INTO numbers (id, v) VALUES (3000, 14)")
             .expect("row in memory");
@@ -6189,7 +6167,6 @@ mod tests {
         rolled_back(&runtime, 2001, 32);
         runtime.flush().expect("checkpoint with the extra row");
         clean_up(&runtime, 30, "entry on disk");
-
         runtime
             .execute_query("INSERT INTO numbers (id, v) VALUES (3000, 32)")
             .expect("same value");
@@ -6274,7 +6251,6 @@ mod tests {
             sorted_ids(&runtime, &format!("{range} AND id >= 290")),
             (290..300).collect::<Vec<_>>()
         );
-
         let accounting = runtime.memory_accounting();
         let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
         let _pressure = runtime
@@ -6440,7 +6416,6 @@ mod tests {
         );
         drop(batch);
         assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
-
         let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
         let pressure = runtime
             .try_reserve_query_buffer((available - 640 * 1024) as usize)
@@ -6762,7 +6737,6 @@ mod tests {
         let one = "SELECT id FROM ordered_rows WHERE label = 'key-05' ORDER BY id";
         assert_eq!(ids(&runtime, bulk), (100..400).collect::<Vec<_>>());
         assert_eq!(ids(&runtime, one), vec![5]);
-
         let label = |value: &str| Filter::Compare {
             field: FieldRef::column("ordered_rows", "label"),
             op: reddb_rql::ast::CompareOp::Eq,
@@ -6777,7 +6751,6 @@ mod tests {
         };
         assert_eq!(lookup("key-05"), Some(1));
         assert_eq!(lookup("bulk"), None);
-
         let store = runtime.db().store();
         let publication = store.vault_publication_lock.lock();
         let (done, result) = std::sync::mpsc::channel();
@@ -6895,7 +6868,6 @@ mod tests {
         runtime.flush().expect("checkpoint");
         drop(runtime);
         let runtime = open(&options);
-
         runtime
             .execute_query("UPDATE ordered_rows SET payload = 'third' WHERE id = 1")
             .expect("update after restart");
@@ -6944,7 +6916,6 @@ mod tests {
                 .expect("walk");
             });
             started.recv().expect("walk in flight");
-
             let began = Instant::now();
             let removed = store
                 .delete_batch_between_walks("ordered_rows", &[victim])
@@ -7771,7 +7742,6 @@ mod tests {
         assert!(day.contains(&key("2026-11-20")));
         assert!(!day.contains(&key("2026-11-19")));
         assert!(!day.contains(&key("2026-11-21")));
-
         let nothing = Range::for_index(
             &columns,
             &within(
@@ -8169,7 +8139,6 @@ mod tests {
             "CREATE INDEX idx_paged_rc ON events_paged (region, created_at) USING BTREE",
         )
         .expect("composite index");
-
         let mut expected_100 = Vec::new();
         let mut expected_between = Vec::new();
         let mut expected_lt_2 = Vec::new();
@@ -8221,7 +8190,6 @@ mod tests {
 
         let runtime = open(&options);
         deny_scan_table(&runtime, "events_paged");
-
         let _ = super::take_last_paged_skip_scan_stats();
         assert_eq!(
             ids(
@@ -8234,7 +8202,6 @@ mod tests {
         assert_eq!(stats.prefix_jumps, 9);
         assert_eq!(stats.matched_ids, 9);
         assert!(stats.keys_visited < 40, "got {}", stats.keys_visited);
-
         assert_eq!(
             ids(
                 &runtime,
@@ -8244,7 +8211,6 @@ mod tests {
         );
         let stats = super::take_last_paged_skip_scan_stats().expect("paged between stats");
         assert_eq!(stats.prefix_jumps, 9);
-
         assert_eq!(
             ids(
                 &runtime,
@@ -8252,7 +8218,6 @@ mod tests {
             ),
             expected_lt_2
         );
-
         assert_eq!(
             ids(
                 &runtime,
@@ -8262,7 +8227,6 @@ mod tests {
         );
         let stats = super::take_last_paged_skip_scan_stats().expect("paged leading range stats");
         assert_eq!(stats.prefix_jumps, 3);
-
         assert_eq!(
             ids(
                 &runtime,
@@ -8272,7 +8236,6 @@ mod tests {
         );
         let stats = super::take_last_paged_skip_scan_stats().expect("paged leading IN stats");
         assert_eq!(stats.prefix_jumps, 2);
-
         let explain = runtime
             .explain_query("SELECT * FROM events_paged WHERE created_at = 100")
             .expect("explain paged skip");
@@ -8290,7 +8253,6 @@ mod tests {
             skip_node.details.get("seek_column").map(String::as_str),
             Some("created_at")
         );
-
         drop(runtime);
         let runtime = open(&options);
         runtime
@@ -8325,7 +8287,6 @@ mod tests {
         );
         assert_eq!(stats.matched_ids, expected_100.len());
         assert!(stats.keys_visited < 50, "got {}", stats.keys_visited);
-
         runtime.execute_query("BEGIN").expect("begin");
         runtime
             .execute_query(
@@ -8371,7 +8332,6 @@ mod tests {
             "CREATE INDEX idx_paged_tet ON metrics_paged (tenant, env, ts) USING BTREE",
         )
         .expect("3col index");
-
         let mut expected_eq = Vec::new();
         let mut expected_rng = Vec::new();
         for t in 0..2i64 {
@@ -8404,7 +8364,6 @@ mod tests {
 
         let runtime = open(&options);
         deny_scan_table(&runtime, "metrics_paged");
-
         let _ = super::take_last_paged_skip_scan_stats();
         assert_eq!(
             ids(
@@ -8580,7 +8539,6 @@ mod tests {
             "CREATE INDEX ix_ov_ta ON overflow_orders (tenant_id, amount) USING BTREE",
         )
         .expect("create overflow idx");
-
         let mut id = 1i64;
         for g in -100..100i64 {
             for r in 0..10i64 {
@@ -8680,20 +8638,17 @@ mod tests {
                 assert_eq!(postings, 0, "LIMIT 0 must visit 0 postings");
             }
         }
-
         let (empty_hits, empty_postings, _) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM empty_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
         );
         assert_eq!(empty_hits, 1);
         assert_eq!(empty_postings, 0);
-
         let (ov_hits, _, _) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS avg_v FROM overflow_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
         );
         assert_eq!(ov_hits, 1);
-
         let btree_count_before = runtime.index_store_ref().paged_btrees.read().len();
         let (unidx_hits, _, unidx_skip) = b71b_assert_oracle_parity(
             &runtime,
@@ -8706,7 +8661,6 @@ mod tests {
             btree_count_before,
             "B-71b must never create automatic indexes"
         );
-
         deny_scan_table(&runtime, "orders");
         runtime.invalidate_result_cache();
         super::reset_test_covering_btree_agg_trace();
@@ -8719,7 +8673,6 @@ mod tests {
         let (ns_hits, ns_postings, _) = super::test_covering_btree_agg_trace();
         assert_eq!(ns_hits, 1);
         assert!(ns_postings <= 120, "ns_postings={ns_postings}");
-
         {
             let store = runtime.db().store();
             let manager = store.get_collection("orders").expect("orders");
@@ -8810,7 +8763,6 @@ mod tests {
                 "live dirty overlay merge must hit covering BTREE with exact parity for `{sql}` (skip={skip:?})"
             );
         }
-
         runtime.checkpoint().expect("checkpoint after dirty");
         drop(runtime);
         let reopened = open(&options);
@@ -8857,7 +8809,6 @@ mod tests {
         let sql = "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM sparse_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5";
         let (hits_clean, _, _) = b71b_assert_oracle_parity(&runtime, sql);
         assert_eq!(hits_clean, 1);
-
         runtime
             .execute_query("INSERT INTO sparse_orders (id, tenant_id) VALUES (9999, 1)")
             .expect("insert missing-field row");
@@ -8944,7 +8895,6 @@ mod tests {
             .expect("ttl query");
         assert_eq!(ttl_res.result.records.len(), 5);
         assert_eq!(super::test_covering_btree_agg_trace().0, 0);
-
         {
             struct AuthResetGuard;
             impl Drop for AuthResetGuard {
@@ -8967,7 +8917,6 @@ mod tests {
         }
 
         let plain_sql = "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM plain_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5";
-
         runtime
             .execute_query("BEGIN ISOLATION LEVEL SERIALIZABLE")
             .expect("begin ssi");
@@ -8975,7 +8924,6 @@ mod tests {
         assert_eq!(ssi_hits, 0);
         assert_eq!(ssi_skip, Some(super::CoveringBtreeSkipReason::SafetyGate));
         runtime.execute_query("ROLLBACK").expect("rollback ssi");
-
         runtime.execute_query("BEGIN").expect("begin rw");
         runtime
             .execute_query(
@@ -8991,7 +8939,6 @@ mod tests {
             Some(&Value::Integer(-50))
         );
         runtime.execute_query("ROLLBACK").expect("rollback rw");
-
         let before_disabled = super::covering_btree_agg_stats().skip_disabled;
         runtime.invalidate_result_cache();
         super::set_test_disable_covering_btree_agg(true);
@@ -9004,7 +8951,6 @@ mod tests {
         super::set_test_disable_covering_btree_agg(false);
         let (restored_hits, _, _) = b71b_assert_oracle_parity(&runtime, plain_sql);
         assert_eq!(restored_hits, 1);
-
         runtime
             .index_store_ref()
             .mark_collection_non_queryable("plain_orders");
@@ -9073,14 +9019,12 @@ mod tests {
                 .is_enabled(),
             "4 GiB fixture must have elastic slab pool enabled"
         );
-
         let (u_hits, u_postings, u_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
         );
         assert_eq!(u_hits, 1, "uniform prefix must hit (skip={u_skip:?})");
         assert!(u_postings <= 150, "u_postings={u_postings}");
-
         for sql in [
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id ASC",
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id DESC LIMIT 5",
@@ -9090,21 +9034,18 @@ mod tests {
             assert_eq!(postings, 0);
             assert_eq!(skip, Some(super::CoveringBtreeSkipReason::CostGate));
         }
-
         let (lc_hits, _, lc_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM low_card_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
         );
         assert_eq!(lc_hits, 0, "low-cardinality table must bail via CostGate");
         assert_eq!(lc_skip, Some(super::CoveringBtreeSkipReason::CostGate));
-
         let (sf_hits, _, sf_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM skew_first_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
         );
         assert_eq!(sf_hits, 0, "90%-hot first key must bail via CostGate");
         assert_eq!(sf_skip, Some(super::CoveringBtreeSkipReason::CostGate));
-
         let (sl_hits, sl_postings, sl_skip) = b71b_assert_oracle_parity(
             &runtime,
             "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM skew_last_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
@@ -9114,7 +9055,6 @@ mod tests {
             "90%-hot last key prefix must hit covering BTREE (skip={sl_skip:?})"
         );
         assert!(sl_postings <= 50, "sl_postings={sl_postings}");
-
         for start in (0..1_100i64).step_by(100) {
             let vals: Vec<String> = (start..start + 100)
                 .map(|j| format!("({},{},{})", 10_000 + j, j % 240, j))
@@ -9259,7 +9199,6 @@ mod tests {
             )
             .expect("profile");
         let runtime = open(&options);
-
         runtime
             .execute_query("CREATE TABLE b74a_metrics (id INTEGER, bucket INTEGER, amount INTEGER)")
             .expect("create table");
@@ -9268,7 +9207,6 @@ mod tests {
                 "CREATE INDEX idx_b74a_bucket_amount ON b74a_metrics (bucket, amount) USING BTREE",
             )
             .expect("create index");
-
         let mut id = 1i64;
         for bucket_start in (0..150i64).step_by(5) {
             let mut vals = Vec::with_capacity(150);
@@ -9295,7 +9233,6 @@ mod tests {
             !runtime.paged_btree_has_subtree_summary("b74a_metrics", "idx_b74a_bucket_amount"),
             "adjunct subtree summary must be strictly opt-in (None by default)"
         );
-
         let wide_default = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9316,7 +9253,6 @@ mod tests {
             wide_default.telemetry
         );
         assert!(runtime.paged_btree_has_subtree_summary("b74a_metrics", "idx_b74a_bucket_amount"));
-
         let small = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9331,7 +9267,6 @@ mod tests {
             Some(super::subtree_summary::SubtreeFallbackReason::SmallGroup)
         );
         assert_eq!(small.telemetry.leaves_skipped, 0);
-
         let wide_64 = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9343,7 +9278,6 @@ mod tests {
         assert!(wide_64.telemetry.used_summary);
         assert!(wide_64.telemetry.leaves_skipped >= 40);
         assert!(wide_64.telemetry.leaves_visited <= 2);
-
         let full = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9355,7 +9289,6 @@ mod tests {
         assert!(full.telemetry.used_summary);
         assert_eq!(full.telemetry.leaves_visited, 0);
         assert_eq!(full.telemetry.leaves_skipped, full.telemetry.leaves_total);
-
         let empty = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_metrics",
@@ -9366,7 +9299,6 @@ mod tests {
         );
         assert_eq!(empty.summary.count, 0);
         assert_eq!(empty.summary.non_null_count, 0);
-
         let json = runtime
             .paged_btree_subtree_range_agg_json(
                 "b74a_metrics",
@@ -9398,14 +9330,12 @@ mod tests {
             )
             .expect("profile");
         let runtime = open(&options);
-
         runtime
             .execute_query("CREATE TABLE b74a_rw (id INTEGER, bucket INTEGER, amount INTEGER)")
             .expect("create table");
         runtime
             .execute_query("CREATE INDEX idx_b74a_rw ON b74a_rw (bucket, amount) USING BTREE")
             .expect("create index");
-
         let mut id = 1i64;
         for chunk in (1..=120i64).step_by(10) {
             let mut vals = Vec::with_capacity(100);
@@ -9430,7 +9360,6 @@ mod tests {
                 .expect("insert");
         }
         runtime.flush().expect("checkpoint");
-
         let base = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_rw",
@@ -9442,7 +9371,6 @@ mod tests {
         assert!(base.telemetry.used_summary);
         assert!(base.telemetry.leaves_skipped >= 10);
         assert_eq!(base.telemetry.repaired_rows, 0);
-
         runtime
             .execute_query(
                 "INSERT INTO b74a_rw (id, bucket, amount) VALUES \
@@ -9459,11 +9387,9 @@ mod tests {
         );
         assert!(after_ins.telemetry.used_summary);
         assert_eq!(after_ins.telemetry.repaired_rows, 4);
-
         let full_after_ins =
             b74a_assert_summary_matches_oracle(&runtime, "b74a_rw", "idx_b74a_rw", None, None, 64);
         assert_eq!(full_after_ins.telemetry.repaired_rows, 0);
-
         runtime
             .execute_query("UPDATE b74a_rw SET amount = 12345 WHERE bucket = 50 AND amount = 500")
             .expect("update same span");
@@ -9485,7 +9411,6 @@ mod tests {
         );
         assert!(after_upd.telemetry.used_summary);
         assert!(after_upd.telemetry.repaired_rows >= 3);
-
         runtime
             .execute_query("DELETE FROM b74a_rw WHERE bucket = 60 AND amount = -99999")
             .expect("delete min");
@@ -9507,7 +9432,6 @@ mod tests {
             "deleting interior MIN/MAX must trigger targeted leaf extreme repair: {:?}",
             after_del_extremes.telemetry
         );
-
         runtime.execute_query("BEGIN").expect("begin");
         runtime
             .execute_query("INSERT INTO b74a_rw (id, bucket, amount) VALUES (9001, 55, 555555)")
@@ -9526,7 +9450,6 @@ mod tests {
             after_del_extremes.summary.count
         );
         assert_eq!(after_rollback.summary.sum, after_del_extremes.summary.sum);
-
         runtime
             .execute_query("CREATE TABLE b74a_flt (id INTEGER, bucket INTEGER, amount FLOAT)")
             .expect("create float table");
@@ -9594,14 +9517,12 @@ mod tests {
             )
             .expect("profile");
         let runtime = open(&options);
-
         runtime
             .execute_query("CREATE TABLE b74a_def (id INTEGER, bucket INTEGER, amount INTEGER)")
             .expect("create table");
         runtime
             .execute_query("CREATE INDEX idx_b74a_def ON b74a_def (bucket, amount) USING BTREE")
             .expect("create index");
-
         let mut id = 1i64;
         for chunk in (0..60i64).step_by(10) {
             let mut vals = Vec::with_capacity(100);
@@ -9620,7 +9541,6 @@ mod tests {
                 .expect("insert");
         }
         runtime.flush().expect("checkpoint");
-
         let provider = runtime
             .index_store_ref()
             .paged_btrees
@@ -9647,13 +9567,11 @@ mod tests {
             })
             .expect("scan base");
         assert_eq!(all_base.len(), 600);
-
         let (victim_key, victim_id, victim_amount) = all_base[300].clone();
         let (second_victim_key, second_victim_id, second_victim_amount) = all_base[350].clone();
         let mut overlay = super::OverlayBtree::default();
         overlay.remove_with_prior(victim_id, BasePriorKey::Known(victim_key.clone()));
         let cut = overlay.revision;
-
         let new_eid = EntityId::new(999_999);
         let new_key = provider
             .projection
@@ -9684,7 +9602,6 @@ mod tests {
             overlay.base_prior_keys.get(&victim_id),
             Some(&BasePriorKey::Known(victim_key))
         );
-
         let touched_seed: std::collections::HashMap<EntityId, Option<Vec<u8>>> = overlay
             .touched
             .iter()
@@ -9719,7 +9636,6 @@ mod tests {
             res.summary.sum,
             super::subtree_summary::NumericSum::Int(expected_sum)
         );
-
         overlay.remove_with_prior(second_victim_id, BasePriorKey::Known(second_victim_key));
         let ids = overlay
             .delta_ring
@@ -9764,7 +9680,6 @@ mod tests {
             OverlayDeltaRing, SubtreeFallbackReason, SubtreeSummaryConfig,
             OVERLAY_DELTA_RING_CAPACITY,
         };
-
         let mut ring = OverlayDeltaRing::default();
         for rev in 1..=(OVERLAY_DELTA_RING_CAPACITY as u64) {
             ring.record(rev, EntityId::new(rev % 37));
@@ -9778,7 +9693,6 @@ mod tests {
             ring.coalesced_ids_since(0).is_none(),
             "1,025th revision must fail closed with None"
         );
-
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("b74a_lifecycle.rdb");
         let options = RedDBOptions::persistent(&db_path)
@@ -9788,14 +9702,12 @@ mod tests {
             )
             .expect("profile");
         let runtime = open(&options);
-
         runtime
             .execute_query("CREATE TABLE b74a_life (id INTEGER, bucket INTEGER, amount INTEGER)")
             .expect("create table");
         runtime
             .execute_query("CREATE INDEX idx_b74a_life ON b74a_life (bucket, amount) USING BTREE")
             .expect("create index");
-
         let mut id = 1i64;
         for chunk in (0..60i64).step_by(10) {
             let mut vals = Vec::with_capacity(100);
@@ -9813,7 +9725,6 @@ mod tests {
                 .expect("insert");
         }
         runtime.flush().expect("checkpoint 1");
-
         let r0 = b74a_assert_summary_matches_oracle(
             &runtime,
             "b74a_life",
@@ -9824,7 +9735,6 @@ mod tests {
         );
         assert!(r0.telemetry.used_summary);
         assert!(runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
-
         for step in 0..1_025i64 {
             runtime
                 .execute_query(&format!(
@@ -9864,14 +9774,12 @@ mod tests {
             !runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"),
             "ring overflow must evict stale summary"
         );
-
         let churn_err = runtime
             .index_store_ref()
             .paged_btree_subtree_range_agg(&runtime, &req, &cancel)
             .expect("call")
             .expect_err("must fail closed on churn gate");
         assert_eq!(churn_err, SubtreeFallbackReason::ChurnGate);
-
         let mut high_churn_req = req;
         high_churn_req.config.max_overlay_churn = 4_096;
         let rebuilt = runtime
@@ -9900,14 +9808,12 @@ mod tests {
             o_max
         );
         assert!(runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
-
         runtime.flush().expect("checkpoint 2");
         assert!(
             !runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"),
             "checkpoint generation bump must invalidate cached subtree summary"
         );
         drop(runtime);
-
         let bytes_before = std::fs::read(&db_path).expect("read rdb before");
 
         let runtime2 = open(&options);
@@ -9927,7 +9833,6 @@ mod tests {
         assert!(after_reopen.telemetry.leaves_skipped >= 4);
         assert!(runtime2.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
         drop(runtime2);
-
         let bytes_after = std::fs::read(&db_path).expect("read rdb after");
         assert_eq!(
             bytes_before, bytes_after,
@@ -9945,14 +9850,12 @@ mod tests {
             )
             .expect("profile");
         let runtime = open(&options);
-
         runtime
             .execute_query("CREATE TABLE b74a_dup (id INTEGER, bucket INTEGER, amount INTEGER)")
             .expect("create table");
         runtime
             .execute_query("CREATE INDEX idx_b74a_dup ON b74a_dup (bucket, amount) USING BTREE")
             .expect("create index");
-
         let mut id = 1i64;
         for group in (0..40i64).step_by(4) {
             let mut vals = Vec::with_capacity(100);
@@ -9985,7 +9888,6 @@ mod tests {
                 "range {lo}..={hi} should use summary"
             );
         }
-
         runtime
             .execute_query("DELETE FROM b74a_dup WHERE id IN (51, 52, 126, 251, 501)")
             .expect("delete dups");
@@ -10029,7 +9931,6 @@ mod tests {
         runtime
             .execute_query("CREATE INDEX idx_b74c_dup ON b74c_dup (bucket, amount) USING BTREE")
             .expect("create index");
-
         let mut id = 1i64;
         for bucket in [1i64, 2, 3] {
             let mut vals = Vec::with_capacity(260);
@@ -10080,7 +9981,6 @@ mod tests {
             })
             .expect("walk base");
         assert_eq!(all_base.len(), 780);
-
         let (v1_key, v1_id, _, v1_amt) = all_base[50].clone();
         let (v2_key, v2_id, _, v2_amt) = all_base[380].clone();
         let mut overlay = super::OverlayBtree::default();

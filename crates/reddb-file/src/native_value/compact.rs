@@ -64,7 +64,6 @@ impl StorageValueWriter {
             ..Self::default()
         }
     }
-
     #[inline]
     pub fn reset(&mut self) {
         self.inline_names_len = 0;
@@ -74,7 +73,6 @@ impl StorageValueWriter {
             other.clear();
         }
     }
-
     #[inline]
     pub fn names(&self) -> &[u8] {
         if self.heap_names.is_empty() {
@@ -424,7 +422,6 @@ mod tests {
             .value()
             .expect("decode inline rowref");
         assert_eq!(decoded, Value::RowRef("items".into(), 42));
-
         let mut wide = StorageValueWriter::default();
         let mut wide_offsets = Vec::new();
         for i in 0..24 {

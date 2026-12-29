@@ -32,14 +32,12 @@ fn message_id_of(result: &reddb::runtime::RuntimeQueryResult) -> String {
 fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
     let _global_sink_owner = rt("queue-lifecycle-global-sink");
     let rt = rt("queue-lifecycle-audit");
-
     exec(
         &rt,
         "CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 2",
     );
     exec(&rt, "QUEUE GROUP CREATE tasks workers");
     exec(&rt, "QUEUE PUSH tasks 'job-dlq'");
-
     let first = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
@@ -63,7 +61,6 @@ fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
             .any(|line| line.starts_with("queue_pending_gauge{queue=\"tasks\",group=\"workers\"}")),
         "expected pending gauge to clear after NACK 1. body:\n{after_nack1}"
     );
-
     let _ = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
@@ -78,7 +75,6 @@ fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
         &rt,
         &format!("QUEUE NACK tasks GROUP workers '{}'", message_id),
     );
-
     let audit_path = rt.audit_log().path().to_path_buf();
     assert!(
         rt.audit_log().wait_idle(Duration::from_secs(2)),
@@ -109,10 +105,8 @@ fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
         promotion_line.contains("\"dlq\":\"failed_tasks\""),
         "audit line missing dlq field: {promotion_line}"
     );
-
     let (status, body) = get(rt.clone_runtime(), "/metrics");
     assert_eq!(status, 200, "metrics endpoint should return 200");
-
     assert!(
         body.contains("queue_delivered_total{queue=\"tasks\",group=\"workers\",mode=\"work\"} 2"),
         "missing delivered counter line. body:\n{body}"
@@ -169,7 +163,6 @@ fn pending_gauge_tracks_read_cold_reopen_and_ack_end_to_end() {
             rt.checkpoint().expect("checkpoint");
             id
         };
-
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(db_file.path()))
         .expect("reopen persistent runtime");
     let (status, after_reopen) = get(reopened.clone(), "/metrics");

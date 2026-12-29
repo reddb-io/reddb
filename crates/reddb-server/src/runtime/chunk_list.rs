@@ -166,7 +166,6 @@ mod tests {
         add(0);
         runtime.checkpoint().expect("checkpoint");
         add(3);
-
         let crashed = directory.path().join("crashed");
         copy(&live, &crashed);
         drop(runtime);
@@ -244,7 +243,6 @@ mod tests {
             assert!(!complete(&runtime, "t"));
             let sql = "SELECT v FROM t WHERE ts < 6000000000000000";
             assert_eq!(found(&runtime, sql), 1, "{time}");
-
             runtime.list_all_chunks("t", || false).expect("list");
             assert!(!complete(&runtime, "t"));
         }

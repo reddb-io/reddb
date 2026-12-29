@@ -199,7 +199,6 @@ async fn limits() {
     tokio::spawn(async move {
         let _ = start_redwire_listener_on(redwire, served).await;
     });
-
     let mut grpc = RedDbClient::connect(format!("http://{grpc_address}"))
         .await
         .expect("connect");
@@ -217,7 +216,6 @@ async fn limits() {
     assert!(answer.starts_with("HTTP/1.1 429"), "{answer}");
     grpc.health(Request::new(Empty {})).await.expect("a probe");
     over_grpc(&mut grpc, &bob).await.expect("another caller");
-
     let mut postgres = Postgres::login(postgres_address, "alice").await;
     let mut redwire = RedWire::login(redwire_address, &alice).await;
     postgres.query("BEGIN").await.expect("the first request");

@@ -37,22 +37,18 @@ impl PaddedAtomicU64 {
     const fn new(value: u64) -> Self {
         Self(AtomicU64::new(value))
     }
-
     #[inline]
     fn load(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
-
     #[inline]
     fn store(&self, value: u64) {
         self.0.store(value, Ordering::Relaxed);
     }
-
     #[inline]
     fn fetch_add(&self, delta: u64) -> u64 {
         self.0.fetch_add(delta, Ordering::Relaxed)
     }
-
     #[inline]
     fn saturating_sub(&self, delta: u64) -> u64 {
         let mut current = self.0.load(Ordering::Relaxed);
@@ -136,12 +132,10 @@ impl WriteGovernor {
             bytes_recorded_total: PaddedAtomicU64::new(0),
         }
     }
-
     #[inline]
     pub fn set_disabled(&self, disabled: bool) {
         self.disabled.store(disabled, Ordering::Relaxed);
     }
-
     #[inline]
     pub fn is_enabled(&self) -> bool {
         !self.disabled.load(Ordering::Relaxed) && self.ceiling_bytes.load() > 0
@@ -152,17 +146,14 @@ impl WriteGovernor {
         self.ceiling_bytes.store(ceiling_bytes);
         self.kick_window_bytes.store(clamped_kick);
     }
-
     #[inline]
     pub fn ceiling_bytes(&self) -> u64 {
         self.ceiling_bytes.load()
     }
-
     #[inline]
     pub fn kick_window_bytes(&self) -> u64 {
         self.kick_window_bytes.load()
     }
-
     #[inline]
     pub fn record_explicit_sync(&self, synced_bytes: u64) {
         if synced_bytes > 0 {
@@ -307,12 +298,10 @@ mod tests {
         let gov = WriteGovernor::with_limits(32 * 1024, 8 * 1024);
         assert_eq!(gov.ceiling_bytes(), 32 * 1024);
         assert_eq!(gov.kick_window_bytes(), 8 * 1024);
-
         assert_eq!(
             gov.record_file_write(tmp.as_file(), 0, 4 * 1024),
             WriteGovernorAction::None
         );
-
         let act = gov.record_file_write(tmp.as_file(), 4 * 1024, 4 * 1024);
         assert_eq!(
             act,
@@ -325,10 +314,8 @@ mod tests {
         assert_eq!(snap.writeback_kicks_total, 1);
         assert_eq!(snap.bytes_kicked_total, 8 * 1024);
         assert_eq!(snap.dirty_bytes_outstanding, 8 * 1024);
-
         gov.record_explicit_sync(4 * 1024);
         assert_eq!(gov.snapshot().dirty_bytes_outstanding, 4 * 1024);
-
         let bp = gov.record_file_write(tmp.as_file(), 8 * 1024, 28 * 1024);
         assert_eq!(
             bp,
@@ -347,15 +334,12 @@ mod tests {
         let gov = WriteGovernor::for_memory_budget(512 * MIB, 4 * MIB);
         assert_eq!(gov.ceiling_bytes(), 32 * MIB);
         assert_eq!(gov.kick_window_bytes(), 4 * MIB);
-
         gov.reconfigure(64 * MIB, 32 * MIB);
         assert_eq!(gov.ceiling_bytes(), 64 * MIB);
         assert_eq!(gov.kick_window_bytes(), MAX_KICK_WINDOW_BYTES);
-
         gov.reconfigure(16 * MIB, 512 * 1024);
         assert_eq!(gov.ceiling_bytes(), 16 * MIB);
         assert_eq!(gov.kick_window_bytes(), MIN_KICK_WINDOW_BYTES);
-
         gov.reconfigure(0, 4 * MIB);
         assert_eq!(gov.ceiling_bytes(), 0);
         assert_eq!(gov.kick_window_bytes(), 0);

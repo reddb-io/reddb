@@ -366,10 +366,8 @@ mod tests {
             f.admit_handshake(6).unwrap(),
             FenceVerdict::Adopt { new_term: 6 }
         ));
-
         assert!(f.admit_handshake(5).unwrap().is_fenced());
         assert!(f.admit_record(5).unwrap().is_fenced());
-
         f.adopt(6).unwrap();
         assert!(f.admit_record(6).unwrap().is_admitted());
     }
@@ -401,13 +399,11 @@ mod tests {
             crate::utils::now_unix_nanos()
         ));
         let _ = std::fs::remove_file(&path);
-
         let store = FileTermStore::new(&path);
         assert_eq!(
             store.load().unwrap(),
             crate::replication::DEFAULT_REPLICATION_TERM
         );
-
         {
             let fence = TermFence::new(FileTermStore::new(&path));
             assert!(matches!(

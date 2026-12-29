@@ -164,7 +164,6 @@ fn sql_group_by_body_field_with_count_alias() {
         )
         .expect("GROUP BY body.field with COUNT(*) AS count should succeed");
     assert_eq!(page.result.records.len(), 3);
-
     let mut tuples: Vec<(String, u64)> = page
         .result
         .records

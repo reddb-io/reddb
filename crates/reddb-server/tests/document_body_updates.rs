@@ -348,7 +348,6 @@ fn a_patch_of_fields_stores_no_field_called_fields() {
             r#"{"id": 1, "note": "b", "extra": "new", "n": 2, "pay": {"net": 5, "gross": 7}}"#,
         );
         assert_eq!(body(&documents), expected);
-
         patch(&documents, r#"{"body": {"fields": {"a": 1}}}"#, vec![]).expect("patch");
         assert_eq!(text(&documents, "fields.a"), "1");
         patch(&documents, r#"{"fields": {"note": "c"}}"#, vec![]).expect("patch");

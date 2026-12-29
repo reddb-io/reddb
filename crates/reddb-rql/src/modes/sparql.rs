@@ -94,7 +94,6 @@ impl<'a> SparqlParser<'a> {
             limit: None,
             offset: None,
         };
-
         while self.peek_keyword("PREFIX") {
             self.consume_keyword("PREFIX")?;
             let prefix = self.parse_prefix_name()?;
@@ -102,14 +101,11 @@ impl<'a> SparqlParser<'a> {
             let iri = self.parse_iri()?;
             query.prefixes.insert(prefix, iri);
         }
-
         self.consume_keyword("SELECT")?;
-
         if self.peek_keyword("DISTINCT") {
             self.consume_keyword("DISTINCT")?;
             query.distinct = true;
         }
-
         if self.consume_if("*") {
             query.select.push("*".to_string());
         } else {
@@ -122,14 +118,11 @@ impl<'a> SparqlParser<'a> {
                 query.select.push(var);
             }
         }
-
         self.consume_keyword("WHERE")?;
         self.expect('{')?;
-
         self.parse_where_body(&mut query)?;
 
         self.expect('}')?;
-
         while !self.is_at_end() {
             self.skip_whitespace();
 
@@ -187,7 +180,6 @@ impl<'a> SparqlParser<'a> {
             if self.peek() == Some('}') {
                 break;
             }
-
             if self.peek_keyword("OPTIONAL") {
                 self.consume_keyword("OPTIONAL")?;
                 self.expect('{')?;
@@ -197,21 +189,18 @@ impl<'a> SparqlParser<'a> {
                 query.optionals.push(optional_patterns);
                 continue;
             }
-
             if self.peek_keyword("FILTER") {
                 self.consume_keyword("FILTER")?;
                 let filter = self.parse_filter()?;
                 query.filters.push(filter);
                 continue;
             }
-
             let start = self.pos;
             if let Ok(pattern) = self.parse_triple_pattern() {
                 if self.pos == start {
                     break;
                 }
                 query.where_patterns.push(pattern);
-
                 self.skip_whitespace();
                 self.consume_if(".");
             } else {
@@ -229,7 +218,6 @@ impl<'a> SparqlParser<'a> {
             if self.peek() == Some('}') {
                 break;
             }
-
             let start = self.pos;
             if let Ok(pattern) = self.parse_triple_pattern() {
                 if self.pos == start {
@@ -264,18 +252,14 @@ impl<'a> SparqlParser<'a> {
 
     fn parse_term(&mut self) -> Result<SparqlTerm, SparqlError> {
         self.skip_whitespace();
-
         if self.peek() == Some('?') || self.peek() == Some('$') {
             return Ok(SparqlTerm::Variable(self.parse_variable()?));
         }
-
         if self.peek() == Some('<') {
             return Ok(SparqlTerm::Iri(self.parse_iri()?));
         }
-
         if self.peek() == Some('"') || self.peek() == Some('\'') {
             let lit = self.parse_string()?;
-
             self.skip_whitespace();
             if self.consume_if("^^") {
                 let datatype = self.parse_term()?;
@@ -286,7 +270,6 @@ impl<'a> SparqlParser<'a> {
 
             return Ok(SparqlTerm::Literal(lit));
         }
-
         if self
             .peek()
             .map(|c| c.is_ascii_digit() || c == '-' || c == '+')
@@ -294,7 +277,6 @@ impl<'a> SparqlParser<'a> {
         {
             return Ok(SparqlTerm::Number(self.parse_number()?));
         }
-
         if self.peek_keyword("true") {
             self.consume_keyword("true")?;
             return Ok(SparqlTerm::Boolean(true));
@@ -303,7 +285,6 @@ impl<'a> SparqlParser<'a> {
             self.consume_keyword("false")?;
             return Ok(SparqlTerm::Boolean(false));
         }
-
         if self.peek() == Some('a') {
             let next = self.input.get(self.pos + 1..self.pos + 2);
             if next
@@ -319,13 +300,11 @@ impl<'a> SparqlParser<'a> {
                 return Ok(SparqlTerm::A);
             }
         }
-
         let prefix = self.parse_prefix_name()?;
         if self.consume_if(":") {
             let local = self.parse_local_name()?;
             return Ok(SparqlTerm::PrefixedName(prefix, local));
         }
-
         if prefix.is_empty() {
             return Err(self.error("Expected term"));
         }
@@ -342,13 +321,11 @@ impl<'a> SparqlParser<'a> {
 
     fn parse_filter_expr(&mut self) -> Result<SparqlFilter, SparqlError> {
         self.skip_whitespace();
-
         if self.peek() == Some('!') {
             self.pos += 1;
             let inner = self.parse_filter_expr()?;
             return Ok(SparqlFilter::Not(Box::new(inner)));
         }
-
         if self.peek_keyword("BOUND") {
             self.consume_keyword("BOUND")?;
             self.expect('(')?;
@@ -364,7 +341,6 @@ impl<'a> SparqlParser<'a> {
             self.expect(')')?;
             return Ok(SparqlFilter::IsIri(var));
         }
-
         if self.peek_keyword("isLiteral") {
             self.consume_keyword("isLiteral")?;
             self.expect('(')?;
@@ -372,7 +348,6 @@ impl<'a> SparqlParser<'a> {
             self.expect(')')?;
             return Ok(SparqlFilter::IsLiteral(var));
         }
-
         if self.peek_keyword("CONTAINS") {
             self.consume_keyword("CONTAINS")?;
             self.expect('(')?;
@@ -382,7 +357,6 @@ impl<'a> SparqlParser<'a> {
             self.expect(')')?;
             return Ok(SparqlFilter::Contains(var, pattern));
         }
-
         if self.peek_keyword("STRSTARTS") {
             self.consume_keyword("STRSTARTS")?;
             self.expect('(')?;
@@ -392,7 +366,6 @@ impl<'a> SparqlParser<'a> {
             self.expect(')')?;
             return Ok(SparqlFilter::StrStarts(var, pattern));
         }
-
         if self.peek_keyword("STRENDS") {
             self.consume_keyword("STRENDS")?;
             self.expect('(')?;
@@ -402,7 +375,6 @@ impl<'a> SparqlParser<'a> {
             self.expect(')')?;
             return Ok(SparqlFilter::StrEnds(var, pattern));
         }
-
         if self.peek_keyword("REGEX") {
             self.consume_keyword("REGEX")?;
             self.expect('(')?;
@@ -417,7 +389,6 @@ impl<'a> SparqlParser<'a> {
             self.expect(')')?;
             return Ok(SparqlFilter::Regex(var, pattern, flags));
         }
-
         if self.peek() == Some('?') || self.peek() == Some('$') {
             let var = self.parse_variable()?;
             self.skip_whitespace();
@@ -663,7 +634,6 @@ impl SparqlQuery {
         let mut filters: Vec<Filter> = Vec::new();
         let mut var_to_alias: HashMap<String, String> = HashMap::new();
         let mut alias_counter = 0;
-
         let mut get_alias = |var: &str| -> String {
             if let Some(alias) = var_to_alias.get(var) {
                 alias.clone()
@@ -679,7 +649,6 @@ impl SparqlQuery {
                 alias
             }
         };
-
         for pattern in &self.where_patterns {
             let subject_alias = match &pattern.subject {
                 SparqlTerm::Variable(v) => get_alias(v),
@@ -696,7 +665,6 @@ impl SparqlQuery {
                     .map(|s| s.to_string()),
                 _ => None,
             };
-
             let edge_label = predicate_label.as_ref().map(|l| {
                 let lower = l.to_lowercase();
                 match lower.as_str() {
@@ -741,13 +709,11 @@ impl SparqlQuery {
                 _ => {}
             }
         }
-
         for filter in &self.filters {
             if let Some(f) = convert_sparql_filter(filter) {
                 filters.push(f);
             }
         }
-
         let projections = if self.select.contains(&"*".to_string()) {
             nodes
                 .iter()
@@ -769,7 +735,6 @@ impl SparqlQuery {
                 })
                 .collect()
         };
-
         let combined_filter = if filters.is_empty() {
             None
         } else {

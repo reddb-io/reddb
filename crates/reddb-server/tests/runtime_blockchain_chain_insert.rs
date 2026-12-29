@@ -126,7 +126,6 @@ fn caller_supplied_correct_values_appended_and_hash_recomputed() {
     assert_eq!(new_tip.height, height);
     assert_ne!(new_tip.hash, tip.hash);
     assert_eq!(new_tip.timestamp_ms, ts);
-
     let payload = b"actor=alice;".to_vec();
     let recomputed = compute_block_hash(&tip.hash, height, ts, &payload, None);
     assert_eq!(recomputed, new_tip.hash);
@@ -159,7 +158,6 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
     let prev_hex = hex32(&tip.hash);
     let next_height = tip.height + 1;
     let ts = reddb_server::runtime::blockchain_kind::now_ms();
-
     let stmt_a = format!(
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('a', '{prev_hex}', {next_height}, {ts})"
@@ -189,7 +187,6 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
         }
         other => panic!("loser must surface BlockchainConflict, got {other:?}"),
     }
-
     let new_tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let retry_prev = hex32(&new_tip.hash);
     let retry_height = new_tip.height + 1;
@@ -199,7 +196,6 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
          VALUES ('loser-retry', '{retry_prev}', {retry_height}, {retry_ts})"
     );
     rt.execute_query(&retry_stmt).expect("retry after conflict");
-
     let mut res = select_all(&rt, "audit_log");
     sort_by_height(&mut res);
     let mut blocks = Vec::new();

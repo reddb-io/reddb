@@ -389,7 +389,6 @@ fn cli_no_auth_primary_replicates_to_read_replica() {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-
         drop(primary);
         let local = runtime
             .block_on(client.query_with_options(
@@ -715,7 +714,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-
     let follower_failover = FailoverConfig {
         holder_id: "follower-c",
         ..replica_failover
@@ -746,7 +744,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
         assert!(!replica_id.is_empty(), "replica identity must be durable");
         replica_id
     };
-
     let (status, update) = http_request(
         primary_http,
         "POST",
@@ -755,7 +752,6 @@ fn cli_manual_promotion_recovers_a_replica_below_the_fork_and_fences_the_old_pri
     );
     assert_eq!(status, 200, "post-bootstrap source update: {update}");
     wait_for_follower_row(replica_http, 1, "before-promotion");
-
     let legacy_payload = backend_root.join("manual-promotion");
     let legacy_payload_bytes = b"a replica must not publish over this backend object";
     std::fs::write(&legacy_payload, legacy_payload_bytes).expect("backend payload sentinel");

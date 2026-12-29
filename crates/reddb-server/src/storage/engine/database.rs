@@ -134,7 +134,6 @@ impl Database {
     ) -> Result<Self, DatabaseError> {
         let path = path.as_ref().to_path_buf();
         let wal_path = reddb_file::layout::engine_wal_path(&path);
-
         let pager_config = PagerConfig {
             disk_residency: false,
             cache_size: config.cache_size,
@@ -144,12 +143,10 @@ impl Database {
             double_write: true,
             encryption: None,
         };
-
         let pager =
             Pager::open(&path, pager_config).map_err(|e| DatabaseError::Pager(e.to_string()))?;
         let pager = Arc::new(pager);
         let snapshot_manager = Arc::new(SnapshotManager::new());
-
         if wal_path.exists() && !config.read_only {
             let recovery_result = Checkpointer::recover(&pager, &wal_path)?;
             snapshot_manager.observe_committed_xid(recovery_result.max_transaction_id);
@@ -161,7 +158,6 @@ impl Database {
                 );
             }
         }
-
         let tx_manager = Arc::new(
             TransactionManager::new_with_snapshot_manager(
                 Arc::clone(&pager),
@@ -170,7 +166,6 @@ impl Database {
             )
             .map_err(DatabaseError::Io)?,
         );
-
         let bgwriter = if config.read_only
             || !matches!(
                 std::env::var("REDDB_BGWRITER").ok().as_deref(),
@@ -244,7 +239,6 @@ impl Database {
 
         let checkpointer = Checkpointer::new(self.config.checkpoint_mode);
         let result = checkpointer.checkpoint(&self.pager, &self.wal_path)?;
-
         *self.pages_since_checkpoint_write()? = 0;
 
         Ok(result)
@@ -282,16 +276,13 @@ impl Database {
 
     pub fn close(self) -> Result<(), DatabaseError> {
         *self.state_write()? = DbState::Closed;
-
         if self.tx_manager.has_active_transactions() {
             tracing::warn!("closing database with active transactions");
         }
-
         if !self.config.read_only {
             let checkpointer = Checkpointer::new(CheckpointMode::Truncate);
             let _ = checkpointer.checkpoint(&self.pager, &self.wal_path);
         }
-
         let _ = self.pager.sync();
 
         Ok(())
@@ -338,7 +329,6 @@ impl Drop for Database {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *state = DbState::Closed;
             drop(state);
-
             if !self.config.read_only {
                 let checkpointer = Checkpointer::new(CheckpointMode::Full);
                 let _ = checkpointer.checkpoint(&self.pager, &self.wal_path);
@@ -397,13 +387,11 @@ mod tests {
     fn test_database_open_create() {
         let path = temp_db_path();
         cleanup(&path);
-
         {
             let db = Database::open(&path).unwrap();
             assert!(!db.is_read_only());
             assert_eq!(db.page_count(), 67);
         }
-
         {
             let db = Database::open(&path).unwrap();
             assert_eq!(db.page_count(), 67);
@@ -416,21 +404,15 @@ mod tests {
     fn test_database_transaction() {
         let path = temp_db_path();
         cleanup(&path);
-
         {
             let db = Database::open(&path).unwrap();
-
             let page = db.allocate_page(PageType::BTreeLeaf).unwrap();
             let page_id = page.page_id();
-
             let mut tx = db.begin().unwrap();
-
             let mut page = Page::new(PageType::BTreeLeaf, page_id);
             page.as_bytes_mut()[100] = 0xAB;
             tx.write_page(page_id, page).unwrap();
-
             tx.commit().unwrap();
-
             let read_page = db.read_page(page_id).unwrap();
             assert_eq!(read_page.as_bytes()[100], 0xAB);
         }
@@ -444,25 +426,19 @@ mod tests {
         cleanup(&path);
 
         let page_id;
-
         {
             let db = Database::open(&path).unwrap();
-
             let page = db.allocate_page(PageType::BTreeLeaf).unwrap();
             page_id = page.page_id();
-
             let mut tx = db.begin().unwrap();
             let mut page = Page::new(PageType::BTreeLeaf, page_id);
             page.as_bytes_mut()[100] = 0xCD;
             tx.write_page(page_id, page).unwrap();
             tx.commit().unwrap();
-
             db.sync().unwrap();
         }
-
         {
             let db = Database::open(&path).unwrap();
-
             let read_page = db.read_page(page_id).unwrap();
             assert_eq!(read_page.as_bytes()[100], 0xCD);
         }
@@ -474,13 +450,10 @@ mod tests {
     fn test_database_checkpoint() {
         let path = temp_db_path();
         cleanup(&path);
-
         {
             let db = Database::open(&path).unwrap();
-
             let page1 = db.allocate_page(PageType::BTreeLeaf).unwrap();
             let page2 = db.allocate_page(PageType::BTreeLeaf).unwrap();
-
             let mut tx1 = db.begin().unwrap();
             let mut p1 = Page::new(PageType::BTreeLeaf, page1.page_id());
             p1.as_bytes_mut()[100] = 0x11;
@@ -492,14 +465,11 @@ mod tests {
             p2.as_bytes_mut()[100] = 0x22;
             tx2.write_page(page2.page_id(), p2).unwrap();
             tx2.commit().unwrap();
-
             let result = db.checkpoint().unwrap();
             assert_eq!(result.transactions_processed, 2);
             assert!(result.pages_checkpointed >= 2);
-
             db.close().unwrap();
         }
-
         {
             let db = Database::open(&path).unwrap();
             assert!(db.page_count() >= 3);
@@ -512,13 +482,11 @@ mod tests {
     fn test_database_read_only() {
         let path = temp_db_path();
         cleanup(&path);
-
         {
             let db = Database::open(&path).unwrap();
             db.allocate_page(PageType::BTreeLeaf).unwrap();
             db.close().unwrap();
         }
-
         {
             let config = DatabaseConfig {
                 read_only: true,
@@ -526,7 +494,6 @@ mod tests {
             };
             let db = Database::open_with_config(&path, config).unwrap();
             assert!(db.is_read_only());
-
             assert!(db.allocate_page(PageType::BTreeLeaf).is_err());
         }
 
@@ -537,27 +504,20 @@ mod tests {
     fn test_database_multiple_transactions() {
         let path = temp_db_path();
         cleanup(&path);
-
         {
             let db = Database::open(&path).unwrap();
-
             let page1 = db.allocate_page(PageType::BTreeLeaf).unwrap();
             let page2 = db.allocate_page(PageType::BTreeLeaf).unwrap();
-
             let mut tx1 = db.begin().unwrap();
             let mut tx2 = db.begin().unwrap();
-
             let mut p1 = Page::new(PageType::BTreeLeaf, page1.page_id());
             p1.as_bytes_mut()[100] = 0x11;
             tx1.write_page(page1.page_id(), p1).unwrap();
-
             let mut p2 = Page::new(PageType::BTreeLeaf, page2.page_id());
             p2.as_bytes_mut()[100] = 0x22;
             tx2.write_page(page2.page_id(), p2).unwrap();
-
             tx1.commit().unwrap();
             tx2.commit().unwrap();
-
             let r1 = db.read_page(page1.page_id()).unwrap();
             let r2 = db.read_page(page2.page_id()).unwrap();
             assert_eq!(r1.as_bytes()[100], 0x11);
@@ -571,7 +531,6 @@ mod tests {
     fn test_begin_returns_structured_error_when_state_lock_is_poisoned() {
         let path = temp_db_path();
         cleanup(&path);
-
         {
             let db = Arc::new(Database::open(&path).unwrap());
             let poison_target = Arc::clone(&db);

@@ -676,7 +676,6 @@ where
     );
     let mut active_txn_permit: Option<crate::transport::execution_admission::TransactionPermit> =
         None;
-
     loop {
         let input_buffered = !stream.get_ref().buffer().is_empty();
         let frame = if transaction_status() == TransactionStatus::Idle && !discard_until_sync {
@@ -765,7 +764,6 @@ where
                 continue;
             }
         }
-
         let mut stmt_txn_permit =
             if pg_frame_requires_execution(&frame) && active_txn_permit.is_none() {
                 match acquire_pg_transaction(&runtime).await {
@@ -787,7 +785,6 @@ where
             } else {
                 None
             };
-
         let mut execution_permit = if pg_frame_requires_execution(&frame) {
             let latency_sensitive = matches!(
                 &frame,
@@ -2388,7 +2385,6 @@ where
         send_error(stream, "28P01", "password authentication failed").await?;
         return Ok(None);
     };
-
     if config.scram_auth {
         let principal =
             crate::auth::UserId::from_parts(params.get("tenant"), params.get("user").unwrap_or(""));
@@ -2472,7 +2468,6 @@ where
     S: AsyncWrite + Unpin,
 {
     write_frame(stream, &BackendMessage::AuthenticationOk).await?;
-
     for (name, value) in [
         ("server_version", config.server_version.as_str()),
         ("server_encoding", "UTF8"),
@@ -3739,7 +3734,6 @@ where
     } else {
         &result.columns
     };
-
     let mut descriptors: Vec<ColumnDescriptor> = columns
         .iter()
         .enumerate()
@@ -3762,7 +3756,6 @@ where
             }
         })
         .collect();
-
     if response.statement == "join" && columns.iter().any(|name| name.contains('.')) {
         if let Ok(reddb_rql::ast::QueryExpr::Join(join)) =
             reddb_rql::modes::parse_multi(&response.query)
@@ -4815,7 +4808,6 @@ mod tests {
         let (tag, body) = read_backend_frame(&mut client_io).await;
         assert_eq!(tag, b'E');
         assert_eq!(error_response_field(&body, b'C'), Some("28P01"));
-
         let mut eof = [0u8; 1];
         assert_eq!(client_io.read(&mut eof).await.unwrap(), 0);
         server.await.unwrap();
@@ -4867,7 +4859,6 @@ mod tests {
         let (tag, body) = read_backend_frame(&mut client_io).await;
         assert_eq!(tag, b'E');
         assert_eq!(error_response_field(&body, b'C'), Some("28P01"));
-
         let mut eof = [0u8; 1];
         assert_eq!(client_io.read(&mut eof).await.unwrap(), 0);
         server.await.unwrap();
@@ -5204,7 +5195,6 @@ mod tests {
         assert_eq!(i32::from_be_bytes(body[..4].try_into().unwrap()), 3);
         write_frontend_frame(&mut client_io, b'p', cstring_body("secret")).await;
         read_until_ready(&mut client_io).await;
-
         write_frontend_frame(
             &mut client_io,
             b'Q',
@@ -5709,7 +5699,6 @@ mod tests {
 
         write_startup(&mut client_io).await;
         read_until_ready(&mut client_io).await;
-
         write_frontend_frame(
             &mut client_io,
             b'P',
@@ -6005,7 +5994,6 @@ mod tests {
         );
         let (tags, answer) = exchange(&mut client, run_statement("read", &[])).await;
         assert_eq!(tags, "2DCZ", "{answer:?}");
-
         change(
             &runtime,
             &[
@@ -6342,7 +6330,6 @@ mod tests {
         }));
         auth.create_user("alice", "secret", Role::Write).unwrap();
         runtime.set_auth_store(auth);
-
         let config = Arc::new(PgWireConfig {
             bind_addr: "0.0.0.0:5432".to_string(),
             ..PgWireConfig::default()
@@ -6358,7 +6345,6 @@ mod tests {
         let (tag, body) = read_backend_frame(&mut client_io).await;
         assert_eq!(tag, b'E', "expected an ErrorResponse, not a challenge");
         assert_eq!(error_response_field(&body, b'C'), Some("28000"));
-
         let mut eof = [0u8; 1];
         assert_eq!(client_io.read(&mut eof).await.unwrap(), 0);
         server.await.unwrap();
@@ -6915,18 +6901,15 @@ mod tests {
         ));
         write_startup(&mut client).await;
         read_until_ready(&mut client).await;
-
         let pre_snap = runtime.execution_admission().pre_auth().snapshot();
         assert_eq!(pre_snap.admitted_total, 1);
         assert_eq!(pre_snap.active, 0);
-
         write_frontend_frame(&mut client, b'Q', b"SELECT 1\0".to_vec()).await;
         let frames = read_until_ready(&mut client).await;
         assert!(frames.iter().any(|(tag, _)| *tag == b'D'));
         let txn_after_select = runtime.execution_admission().transaction_gate().snapshot();
         assert_eq!(txn_after_select.admitted_total, 1);
         assert_eq!(txn_after_select.active, 0);
-
         write_frontend_frame(&mut client, b'Q', b"BEGIN\0".to_vec()).await;
         let _ = read_until_ready(&mut client).await;
         assert_eq!(
@@ -6957,7 +6940,6 @@ mod tests {
             txn_after_commit.admitted_total, 2,
             "BEGIN..SELECT..COMMIT must consume exactly one transaction admission permit"
         );
-
         let held = runtime
             .execution_admission()
             .transaction_gate()
@@ -6987,7 +6969,6 @@ mod tests {
                 .rejected_total,
             1
         );
-
         runtime.set_execution_admission_gate_disabled(true);
         write_frontend_frame(&mut client, b'Q', b"SELECT 4\0".to_vec()).await;
         let bypass_frames = read_until_ready(&mut client).await;
@@ -7010,7 +6991,6 @@ mod tests {
         runtime
             .execute_query("INSERT INTO pg_b118a (id, name) VALUES (1, 'seed')")
             .expect("seed row");
-
         let (ro_server_io, mut ro_client) = tokio::io::duplex(64 * 1024);
         let ro_rt = Arc::clone(&runtime);
         let ro_server = tokio::spawn(handle_connection(
@@ -7033,7 +7013,6 @@ mod tests {
             has_ro_param,
             "startup ParameterStatus must advertise default_transaction_read_only=on"
         );
-
         for show_sql in [
             "SHOW default_transaction_read_only",
             "SHOW transaction_read_only",
@@ -7047,7 +7026,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected DataRow for `{show_sql}`"));
             assert_eq!(row, vec![Some(b"on".to_vec())], "for `{show_sql}`");
         }
-
         for ok_sql in [
             "SELECT id, name FROM pg_b118a WHERE id = 1",
             "BEGIN READ ONLY",
@@ -7061,7 +7039,6 @@ mod tests {
                 "read-only PGWire session must allow `{ok_sql}`: {frames:?}"
             );
         }
-
         write_frontend_frame(
             &mut ro_client,
             b'P',
@@ -7082,7 +7059,6 @@ mod tests {
             "extended query SELECT must succeed on read-only PGWire session"
         );
         assert!(!ext_sel_frames.iter().any(|(tag, _)| *tag == b'E'));
-
         for blocked_sql in [
             "INSERT INTO pg_b118a (id, name) VALUES (2, 'blocked')",
             "UPDATE pg_b118a SET name = 'mut' WHERE id = 1",
@@ -7110,7 +7086,6 @@ mod tests {
                 String::from_utf8_lossy(err_body)
             );
         }
-
         write_frontend_frame(
             &mut ro_client,
             b'Q',
@@ -7134,7 +7109,6 @@ mod tests {
             .map(|(_, body)| body.as_slice())
             .expect("writes must stay blocked after RESET default_transaction_read_only");
         assert_eq!(error_response_field(after_reset_err, b'C'), Some("25006"));
-
         write_frontend_frame(
             &mut ro_client,
             b'P',
@@ -7160,7 +7134,6 @@ mod tests {
             .map(|(_, body)| body.as_slice())
             .expect("extended query INSERT must fail on read-only session");
         assert_eq!(error_response_field(ext_err, b'C'), Some("25006"));
-
         let (rw_server_io, mut rw_client) = tokio::io::duplex(64 * 1024);
         let rw_rt = Arc::clone(&runtime);
         let rw_server = tokio::spawn(handle_connection(
@@ -7184,7 +7157,6 @@ mod tests {
         .await;
         let rw_ins_frames = read_until_ready(&mut rw_client).await;
         assert!(!rw_ins_frames.iter().any(|(tag, _)| *tag == b'E'));
-
         write_frontend_frame(
             &mut rw_client,
             b'Q',
@@ -7229,7 +7201,6 @@ mod tests {
         .await;
         let restored = read_until_ready(&mut rw_client).await;
         assert!(!restored.iter().any(|(tag, _)| *tag == b'E'));
-
         let count = runtime
             .execute_query("SELECT COUNT(*) AS n FROM pg_b118a")
             .expect("count");

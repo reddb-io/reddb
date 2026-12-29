@@ -125,7 +125,6 @@ impl FanotifyWatcher {
     fn open(path: &Path) -> Result<Self, ()> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-
         let fd = unsafe {
             libc::fanotify_init(
                 libc::FAN_CLOEXEC | libc::FAN_CLASS_NOTIF,
@@ -143,7 +142,6 @@ impl FanotifyWatcher {
                 return Err(());
             }
         };
-
         let rc = unsafe {
             libc::fanotify_mark(
                 fd,
@@ -169,9 +167,7 @@ impl FanotifyWatcher {
     ) {
         let fd = self.fd;
         let path = path.to_path_buf();
-
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(64);
-
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {

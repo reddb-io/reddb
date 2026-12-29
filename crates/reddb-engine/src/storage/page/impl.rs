@@ -25,7 +25,6 @@ impl Page {
             cached_digest: OnceLock::new(),
         }
     }
-
     #[inline]
     pub(super) fn invalidate_digest(&mut self) {
         #[cfg(not(target_os = "espidf"))]
@@ -33,7 +32,6 @@ impl Page {
             let _ = self.cached_digest.take();
         }
     }
-
     #[inline]
     pub fn image_digest(&self) -> [u8; 32] {
         #[cfg(not(target_os = "espidf"))]
@@ -56,12 +54,10 @@ impl Page {
             data.try_into().expect("the length was checked"),
         ))
     }
-
     #[inline]
     pub fn as_bytes(&self) -> &[u8; PAGE_SIZE] {
         &self.data
     }
-
     #[inline]
     pub fn as_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
         self.invalidate_digest();
@@ -143,12 +139,10 @@ impl Page {
         self.invalidate_digest();
         reddb_file::set_paged_page_free_end(&mut self.data, offset);
     }
-
     #[inline]
     pub fn content(&self) -> &[u8] {
         &self.data[HEADER_SIZE..]
     }
-
     #[inline]
     pub fn content_mut(&mut self) -> &mut [u8] {
         self.invalidate_digest();
@@ -216,38 +210,30 @@ impl Page {
     pub fn insert_cell(&mut self, key: &[u8], value: &[u8]) -> Result<usize, PageError> {
         let key_len = key.len();
         let value_len = value.len();
-
         if key_len > u16::MAX as usize {
             return Err(PageError::OverflowRequired);
         }
 
         let cell_size =
             reddb_file::paged_cell_len(key_len, value_len).ok_or(PageError::OverflowRequired)?;
-
         if cell_size > CONTENT_SIZE - 2 {
             return Err(PageError::OverflowRequired);
         }
-
         let mut header = self.header()?;
-
         let space_needed = 2 + cell_size;
         if header.free_space() < space_needed {
             return Err(PageError::PageFull);
         }
-
         let cell_offset = header.free_end as usize - cell_size;
 
         self.invalidate_digest();
-
         if !reddb_file::write_paged_cell(&mut self.data, cell_offset as u16, key, value) {
             return Err(PageError::InvalidCellPointer(cell_offset as u16));
         }
-
         let cell_index = header.cell_count as usize;
         if !reddb_file::set_paged_cell_pointer(&mut self.data, cell_index, cell_offset as u16) {
             return Err(PageError::CellOutOfBounds(cell_index));
         }
-
         header.cell_count += 1;
         header.free_start += 2;
         header.free_end = cell_offset as u16;
@@ -323,7 +309,6 @@ impl Page {
         if !reddb_file::database_header_magic_matches(self.as_bytes()) {
             return Err(PageError::InvalidPageType(self.data[0]));
         }
-
         let stored_page_size = reddb_file::database_header_page_size(self.as_bytes())
             .map_err(|_| PageError::InvalidSize(self.data.len()))?
             as usize;

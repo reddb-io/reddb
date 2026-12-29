@@ -35,7 +35,6 @@ fn visible_entities(rt: &RedDBRuntime, collection: &str) -> usize {
 #[test]
 fn graph_node_hidden_until_commit_across_connections() {
     let rt = open_runtime();
-
     set_current_connection_id(101);
     exec(&rt, "BEGIN");
     exec(
@@ -48,14 +47,12 @@ fn graph_node_hidden_until_commit_across_connections() {
         own_count >= 1,
         "writer must see own pre-commit node (found {own_count})"
     );
-
     set_current_connection_id(202);
     let other_count = visible_entities(&rt, "social");
     assert_eq!(
         other_count, 0,
         "other connection must not see pre-commit node"
     );
-
     set_current_connection_id(101);
     exec(&rt, "COMMIT");
 
@@ -70,24 +67,20 @@ fn graph_node_hidden_until_commit_across_connections() {
 fn queue_ack_inside_tx_is_tombstone_not_physical_delete() {
     let rt = open_runtime();
     exec(&rt, "CREATE QUEUE jobs");
-
     set_current_connection_id(0);
     exec(&rt, "QUEUE PUSH jobs {payload: 'ship-order-1'}");
 
     let base = visible_entities(&rt, "jobs");
     assert!(base >= 1, "queue message should be visible pre-tx");
-
     set_current_connection_id(505);
     exec(&rt, "BEGIN");
     exec(&rt, "QUEUE POP jobs");
-
     set_current_connection_id(606);
     let other_count = visible_entities(&rt, "jobs");
     assert!(
         other_count >= 1,
         "queue tombstone must stay invisible to other sessions until COMMIT (saw {other_count})"
     );
-
     set_current_connection_id(505);
     exec(&rt, "ROLLBACK");
 
@@ -106,7 +99,6 @@ fn cross_model_atomic_rollback() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE users (id INT, email TEXT)");
     exec(&rt, "CREATE QUEUE notifications");
-
     set_current_connection_id(808);
     exec(&rt, "BEGIN");
     exec(
@@ -122,7 +114,6 @@ fn cross_model_atomic_rollback() {
         "INSERT INTO social NODE (label, name) VALUES ('User', 'alice')",
     );
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(909);
     let users_visible = visible_entities(&rt, "users");
     let queue_visible = visible_entities(&rt, "notifications");

@@ -206,14 +206,11 @@ impl OperatorEvent {
             .outcome(Outcome::Error)
             .fields(fields)
             .build();
-
         let audit_ok = {
             audit.record_event(ev);
             true
         };
-
         tracing::warn!(target: "reddb::operator", "{summary}");
-
         if !audit_ok {
             eprintln!("[reddb::operator] {summary}");
         }
@@ -1039,7 +1036,6 @@ mod tests {
 
             let body = std::fs::read_to_string(&path).unwrap();
             let line = body.lines().last().unwrap_or("");
-
             assert!(
                 !line.contains('\n'),
                 "{label}: embedded newline in JSONL row"

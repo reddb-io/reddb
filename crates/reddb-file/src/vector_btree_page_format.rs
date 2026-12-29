@@ -31,7 +31,6 @@ impl PageType {
             other => Err(PageFormatError::UnknownPageType(other)),
         }
     }
-
     #[inline]
     pub fn to_byte(self) -> u8 {
         self as u8
@@ -469,18 +468,15 @@ mod tests {
         let mut hdr_buf = [0u8; PAGE_HEADER_SIZE];
         v1_header.encode(&mut hdr_buf).unwrap();
         page_bytes.extend_from_slice(&hdr_buf);
-
         let mut cell_offsets = Vec::new();
         for (k, v) in &originals {
             cell_offsets.push(page_bytes.len());
             encode_leaf_cell_v1(k, v, &mut page_bytes).unwrap();
         }
-
         let new_value = b"VALUE-B";
         assert_eq!(new_value.len(), originals[1].1.len());
         let rewrite_start = cell_offsets[1] + 2 + 4 + originals[1].0.len();
         page_bytes[rewrite_start..rewrite_start + new_value.len()].copy_from_slice(new_value);
-
         let header = PageHeader::decode(&page_bytes[..PAGE_HEADER_SIZE]).unwrap();
         assert_eq!(header.version, FORMAT_VERSION_V1);
         let mut cursor = PAGE_HEADER_SIZE;

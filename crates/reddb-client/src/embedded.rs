@@ -109,7 +109,6 @@ impl EmbeddedClient {
                 ids: Vec::new(),
             });
         }
-
         let objects: Vec<&[(String, JsonValue)]> = payloads
             .iter()
             .map(|p| {
@@ -121,7 +120,6 @@ impl EmbeddedClient {
                 })
             })
             .collect::<Result<_>>()?;
-
         if uniform_schema(&objects) {
             let column_names: Vec<String> = objects[0].iter().map(|(k, _)| k.clone()).collect();
             let ncols = column_names.len();
@@ -150,7 +148,6 @@ impl EmbeddedClient {
                 ids: rids,
             });
         }
-
         let mut affected = 0u64;
         let mut ids = Vec::with_capacity(objects.len());
         for object in &objects {

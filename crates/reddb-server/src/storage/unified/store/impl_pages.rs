@@ -543,7 +543,6 @@ fn build_meta_page1_with_overflow(
         let digest = reddb_file::page_proof::page_digest(page1.as_bytes());
         return Ok((page1, digest));
     }
-
     let first_chunk = &meta_data[..META_V3_FIRST_PAYLOAD_CAP];
     let mut tail = &meta_data[META_V3_FIRST_PAYLOAD_CAP..];
     let mut chunks: Vec<&[u8]> = Vec::new();
@@ -579,7 +578,6 @@ fn build_meta_page1_with_overflow(
         .map_err(|err| PagerError::InvalidDatabase(err.to_string()))?;
         buf[cs + 8..cs + 8 + chunks[i].len()].copy_from_slice(chunks[i]);
     }
-
     let format_version = reddb_file::decode_native_paged_metadata_header(meta_data)
         .ok()
         .flatten()
@@ -1593,7 +1591,6 @@ impl UnifiedStore {
 
         let format_version = self.format_version().max(STORE_VERSION_V11);
         self.set_format_version(format_version);
-
         let excluded = self
             .snapshot_manager
             .get()
@@ -1603,7 +1600,6 @@ impl UnifiedStore {
         let hidden_graph_ids = self
             .resident
             .snapshot_excluded_graph_ids(&Default::default(), &excluded);
-
         let collections = self.resident.collections.read();
         let btree_indices = self.btree_indices.read();
         let mut meta_data = Vec::with_capacity(4096);
@@ -1620,7 +1616,6 @@ impl UnifiedStore {
                 .map_or(0, |btree| btree.root_page_id());
             reddb_file::encode_native_paged_collection_root(&mut meta_data, name, root_page);
         }
-
         let cross_refs = self.resident.cross_refs.read();
         let total_refs: usize = cross_refs
             .iter()
@@ -1883,7 +1878,6 @@ impl UnifiedStore {
             .map(|(retired, _, _)| *retired)
             .collect()
     }
-
     #[cold]
     #[inline(never)]
     fn report_retired_collections(&self, path: &Path) {
@@ -2038,7 +2032,6 @@ impl UnifiedStore {
             replicated_entity_limit: Default::default(),
             pending_vault_versions: RwLock::new(std::collections::HashSet::new()),
         };
-
         let checkpoint_recovery_started = std::time::Instant::now();
         if let Some(commit) = &store.commit {
             commit
@@ -2297,7 +2290,6 @@ impl UnifiedStore {
             Some(p) => p,
             None => return Ok(CatalogLoadOutcome::default()),
         };
-
         let page_count = pager.page_count().map_err(|e| {
             StoreError::Io(std::io::Error::other(format!(
                 "failed to read page count: {}",
@@ -2307,7 +2299,6 @@ impl UnifiedStore {
         if page_count <= 1 {
             return Ok(CatalogLoadOutcome::default());
         }
-
         if let Some(content_vec) = read_meta_payload(pager)? {
             let content: &[u8] = &content_vec;
             let header = pager
@@ -2591,7 +2582,6 @@ impl UnifiedStore {
                     .and_then(|limit| usize::try_from(limit).ok())
                     .unwrap_or(0)
                     / 2;
-
                 for _ in 0..collection_count {
                     let root = reddb_file::decode_native_paged_collection_root(content, &mut pos)
                         .map_err(|err| page_integrity(1, None, err.to_string()))?;
@@ -2643,7 +2633,6 @@ impl UnifiedStore {
                         }
                     }
                     migrated_catalog |= name != stored_name;
-
                     let _ = self.create_collection_in_memory(&name);
 
                     let shared_alias = outcome.collisions.iter().find(|collision| {
@@ -2689,7 +2678,6 @@ impl UnifiedStore {
                     }
                     if root_page > 0 || counters.is_some() {
                         let btree = restore_published_tree(pager, root_page, proofs.as_ref())?;
-
                         let mut cursor = btree.cursor_first_frozen().map_err(|err| {
                             page_integrity(root_page, Some(name.clone()), err.to_string())
                         })?;
@@ -2791,7 +2779,6 @@ impl UnifiedStore {
                                 count_seed_bytes_remaining.saturating_sub(seed.bytes());
                             self.remember_count_projection_seed(&name, root_page, seed);
                         }
-
                         let btree = Arc::new(btree);
                         if shared_alias.is_some_and(|collision| collision.resume_counter_drift) {
                             persisted_entities = u64::try_from(btree.count().map_err(|err| {
@@ -3108,7 +3095,6 @@ impl UnifiedStore {
             .transpose()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
             .unwrap_or(0);
-
         let need_entry_persist = target.is_some()
             || self
                 .retired_btrees
@@ -3150,7 +3136,6 @@ impl UnifiedStore {
         if self.is_read_only() {
             return Ok(0);
         }
-
         for _ in 0..2 {
             let has_retired = !self.retired_btrees.lock().is_empty();
             let has_deferred = pager
@@ -3191,11 +3176,9 @@ impl UnifiedStore {
             let frontier = pages_before
                 .saturating_sub(free_before)
                 .max(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
-
             if pass >= 2 && target.is_none() && !self.has_collection_pages_at_or_above(frontier) {
                 break;
             }
-
             let tail_evacuate_pass = pass == 3 && target.is_none();
             let evacuate_pass = (pass == 0
                 && allocatable_before > 4
@@ -3210,7 +3193,6 @@ impl UnifiedStore {
             } else {
                 RepackScope::All
             };
-
             if !evacuate_pass {
                 let _ = pager.sort_in_memory_freelist_lowest_first();
             }
@@ -3240,7 +3222,6 @@ impl UnifiedStore {
             let _ = pager
                 .consolidate_and_truncate_free_pages()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-
             if !evacuate_pass {
                 let page_count = pager
                     .page_count()
@@ -3275,7 +3256,6 @@ impl UnifiedStore {
             let allocatable_after =
                 pages_after.saturating_sub(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
             let live_after = allocatable_after.saturating_sub(free_after);
-
             let already_tightly_packed = !still_has_free
                 || (pass == 0
                     && evacuate_pass
@@ -3557,9 +3537,7 @@ impl UnifiedStore {
             self.config.resident_memory_bytes_max.is_some(),
         );
         drop(timing);
-
         let mut collection_roots: Vec<(String, u32)> = Vec::new();
-
         let mut rebuilt_indices = HashMap::with_capacity(collections.len());
         let mut prepared_keys: HashMap<String, PublishedKeyIndex> = HashMap::new();
         let mut known_entity_counts: HashMap<String, u64> = HashMap::new();
@@ -3990,7 +3968,6 @@ impl UnifiedStore {
             })
             .map(|(name, _)| name.clone())
             .collect();
-
         let mut meta_data = Vec::with_capacity(4096);
 
         let format_version = self.format_version().max(STORE_VERSION_V11);
@@ -4003,11 +3980,9 @@ impl UnifiedStore {
                 collection_count: collection_roots.len() as u32,
             },
         );
-
         for (name, root_page) in &collection_roots {
             reddb_file::encode_native_paged_collection_root(&mut meta_data, name, *root_page);
         }
-
         let cross_refs = self.resident.cross_refs.read();
         let total_refs: usize = cross_refs
             .iter()
@@ -4122,7 +4097,6 @@ impl UnifiedStore {
         if std::env::var_os("REDDB_TEST_EXIT_AFTER_UNDO_CATALOG_PUBLICATION").is_some() {
             std::process::exit(195);
         }
-
         for (name, version) in &mut checkpoint_versions {
             if let Some(changes) = version
                 .primary_changes
@@ -4181,7 +4155,6 @@ impl UnifiedStore {
         let wal_truncation_ms = phase();
         #[cfg(test)]
         checkpoint_kill_point("cut");
-
         drop(ownership_guard);
         if let Some(limit) = self.config.resident_memory_bytes_max {
             let mut versions = self.checkpoint_versions.write();
@@ -5449,7 +5422,6 @@ mod checkpoint_work_tests {
         let store = UnifiedStore::open(&path).unwrap();
         store.insert_auto("rows", row(1, 1)).unwrap();
         store.persist().unwrap();
-
         let manager = store.get_collection("rows").unwrap();
         let payload = replay_test_payload(4 * PAGE_SIZE);
         let mut actions = Vec::new();
@@ -5474,7 +5446,6 @@ mod checkpoint_work_tests {
             .unwrap();
         store.remember_checkpoint_rows(actions, references);
         drop(manager);
-
         BATCH_PAGE_READS.with(|reads| reads.set(Some(0)));
         store.persist().unwrap();
         let reads = BATCH_PAGE_READS.with(|reads| reads.take().unwrap());
@@ -5768,7 +5739,6 @@ mod checkpoint_work_tests {
             store.insert_auto("rows", row(id, 1)).expect("seed");
         }
         store.persist().expect("baseline");
-
         change(&store, 1..=1_000, 9);
         CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(0));
         CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().clear());
@@ -5779,11 +5749,9 @@ mod checkpoint_work_tests {
             "a thousand changed rows republished the collection: {:?}",
             CHECKPOINT_REPUBLISHED.with(|log| log.borrow().clone())
         );
-
         change(&store, 1..=16_000, 8);
         store.persist().expect("burst checkpoint");
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()), 0);
-
         let overflow = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 1;
         change(&store, 1..=overflow, 7);
         store.persist().expect("republishing checkpoint");
@@ -5828,7 +5796,6 @@ mod checkpoint_work_tests {
             );
         }
         store.persist().expect("baseline");
-
         let replacement = store
             .write_keyed_row("rows", row(1, 2), None, Some(ids[0]))
             .expect("replace");
@@ -5871,7 +5838,6 @@ mod checkpoint_work_tests {
                 .expect("seed");
         }
         store.persist().expect("baseline");
-
         store
             .register_count_index_deferred("rows")
             .expect("declare the projection");
@@ -6074,7 +6040,6 @@ mod checkpoint_work_tests {
                 .expect("published secondary index")
                 .root_page_id();
         }
-
         {
             let pager = Pager::open(
                 &path,
@@ -6104,7 +6069,6 @@ mod checkpoint_work_tests {
         crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
             .rename_collections(&[("red.queue.meta", "red_queue_meta")])
             .expect("restore legacy operational name");
-
         let wal_upsert = reddb_file::encode_store_wal_action_frame(
             &reddb_file::StoreWalActionFrame::UpsertEntityRecord {
                 collection: "red_queue_meta".to_string(),
@@ -6177,7 +6141,6 @@ mod checkpoint_work_tests {
                 .expect("page count");
             (root, pages)
         };
-
         crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
             .rename_collections(&[("red.queue.meta", "red_queue_meta")])
             .expect("restore stale manifest identity");
@@ -6222,7 +6185,6 @@ mod checkpoint_work_tests {
         legacy_secondary_root: Option<u32>,
         index_identity: super::super::secondary_index::SecondaryIndexIdentity,
     }
-
     const FIXTURE_LEGACY: &str = "red_queue_meta";
     const FIXTURE_CANONICAL: &str = "red.queue.meta";
     const FIXTURE_LEGACY_SOURCE: &str = "qm_legacy_name";
@@ -6303,7 +6265,6 @@ mod checkpoint_work_tests {
                     .root_page_id()
             });
         }
-
         let names = [
             (FIXTURE_LEGACY_SOURCE, FIXTURE_LEGACY),
             (FIXTURE_CANONICAL_SOURCE, FIXTURE_CANONICAL),
@@ -6361,7 +6322,6 @@ mod checkpoint_work_tests {
             index_identity,
         }
     }
-
     const RUNTIME_CATALOG_PAIRS: [(&str, &str, &str, &str); 4] = [
         (
             "old_stats",
@@ -7648,7 +7608,6 @@ mod checkpoint_work_tests {
     fn b88a_new_paged_db_persists_timeseries_fields_across_checkpoint_and_reopen() {
         use crate::{RedDBOptions, RedDBRuntime};
         use reddb_types::Value;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b88a_paged.rdb");
         let options = RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
@@ -7778,7 +7737,6 @@ mod checkpoint_work_tests {
         use crate::storage::StorageDeployPreset;
         use crate::{RedDBOptions, RedDBRuntime};
         use reddb_types::Value;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let live_path = dir.path().join("live_crash.rdb");
         let live_opts = RedDBOptions::persistent(&live_path).with_bounded_disk_residency(true);
@@ -7855,7 +7813,6 @@ mod checkpoint_work_tests {
             grouped.result.records[1].get("region"),
             Some(&Value::text("b"))
         );
-
         let serverless_opts = RedDBOptions::persistent(dir.path().join("serverless.rdb"))
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
             .expect("serverless profile");
@@ -7922,10 +7879,8 @@ mod checkpoint_work_tests {
     fn b88a_legacy_v11_file_stays_readable_and_fails_closed_before_side_effects() {
         use crate::{RedDBOptions, RedDBRuntime};
         use reddb_types::Value;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("legacy_v11.rdb");
-
         let seeded_id = {
             let store = UnifiedStore::open(&path).expect("create legacy v11 store");
             let id = store
@@ -7935,7 +7890,6 @@ mod checkpoint_work_tests {
             assert_eq!(store.format_version(), STORE_VERSION_V11);
             id
         };
-
         let opts = RedDBOptions::persistent(&path);
         {
             let runtime = RedDBRuntime::with_options(opts.clone()).expect("open legacy v11");
@@ -7952,7 +7906,6 @@ mod checkpoint_work_tests {
                     .is_some(),
                 "existing V11 rows must stay readable"
             );
-
             runtime
                 .execute_query("CREATE TIMESERIES legacy_ts")
                 .expect("create ts on v11");
@@ -7962,7 +7915,6 @@ mod checkpoint_work_tests {
                      VALUES ('cpu', 1.5, 1700000000000000000)",
                 )
                 .expect("plain timeseries without extra fields works on v11");
-
             let err = runtime
                 .execute_query(
                     "INSERT INTO legacy_ts (metric, value, timestamp, id, region, units) \
@@ -7974,7 +7926,6 @@ mod checkpoint_work_tests {
                 msg.contains("format version") || msg.contains("legacy"),
                 "unexpected error message: {msg}"
             );
-
             let cnt = runtime
                 .execute_query("SELECT COUNT(*) AS n FROM legacy_ts")
                 .expect("count after rejected insert");
@@ -7982,7 +7933,6 @@ mod checkpoint_work_tests {
             assert_eq!(runtime.db().store().format_version(), STORE_VERSION_V11);
             runtime.checkpoint().expect("checkpoint v11");
         }
-
         let reopened = RedDBRuntime::with_options(opts).expect("reopen legacy v11");
         assert_eq!(reopened.db().store().format_version(), STORE_VERSION_V11);
         assert!(reopened

@@ -98,7 +98,6 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-
     assert_eq!(data_artifact_names(dir.path()), vec!["data.rdb"]);
     let artifact = EmbeddedRdbArtifact::open(&path).expect("open embedded artifact");
     let empty = reddb_engine::storage::resident_store::ResidentStore::new().snapshot_bytes(
@@ -717,7 +716,6 @@ fn a_commit_interrupted_by_a_power_loss_does_not_lock_the_file() {
         })
         .collect();
     assert!(pages.len() >= 3, "{pages:?}");
-
     let all = (1_u32 << pages.len()) - 1;
     let mut cases = vec![0, all];
     for bit in 0..pages.len() {

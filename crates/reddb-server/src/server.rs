@@ -352,32 +352,26 @@ impl RedDBServer {
             http_prepared_cache: handlers_query::HttpPreparedPlanCache::new(),
         }
     }
-
     #[doc(hidden)]
     pub fn stream_capacity(&self) -> &Arc<output_stream::StreamCapacityRegistry> {
         &self.stream_capacity
     }
-
     #[doc(hidden)]
     pub fn lease_registry(&self) -> &Arc<output_stream::LeaseRegistry> {
         &self.lease_registry
     }
-
     #[doc(hidden)]
     pub fn cursor_registry(&self) -> &Arc<output_stream::CursorRegistry> {
         &self.cursor_registry
     }
-
     #[doc(hidden)]
     pub fn http_metrics(&self) -> &HttpHandlerMetrics {
         &self.http_metrics
     }
-
     #[doc(hidden)]
     pub fn http_request_metrics(&self) -> &HttpRequestMetrics {
         &self.http_request_metrics
     }
-
     #[doc(hidden)]
     pub fn with_http_limiter_cap(mut self, cap: usize) -> Self {
         self.http_limiter = HttpConnectionLimiter::new(cap);
@@ -404,23 +398,19 @@ impl RedDBServer {
         self.principal_limiter = PrincipalConnectionLimiter::new(limits.max_inflight_per_principal);
         self
     }
-
     #[doc(hidden)]
     pub fn with_principal_inflight_cap(mut self, cap: usize) -> Self {
         self.principal_limiter = PrincipalConnectionLimiter::new(cap);
         self
     }
-
     #[doc(hidden)]
     pub fn principal_limiter(&self) -> &PrincipalConnectionLimiter {
         &self.principal_limiter
     }
-
     #[doc(hidden)]
     pub fn retry_after_secs(&self) -> u64 {
         self.retry_after_secs
     }
-
     #[doc(hidden)]
     pub fn http_limiter(&self) -> &HttpConnectionLimiter {
         &self.http_limiter
@@ -429,22 +419,18 @@ impl RedDBServer {
     pub(crate) fn execution_admission(&self) -> &ExecutionAdmission {
         &self.execution_admission
     }
-
     #[doc(hidden)]
     pub fn http_execution_active(&self) -> usize {
         self.execution_admission.active()
     }
-
     #[doc(hidden)]
     pub fn http_execution_queued(&self) -> usize {
         self.execution_admission.queued()
     }
-
     #[doc(hidden)]
     pub fn http_execution_workers(&self) -> usize {
         self.execution_admission.active_max()
     }
-
     #[doc(hidden)]
     pub fn with_http_execution_workers(mut self, workers: usize) -> Self {
         assert!(workers > 0, "HTTP execution workers must be positive");
@@ -457,35 +443,29 @@ impl RedDBServer {
         );
         self
     }
-
     #[doc(hidden)]
     pub fn health_limiter(&self) -> &HttpConnectionLimiter {
         &self.health_limiter
     }
-
     #[doc(hidden)]
     pub fn with_health_limiter_cap(mut self, cap: usize) -> Self {
         self.health_limiter = HttpConnectionLimiter::new(cap);
         self
     }
-
     #[doc(hidden)]
     pub fn with_handler_timeout(mut self, timeout: Duration) -> Self {
         self.handler_timeout = timeout;
         self
     }
-
     #[doc(hidden)]
     pub fn handler_timeout(&self) -> Duration {
         self.handler_timeout
     }
-
     #[doc(hidden)]
     pub fn with_handler_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
         self.handler_clock = clock;
         self
     }
-
     #[doc(hidden)]
     pub fn set_test_slow_inject_ms(&self, ms: u64) {
         self.slow_inject_ms.store(ms, Ordering::Release);
@@ -955,11 +935,9 @@ impl RedDBServer {
     fn handle_connection_inner(&self, mut stream: TcpStream) -> io::Result<()> {
         stream.set_read_timeout(Some(Duration::from_millis(self.options.read_timeout_ms)))?;
         stream.set_write_timeout(Some(Duration::from_millis(self.options.write_timeout_ms)))?;
-
         let deadline = HandlerDeadline::arm(Arc::clone(&self.handler_clock), self.handler_timeout);
 
         let request = HttpRequest::read_from(&mut stream, self.options.max_body_bytes)?;
-
         if deadline.expired() {
             self.http_metrics
                 .record_reject(HttpTransport::Http, HttpRejectReason::HandlerTimeout);
@@ -971,9 +949,7 @@ impl RedDBServer {
             return Ok(());
         }
         let response = self.route(request);
-
         self.apply_test_slow_inject();
-
         if deadline.expired() {
             self.http_metrics
                 .record_reject(HttpTransport::Http, HttpRejectReason::HandlerTimeout);
@@ -1026,7 +1002,6 @@ mod b84_server_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("b84_server_restart.rdb");
         let make_opts = || RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
-
         {
             let rt = RedDBRuntime::with_options(make_opts()).expect("open runtime");
             let server = RedDBServer::with_options(rt, ServerOptions::default())
@@ -1073,7 +1048,6 @@ mod b84_server_tests {
 
             server.runtime.checkpoint().expect("checkpoint");
         }
-
         let rt = RedDBRuntime::with_options(make_opts()).expect("reopen runtime");
         let server = RedDBServer::with_options(rt, ServerOptions::default());
         let body_after_with_options = metrics_text(&server);
@@ -1100,7 +1074,6 @@ mod b84_server_tests {
                 "RedDBServer::with_options must preserve persisted oltp_reserved_slots"
             );
         }
-
         let mut limits = HttpLimitsResolved::from_tuning_plan(&server.runtime.auto_tuning_plan());
         limits.max_handlers = 32;
         limits.execution_workers = 8;
@@ -1135,7 +1108,6 @@ mod b84_server_tests {
             parse_prom_u64(&body_after_builders, "reddb_dashboard_dedupe_mode"),
             2
         );
-
         server
             .runtime
             .execute_query(&format!(
@@ -1194,7 +1166,6 @@ mod b84_server_tests {
                 "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
             ))
             .expect("set dashboard_dedupe.mode");
-
         let server = server.with_http_execution_workers(2);
         let body = metrics_text(&server);
         assert_eq!(

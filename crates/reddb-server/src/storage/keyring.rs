@@ -47,17 +47,14 @@ pub fn resolve_password(flag_password: Option<&str>) -> PasswordSource {
             return PasswordSource::Flag(pwd.to_string());
         }
     }
-
     if let Some(pwd) = crate::utils::env_with_file_fallback("REDDB_KEY")
         .or_else(|| crate::utils::env_with_file_fallback("REDBLUE_DB_KEY"))
     {
         return PasswordSource::EnvVar(pwd);
     }
-
     if let Some(pwd) = get_from_keyring() {
         return PasswordSource::Keyring(pwd);
     }
-
     PasswordSource::None
 }
 
@@ -87,18 +84,14 @@ pub fn get_from_keyring() -> Option<String> {
 
 pub fn save_to_keyring(password: &str) -> Result<(), String> {
     let keyring_path = get_keyring_path().ok_or("Failed to determine keyring path")?;
-
     if let Some(parent) = keyring_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create keyring directory: {}", e))?;
     }
 
     let key = derive_keyring_key();
-
     let nonce = generate_nonce();
-
     let ciphertext_and_tag = aes256_gcm_encrypt(&key, &nonce, &[], password.as_bytes());
-
     let mut data = Vec::with_capacity(12 + ciphertext_and_tag.len());
     data.extend_from_slice(&nonce);
     data.extend_from_slice(&ciphertext_and_tag);
@@ -141,7 +134,6 @@ fn get_keyring_path() -> Option<PathBuf> {
                 .join(KEYRING_FILE),
         );
     }
-
     if let Ok(home) = std::env::var("HOME") {
         return Some(
             PathBuf::from(home)
@@ -150,7 +142,6 @@ fn get_keyring_path() -> Option<PathBuf> {
                 .join(KEYRING_FILE),
         );
     }
-
     if let Ok(appdata) = std::env::var("APPDATA") {
         return Some(PathBuf::from(appdata).join(SERVICE_NAME).join(KEYRING_FILE));
     }
@@ -160,27 +151,23 @@ fn get_keyring_path() -> Option<PathBuf> {
 
 fn derive_keyring_key() -> [u8; 32] {
     let mut identity = String::new();
-
     if let Ok(hostname) = std::env::var("HOSTNAME") {
         identity.push_str(&hostname);
     } else if let Ok(name) = std::env::var("COMPUTERNAME") {
         identity.push_str(&name);
     }
     identity.push(':');
-
     if let Ok(user) = std::env::var("USER") {
         identity.push_str(&user);
     } else if let Ok(user) = std::env::var("USERNAME") {
         identity.push_str(&user);
     }
     identity.push(':');
-
     if let Ok(home) = std::env::var("HOME") {
         identity.push_str(&home);
     } else if let Ok(home) = std::env::var("USERPROFILE") {
         identity.push_str(&home);
     }
-
     identity.push_str(":reddb-keyring-v1");
 
     sha256(identity.as_bytes())
@@ -199,7 +186,6 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::{Mutex, MutexGuard};
-
     static KEYRING_TEST_LOCK: std::sync::LazyLock<Mutex<()>> =
         std::sync::LazyLock::new(|| Mutex::new(()));
 
@@ -310,7 +296,6 @@ mod tests {
         let _guard = keyring_test_guard();
         std::env::remove_var("REDDB_KEY");
         let _ = clear_keyring();
-
         let result = resolve_password(Some(""));
         assert!(!matches!(result, PasswordSource::Flag(_)));
     }
@@ -342,23 +327,18 @@ mod tests {
     #[test]
     fn test_keyring_save_and_retrieve() {
         let _guard = keyring_test_guard();
-
         let _ = clear_keyring();
-
         let result = save_to_keyring("test_keyring_password_12345");
         assert!(result.is_ok(), "Failed to save to keyring: {:?}", result);
-
         let retrieved = get_from_keyring();
         assert!(retrieved.is_some());
         assert_eq!(retrieved.unwrap(), "test_keyring_password_12345");
-
         let _ = clear_keyring();
     }
 
     #[test]
     fn test_keyring_has_password() {
         let _guard = keyring_test_guard();
-
         let _ = clear_keyring();
         assert!(!has_keyring_password());
 
@@ -372,7 +352,6 @@ mod tests {
     #[test]
     fn test_clear_keyring_nonexistent() {
         let _guard = keyring_test_guard();
-
         let _ = clear_keyring();
         let result = clear_keyring();
         assert!(result.is_ok());
@@ -382,7 +361,6 @@ mod tests {
     fn test_keyring_special_characters() {
         let _guard = keyring_test_guard();
         let _ = clear_keyring();
-
         let special_password = "p@$$w0rd!#%&*()[]{}|;':\",./<>?`~";
         let result = save_to_keyring(special_password);
         assert!(result.is_ok());
@@ -397,7 +375,6 @@ mod tests {
     fn test_keyring_unicode_password() {
         let _guard = keyring_test_guard();
         let _ = clear_keyring();
-
         let unicode_password = "пароль🔒密码パスワード";
         let result = save_to_keyring(unicode_password);
         assert!(result.is_ok());
@@ -412,7 +389,6 @@ mod tests {
     fn test_keyring_empty_password() {
         let _guard = keyring_test_guard();
         let _ = clear_keyring();
-
         let result = save_to_keyring("");
         assert!(result.is_ok());
 
@@ -426,7 +402,6 @@ mod tests {
     fn test_keyring_long_password() {
         let _guard = keyring_test_guard();
         let _ = clear_keyring();
-
         let long_password = "x".repeat(10000);
         let result = save_to_keyring(&long_password);
         assert!(result.is_ok());
@@ -442,9 +417,7 @@ mod tests {
         let _guard = keyring_test_guard();
         std::env::remove_var("REDDB_KEY");
         let _ = clear_keyring();
-
         let _ = save_to_keyring("keyring_test_pwd");
-
         let result = resolve_password(None);
         assert!(matches!(result, PasswordSource::Keyring(_)));
         if let PasswordSource::Keyring(pwd) = result {

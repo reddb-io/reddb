@@ -31,7 +31,6 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&wal_dir).unwrap();
     std::fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
-
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
     drop(primary);
@@ -57,7 +56,6 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
         },
     )
     .unwrap();
-
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());
     let mut prev: Option<String> = None;
     let mut metas = Vec::new();
@@ -76,7 +74,6 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
         prev = m.sha256.clone();
         metas.push(m);
     }
-
     let mut bad = load_wal_segment_manifest(&LocalBackend, &metas[2].key)
         .unwrap()
         .expect("seg 3 sidecar");

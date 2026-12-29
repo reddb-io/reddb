@@ -120,7 +120,6 @@ impl QueryBuilder {
             for entity in entities {
                 let mut score = 0.0f32;
                 let mut include = true;
-
                 if let Some(ref query_vec) = self.vector_query {
                     let sim = match &entity.data {
                         EntityData::Vector(v) => cosine_similarity(query_vec, &v.dense),
@@ -137,7 +136,6 @@ impl QueryBuilder {
                         score = sim;
                     }
                 }
-
                 if include {
                     let props = self.extract_properties(&entity);
                     for (key, filter) in &self.property_filters {
@@ -147,7 +145,6 @@ impl QueryBuilder {
                         }
                     }
                 }
-
                 if include {
                     results.push(QueryResultItem {
                         entity,
@@ -158,13 +155,11 @@ impl QueryBuilder {
                 }
             }
         }
-
         results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-
         if !self.expand_edges.is_empty() {
             for item in &mut results {
                 for (edge_label, depth) in &self.expand_edges {
@@ -173,7 +168,6 @@ impl QueryBuilder {
                 }
             }
         }
-
         let total = results.len();
         let results: Vec<_> = results
             .into_iter()
@@ -221,7 +215,6 @@ impl QueryBuilder {
                         collection,
                         depth,
                     });
-
                     if depth > 1 {
                         let sub_expanded = self.expand_entity(target_id, edge_label, depth - 1);
                         expanded.extend(sub_expanded);

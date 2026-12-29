@@ -13,12 +13,10 @@ impl LabelId {
     pub const fn new(id: u32) -> Self {
         Self(id)
     }
-
     #[inline]
     pub const fn as_u32(self) -> u32 {
         self.0
     }
-
     #[inline]
     pub const fn is_unset(self) -> bool {
         self.0 == 0

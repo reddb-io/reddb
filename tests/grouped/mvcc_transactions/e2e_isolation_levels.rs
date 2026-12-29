@@ -205,7 +205,6 @@ fn writer_sees_own_uncommitted_row() {
     let rt = rt();
     set_current_connection_id(9910);
     try_exec(&rt, "CREATE TABLE ryo (id INT, val TEXT)").unwrap();
-
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(&rt, "INSERT INTO ryo (id, val) VALUES (1, 'self')").unwrap();
     let own = select_count(&rt, "SELECT * FROM ryo WHERE id = 1");
@@ -265,7 +264,6 @@ fn other_connection_does_not_see_uncommitted_row() {
 
     set_current_connection_id(9920);
     try_exec(&rt, "CREATE TABLE iso_check (id INT, val TEXT)").unwrap();
-
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(
         &rt,
@@ -274,14 +272,12 @@ fn other_connection_does_not_see_uncommitted_row() {
     .unwrap();
     let writer_view = select_count(&rt, "SELECT * FROM iso_check WHERE id = 42");
     assert_eq!(writer_view, 1, "writer sees own uncommitted row");
-
     set_current_connection_id(9921);
     let outsider_view = select_count(&rt, "SELECT * FROM iso_check WHERE id = 42");
     assert_eq!(
         outsider_view, 0,
         "other connection must not see pre-commit row"
     );
-
     set_current_connection_id(9920);
     try_exec(&rt, "COMMIT").unwrap();
 
@@ -325,17 +321,14 @@ fn snapshot_isolation_blocks_read_skew() {
         Some(Value::Integer(id)) => *id as u64,
         other => panic!("expected rid, got {other:?}"),
     };
-
     try_exec(&rt, "BEGIN").unwrap();
     let res1 = rt
         .execute_query("SELECT v FROM skew_check WHERE id = 1")
         .unwrap();
     assert_eq!(res1.result.records.len(), 1, "first read sees row");
     assert_eq!(res1.result.records[0].get("v"), Some(&Value::Integer(10)));
-
     set_current_connection_id(9941);
     try_exec(&rt, "UPDATE skew_check SET v = 99 WHERE id = 1").unwrap();
-
     set_current_connection_id(9940);
     let res2 = rt
         .execute_query("SELECT v FROM skew_check WHERE id = 1")
@@ -379,7 +372,6 @@ fn transaction_update_write_set_rolls_back_cleanly() {
         Some(Value::Integer(id)) => *id as u64,
         other => panic!("expected rid, got {other:?}"),
     };
-
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(
         &rt,
@@ -436,7 +428,6 @@ fn rolled_back_writer_row_stays_invisible_to_other_connection() {
     let rt = rt();
     set_current_connection_id(9930);
     try_exec(&rt, "CREATE TABLE rollback_check (id INT)").unwrap();
-
     try_exec(&rt, "BEGIN").unwrap();
     try_exec(&rt, "INSERT INTO rollback_check (id) VALUES (7)").unwrap();
     try_exec(&rt, "ROLLBACK").unwrap();

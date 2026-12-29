@@ -1230,7 +1230,6 @@ mod tests {
                 assert!(hidden, "the replication log shows {text}");
             }
         }
-
         let role = crate::replication::ReplicationRole::Replica {
             primary_addr: "http://127.0.0.1:1".into(),
         };
@@ -1246,7 +1245,6 @@ mod tests {
         }
         assert!(logs_in(&copied, "bob") && !logs_in(&copied, "dave"));
         assert!(copied.validate_token(&session).is_some());
-
         users.change_password("bob", "secret", "new").unwrap();
         follow(&primary, &replica, &applier);
         drop((alice, bob, copied, replica));
@@ -1796,7 +1794,6 @@ mod tests {
         users.create_user("alice", "secret", Role::Read).unwrap();
         users.create_user("bob", "secret", Role::Read).unwrap();
         let too_large = "x".repeat(primary.vault_limit().unwrap() / 2);
-
         let store = primary.db().store();
         let publication = store.vault_publication_lock.lock();
         let deletion = {
@@ -1813,7 +1810,6 @@ mod tests {
         drop(publication);
         deletion.join().unwrap().unwrap();
         assert!(logs_in(&users, "alice") && !logs_in(&users, "bob"));
-
         let mode = PolicyEnforcementMode::PolicyOnly;
         let role = crate::replication::ReplicationRole::Replica {
             primary_addr: "http://127.0.0.1:1".into(),
@@ -1897,7 +1893,6 @@ mod tests {
         run("CREATE POLICY own ON notes FOR SELECT USING (owner = CURRENT_USER())");
         assert_eq!(rows_of(&primary, "alice"), masked[..1]);
         assert_eq!(rows_of(&replica, "alice"), masked[..1]);
-
         drop((copied, replica));
         let (replica, _copied) = open(&replica_path, ReplicationConfig::standalone());
         assert_eq!(rows_of(&replica, "alice"), masked[..1]);
@@ -1962,7 +1957,6 @@ mod tests {
             assert_eq!(rows_of(runtime, "alice"), open_row);
             assert_eq!(rows_of(runtime, "bob"), masked);
         }
-
         drop((copied, replica));
         let (replica, _copied) = open(&replica_path, ReplicationConfig::standalone());
         assert_eq!(rows_of(&replica, "alice"), open_row);
@@ -2066,7 +2060,6 @@ mod tests {
         drop((copied, replica));
         let (replica, _copied) = open_on_disk(&replica_path);
         empty(&replica);
-
         let sql = "INSERT INTO notes (id, body) VALUES (1, 'a')";
         primary.execute_query(sql).expect(sql);
         follow(&primary, &replica, &applier);
@@ -2297,13 +2290,11 @@ mod tests {
         assert_eq!(waiting(), 1);
         run("DROP QUEUE jobs");
         assert_eq!(stored_rows(&replica, "jobs"), None);
-
         run("CREATE TABLE notes (id INT, owner TEXT, email TEXT)");
         run("INSERT INTO notes (id, owner, email) VALUES (2, 'eve', 'eve@example.com')");
         let expected = vec![("eve".to_string(), "eve@example.com".to_string())];
         assert_eq!(rows_of(&primary, "alice"), expected);
         assert_eq!(rows_of(&replica, "alice"), expected);
-
         drop((copied, replica));
         let (replica, copied) = open(&replica_path, ReplicationConfig::standalone());
         for again in [false, true] {
@@ -2315,7 +2306,6 @@ mod tests {
                 assert_eq!(stored_rows(&replica, name), None, "{name} {again}");
             }
         }
-
         drop((copied, replica));
         for sql in [
             "DROP TABLE notes",
@@ -2375,7 +2365,6 @@ mod tests {
                 assert_eq!(creator, Some(Some("acme".to_string())), "{sql}");
             }
         }
-
         drop((copied, replica));
         let (replica, _copied) = open(&replica_path, ReplicationConfig::standalone());
         for again in [false, true] {
@@ -2422,7 +2411,6 @@ mod tests {
         same("keys.main", Some("plain-main"));
         run("VAULT PUT cards.visa = 'plain-visa-2'");
         same("cards.visa", Some("plain-visa-2"));
-
         set_current_connection_id(1);
         for sql in [
             "BEGIN",
@@ -2475,7 +2463,6 @@ mod tests {
         }
         run("DROP VAULT cards");
         assert_eq!(stored_rows(&replica, "cards"), None);
-
         drop((copied, replica));
         let (promoted, _copied) = open(&replica_path, ReplicationConfig::primary());
         assert_eq!(
@@ -2631,7 +2618,6 @@ mod tests {
         let received = replica.db().collection_contract("people").expect("graph");
         assert_eq!(received.graph_contract, Some(rules));
         assert!(replica.db().has_graph_rules());
-
         let edge = "INSERT INTO people EDGE (label, \"from\", \"to\")                     VALUES ('WORKS_AT', 'alice', 'acme')";
         for (connection, sql) in [
             (1, "BEGIN"),
@@ -2897,7 +2883,6 @@ mod tests {
         follow(&primary, &replica, &LogicalChangeApplier::new(0));
         assert_eq!(rows(&replica, "north"), 1);
         assert_eq!(stored_rows(&replica, "gone"), None);
-
         drop((copied, replica));
         let (promoted, _copied) = open(&replica_path, ReplicationConfig::primary());
         assert_eq!(rows(&promoted, "north"), 1);
@@ -2965,7 +2950,6 @@ mod tests {
         on(1, refresh).unwrap();
         follow(&primary, &replica, &applier);
         assert_eq!(ids(&replica), [1]);
-
         let definition = sent(&view(2));
         let rows = sent(refresh);
         for record in rows.iter().chain(&definition).chain(&rows) {
@@ -2973,7 +2957,6 @@ mod tests {
             assert_eq!(ids(&replica), [2]);
             assert_eq!(saved(&replica), Some(view(2)));
         }
-
         let store = replica.db().store();
         let record = definition.last().expect("definition");
         materialized_view::remove_by_name(&store, "one").unwrap();
@@ -2983,7 +2966,6 @@ mod tests {
         materialized_view::record_owner_tenant(&store, "one", "acme").unwrap();
         apply(record).expect("apply");
         assert!(ids(&replica).is_empty());
-
         on(2, "BEGIN").unwrap();
         on(2, refresh).unwrap();
         on(1, &view(3)).unwrap();
@@ -2992,7 +2974,6 @@ mod tests {
         assert_eq!(saved(&replica), Some(view(3)));
         assert_eq!(ids(&replica), ids(&primary));
         assert!(ids(&replica).is_empty());
-
         on(1, refresh).unwrap();
         on(2, "BEGIN").unwrap();
         on(2, refresh).unwrap();
@@ -3002,7 +2983,6 @@ mod tests {
         assert_eq!(stored_rows(&primary, "one"), None);
         assert_eq!(stored_rows(&replica, "one"), None);
         assert_eq!(saved(&replica), None);
-
         let mut definition = sent(&view(1));
         let record = definition.last_mut().expect("definition");
         let member = &mut record.refresh_records.as_mut().expect("members")[0];
@@ -3043,7 +3023,6 @@ mod tests {
         assert_eq!(ids(&replica, "some"), [id(1)]);
         run("CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE region = 'south'");
         assert_eq!(ids(&replica, "some"), [id(2)]);
-
         run("CREATE OR REPLACE MATERIALIZED VIEW some AS SELECT id FROM sales");
         run("REFRESH MATERIALIZED VIEW some");
         assert_eq!(ids(&replica, "some"), [id(1), id(2)]);
@@ -3170,7 +3149,6 @@ mod tests {
         }
         follow(&primary, &replica, &applier);
         assert_eq!(answer(&replica, "SELECT id FROM some").len(), 1);
-
         let sql = "CREATE OR REPLACE VIEW some AS SELECT id FROM sales WHERE id = 2";
         primary.execute_query(sql).expect(sql);
         for bytes in published(&primary, applier.last_applied_lsn()) {

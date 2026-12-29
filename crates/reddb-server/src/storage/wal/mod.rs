@@ -49,7 +49,6 @@ mod tests {
         if path.exists() {
             fs::remove_file(&path).unwrap();
         }
-
         {
             let mut writer = WalWriter::open(&path).unwrap();
 
@@ -66,7 +65,6 @@ mod tests {
             let rec3 = WalRecord::Commit { tx_id: 100 };
             writer.append(&rec3).unwrap();
         }
-
         {
             let reader = WalReader::open(&path).unwrap();
             let records: Vec<_> = reader.iter().map(|r| r.unwrap().1).collect();
@@ -96,7 +94,6 @@ mod tests {
                 _ => panic!("Wrong type"),
             }
         }
-
         if path.exists() {
             fs::remove_file(path).unwrap();
         }

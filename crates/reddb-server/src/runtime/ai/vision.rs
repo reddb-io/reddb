@@ -178,7 +178,6 @@ pub fn fetch_image_bytes(reference: &str) -> RedDBResult<Vec<u8>> {
             "vision image reference is empty".to_string(),
         ));
     }
-
     if reference.starts_with("http://") || reference.starts_with("https://") {
         crate::ai::validate_custom_provider_url(reference)?;
         return fetch_http_image(reference);
@@ -195,7 +194,6 @@ pub fn fetch_image_bytes(reference: &str) -> RedDBResult<Vec<u8>> {
         let path = rest.strip_prefix("localhost").unwrap_or(rest);
         return read_local_image(path);
     }
-
     read_local_image(reference)
 }
 

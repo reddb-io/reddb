@@ -69,14 +69,12 @@ impl PageRank {
                 converged: true,
             };
         }
-
         let mut outgoing: HashMap<String, Vec<String>> = HashMap::new();
         for node_id in &nodes {
             let edges = graph.outgoing_edges(node_id);
             let targets: Vec<String> = edges.into_iter().map(|(_, target, _)| target).collect();
             outgoing.insert(node_id.clone(), targets);
         }
-
         let initial_score = 1.0 / n as f64;
         let mut scores: HashMap<String, f64> =
             nodes.iter().map(|id| (id.clone(), initial_score)).collect();
@@ -88,10 +86,8 @@ impl PageRank {
         for iter in 0..self.max_iterations {
             iterations = iter + 1;
             let mut new_scores: HashMap<String, f64> = HashMap::new();
-
             for node_id in &nodes {
                 let mut score = teleport;
-
                 for (source_id, targets) in &outgoing {
                     if targets.contains(node_id) {
                         let source_score = scores.get(source_id).copied().unwrap_or(0.0);
@@ -104,7 +100,6 @@ impl PageRank {
 
                 new_scores.insert(node_id.clone(), score);
             }
-
             let dangling_sum: f64 = nodes
                 .iter()
                 .filter(|id| outgoing.get(*id).map(|v| v.is_empty()).unwrap_or(true))
@@ -115,7 +110,6 @@ impl PageRank {
             for score in new_scores.values_mut() {
                 *score += dangling_contrib;
             }
-
             let diff: f64 = nodes
                 .iter()
                 .map(|id| {
@@ -205,21 +199,18 @@ impl PersonalizedPageRank {
                 converged: true,
             };
         }
-
         let seed_weights: HashMap<String, f64> = self
             .seeds
             .iter()
             .zip(self.weights.iter())
             .map(|(s, w)| (s.clone(), *w))
             .collect();
-
         let mut outgoing: HashMap<String, Vec<String>> = HashMap::new();
         for node_id in &nodes {
             let edges = graph.outgoing_edges(node_id);
             let targets: Vec<String> = edges.into_iter().map(|(_, target, _)| target).collect();
             outgoing.insert(node_id.clone(), targets);
         }
-
         let mut scores: HashMap<String, f64> = HashMap::new();
         for node_id in &nodes {
             let initial = seed_weights.get(node_id).copied().unwrap_or(0.0);
@@ -232,12 +223,10 @@ impl PersonalizedPageRank {
         for iter in 0..self.max_iterations {
             iterations = iter + 1;
             let mut new_scores: HashMap<String, f64> = HashMap::new();
-
             for node_id in &nodes {
                 let teleport =
                     (1.0 - self.alpha) * seed_weights.get(node_id).copied().unwrap_or(0.0);
                 let mut score = teleport;
-
                 for (source_id, targets) in &outgoing {
                     if targets.contains(node_id) {
                         let source_score = scores.get(source_id).copied().unwrap_or(0.0);
@@ -250,7 +239,6 @@ impl PersonalizedPageRank {
 
                 new_scores.insert(node_id.clone(), score);
             }
-
             let dangling_sum: f64 = nodes
                 .iter()
                 .filter(|id| outgoing.get(*id).map(|v| v.is_empty()).unwrap_or(true))
@@ -262,7 +250,6 @@ impl PersonalizedPageRank {
                     *score += self.alpha * dangling_sum * weight;
                 }
             }
-
             let diff: f64 = nodes
                 .iter()
                 .map(|id| {

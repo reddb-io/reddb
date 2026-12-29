@@ -244,7 +244,6 @@ fn parse_geo_compare_expr_ordered<'a>(
             region,
         });
     }
-
     if !matches!(op, CompareOp::Lt | CompareOp::Le) {
         return None;
     }
@@ -863,7 +862,6 @@ impl DocBitmapQuery {
         if raw_names.is_empty() || matches!(raw_expr, BitmapExpr::Uncertain) {
             return None;
         }
-
         let mut order: Vec<usize> = (0..raw_names.len()).collect();
         order.sort_by(|&a, &b| raw_names[a].cmp(&raw_names[b]));
         let mut remap = vec![0usize; raw_names.len()];
@@ -1880,7 +1878,6 @@ impl DocBitmapCache {
     ) -> AdmissionDecision {
         let mut guard = self.inner.lock();
         let pressure_q = guard.pressure_quarters;
-
         let mut evicted_stale = false;
         if let Some(slot) = guard.slots.get_mut(collection) {
             if let Some(existing) = slot.index.as_ref() {
@@ -1902,7 +1899,6 @@ impl DocBitmapCache {
 
         let current_bytes = self.bytes_in_use.load(Ordering::Relaxed) as usize;
         let slot = guard.slots.entry(collection.to_owned()).or_default();
-
         if slot.last_backing_revision != backing_revision {
             if slot.pending_hits > 0 {
                 slot.churn_strikes = slot.churn_strikes.saturating_add(1).min(4);
@@ -1911,7 +1907,6 @@ impl DocBitmapCache {
             slot.pending_signature = None;
             slot.pending_hits = 0;
         }
-
         if let Some(existing) = slot.index.as_ref() {
             let sig = query.signature();
             let covered = existing.covers(query);
@@ -1939,7 +1934,6 @@ impl DocBitmapCache {
                 covered,
             };
         }
-
         if !allow_learn || pressure_q <= 1 || global_budget == 0 {
             return AdmissionDecision::SkipToRowScan;
         }
@@ -2123,7 +2117,6 @@ fn extract_rdoc_row_fields(
         }
         bloom
     };
-
     let mut offsets = [None; MAX_BITMAP_FIELDS];
     let mut duplicate = false;
     reddb_types::document_body_codec::visit_field_offsets_with_dict(body, None, |name, offset| {
@@ -2308,7 +2301,6 @@ pub(crate) fn try_count_document_ge(
     if plan.level != 3 {
         return None;
     }
-
     let store = db.store();
     let fence = store.vault_publication_lock.try_lock()?;
     if !std::ptr::eq(manager, store.get_collection(table)?.as_ref()) {
@@ -2391,7 +2383,6 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
     } else {
         DEFAULT_GLOBAL_BUDGET_BYTES
     };
-
     if geo_envelope_enabled()
         && !crate::runtime::impl_core::current_snapshot_requires_index_fallback()
     {
@@ -2589,7 +2580,6 @@ fn execute_learn_scan(
         if stopped_early {
             break;
         }
-
         if learn_valid {
             match cursor.immutable_leaf_position()? {
                 Some((leaf_page, cells, slot_idx)) if cells > 0 => {
@@ -2643,7 +2633,6 @@ fn execute_learn_scan(
             }
         }
         seen_base += 1;
-
         if resident_iter.peek() == Some(&base_id) {
             resident_iter.next();
             if let Some(keep) = view.visit_resident(base_id, limit_bytes, |res_entity| {
@@ -2678,7 +2667,6 @@ fn execute_learn_scan(
             }
         }
     }
-
     let complete = !stopped_early
         && learn_valid
         && current_leaf_left == 0
@@ -2738,7 +2726,6 @@ fn execute_probe_scan(
             rows_skipped += leaf.slots as u64;
             continue;
         }
-
         let leaf_first_id = EntityId::new(leaf.first);
         while let Some(&res_id) = resident_iter.peek() {
             if res_id >= leaf_first_id {
@@ -2757,7 +2744,6 @@ fn execute_probe_scan(
                 }
             }
         }
-
         let gap = last_visited_leaf.map_or(usize::MAX, |prev| leaf_idx - prev - 1);
         if leaf_idx == 0 {
             cursor = Some(source.cursor()?);
@@ -2821,7 +2807,6 @@ fn execute_probe_scan(
                     "truncated leaf before candidate bitmap slot",
                 ))
             })?;
-
             while let Some(&res_id) = resident_iter.peek() {
                 if res_id >= base_id {
                     break;
@@ -2839,7 +2824,6 @@ fn execute_probe_scan(
                     }
                 }
             }
-
             if resident_iter.peek() == Some(&base_id) {
                 resident_iter.next();
                 c.skip_record()?;
@@ -3463,7 +3447,6 @@ mod tests {
     #[test]
     fn frozen_rdoc_collision_disjoint_null_exceptions_overlay_and_corruption() {
         assert_eq!(field_name_bloom("coupon"), field_name_bloom("xpx"));
-
         let mut docs: Vec<(u64, Vec<(&str, Value)>)> = Vec::new();
         for i in 0..320u64 {
             let id = (i + 1) * 3;
@@ -3491,7 +3474,6 @@ mod tests {
 
         let (store, source) = build_sealed_paged_docs(&docs);
         let empty_overlay = Arc::new(FrozenOverlay::new());
-
         let f_coupon = Filter::IsNotNull(col("coupon"));
         let q_coupon = DocBitmapQuery::compile(&f_coupon, "docs", "docs").unwrap();
         let idx_coupon = learn_from_frozen_source(
@@ -3531,7 +3513,6 @@ mod tests {
             "exact mask must read 0 pages on bloom collision"
         );
         assert!(mask_hits.is_empty());
-
         let f_disjoint = Filter::And(
             Box::new(Filter::IsNotNull(col("left_only"))),
             Box::new(Filter::IsNotNull(col("right_only"))),
@@ -3561,7 +3542,6 @@ mod tests {
         .expect("probe disjoint");
         assert_eq!(decoded_disjoint, 0);
         assert_eq!(store.read_count(), 0);
-
         let f_score_seed = Filter::Compare {
             field: col("score"),
             op: CompareOp::Lt,
@@ -3636,7 +3616,6 @@ mod tests {
                 );
             }
         }
-
         let mut overlay = FrozenOverlay::new();
         overlay.insert(EntityId::new(3), None);
         overlay.insert(
@@ -3654,7 +3633,6 @@ mod tests {
             ))),
         );
         let overlay = Arc::new(overlay);
-
         let mut coupon_with_ov = Vec::new();
         probe_frozen_source(
             &source,
@@ -3676,7 +3654,6 @@ mod tests {
             coupon_with_ov,
             scan_oracle_ids(&source, &overlay, &f_coupon)
         );
-
         let idx_score = learn_from_frozen_source(
             &source,
             &empty_overlay,
@@ -3707,7 +3684,6 @@ mod tests {
             score_with_ov,
             scan_oracle_ids(&source, &overlay, &f_score_seed)
         );
-
         store.corrupt_first_leaf();
         let probe_res = probe_frozen_source(
             &source,
@@ -3786,10 +3762,8 @@ mod tests {
                 other => panic!("unexpected count result for `{sql}`: {other:?}"),
             }
         };
-
         let before = doc_bitmap_cache_stats_snapshot();
         assert_eq!(rt.db().doc_bitmap_cache().cached_level("orders"), None);
-
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 8"),
             17
@@ -3799,7 +3773,6 @@ mod tests {
             before.learns_total,
             "first one-off query must not pay learn cost"
         );
-
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 8"),
             17
@@ -3817,7 +3790,6 @@ mod tests {
             rt.memory_accounting().used_bytes(MemoryPool::IndexMemory) >= cached_bytes,
             "document bitmap payload must be charged into MemoryPool::IndexMemory"
         );
-
         let pre_hit = doc_bitmap_cache_stats_snapshot();
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
@@ -3830,7 +3802,6 @@ mod tests {
         let post_hit = doc_bitmap_cache_stats_snapshot();
         assert!(post_hit.hits_total >= pre_hit.hits_total + 2);
         assert!(post_hit.rows_skipped_total > pre_hit.rows_skipped_total);
-
         let pre_absent = doc_bitmap_cache_stats_snapshot();
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE zzz = 'absent'"),
@@ -3840,7 +3811,6 @@ mod tests {
         assert!(post_absent.hits_total > pre_absent.hits_total);
         assert!(post_absent.pages_skipped_total > pre_absent.pages_skipped_total);
         assert_eq!(rt.db().doc_bitmap_cache().cached_level("orders"), Some(3));
-
         let pre_dense = doc_bitmap_cache_stats_snapshot();
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score >= 0"),
@@ -3850,7 +3820,6 @@ mod tests {
             doc_bitmap_cache_stats_snapshot().dense_fallbacks_total
                 > pre_dense.dense_fallbacks_total
         );
-
         rt.execute_query(r#"INSERT INTO orders DOCUMENT VALUES ({"score":2,"region":"ba"})"#)
             .expect("insert live overlay match");
         assert_eq!(
@@ -3867,7 +3836,6 @@ mod tests {
             count_query("SELECT COUNT(*) AS n FROM orders WHERE zzz = 'absent'"),
             1
         );
-
         let bytes_l3 = rt.db().doc_bitmap_cache_bytes_in_use();
         let freed_q3 = rt.db().shed_doc_bitmap_cache_under_pressure(3);
         assert!(freed_q3 > 0);
@@ -3896,7 +3864,6 @@ mod tests {
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
             12
         );
-
         rt.db().shed_doc_bitmap_cache_under_pressure(4);
         assert_eq!(
             count_query("SELECT COUNT(*) AS n FROM orders WHERE score < 5"),
@@ -3918,7 +3885,6 @@ mod tests {
             doc_bitmap_cache_stats_snapshot().evictions_total > pre_ckpt_evict,
             "checkpoint publishing a new root/revision must invalidate stale bitmap index"
         );
-
         {
             let _disabled = ScopedDocBitmapCacheOverride::force(false);
             let snap_pre = doc_bitmap_cache_stats_snapshot();
@@ -4017,7 +3983,6 @@ mod tests {
             after_poly.rows_pruned_total > before.rows_pruned_total,
             "expected off-region rows skipped by 8-sided convex envelope"
         );
-
         let learns_before_move = doc_bitmap_cache_stats_snapshot().learns_total;
         let pruned_before_move = after_poly.pages_pruned_total;
         assert_eq!(
@@ -4035,7 +4000,6 @@ mod tests {
             geo_envelope_stats_snapshot().pages_pruned_total > pruned_before_move,
             "radius query must also prune non-intersecting leaves"
         );
-
         let pruned_before_search = geo_envelope_stats_snapshot().pages_pruned_total;
         let bbox_res = rt
             .execute_query(
@@ -4044,7 +4008,6 @@ mod tests {
             .expect("spatial bbox");
         assert_eq!(bbox_res.result.records.len(), 20);
         assert!(geo_envelope_stats_snapshot().pages_pruned_total > pruned_before_search);
-
         let live_body = format!(
             r#"{{"loc":{{"lat":{},"lon":{}}},"h3_r7":{cell_ne},"pad":"live_overlay"}}"#,
             sp_ne.0, sp_ne.1
@@ -4052,7 +4015,6 @@ mod tests {
         rt.execute_query(&format!("INSERT INTO places DOCUMENT VALUES ({live_body})"))
             .expect("insert live overlay point");
         assert_eq!(count_query(poly_ne_sql), 21);
-
         let before_hollow = geo_envelope_stats_snapshot().hollow_fallbacks_total;
         let all_box_sql = "SELECT COUNT(*) AS n FROM places WHERE GEO_WITHIN(loc, POLYGON((-24.0 -47.0), (-23.0 -47.0), (-23.0 -46.0), (-24.0 -46.0)))";
         assert_eq!(count_query(all_box_sql), 361);
@@ -4060,7 +4022,6 @@ mod tests {
             geo_envelope_stats_snapshot().hollow_fallbacks_total > before_hollow,
             "non-selective spatial scan must increment hollow_fallbacks_total"
         );
-
         let before_h3 = geo_envelope_stats_snapshot();
         let h3_sql = format!("SELECT COUNT(*) AS n FROM places WHERE h3_r7 = {cell_ne}");
         for _ in 0..3 {
@@ -4075,7 +4036,6 @@ mod tests {
             after_h3.h3_pages_pruned_total > before_h3.h3_pages_pruned_total,
             "expected non-matching leaves skipped via stored H3 cell Bloom"
         );
-
         rt.execute_query("CREATE INDEX idx_places_h3 ON places (loc) USING H3 (7)")
             .expect("create H3 index");
         let before_idx_h3 = geo_envelope_stats_snapshot().h3_reuses_total;
@@ -4084,7 +4044,6 @@ mod tests {
             geo_envelope_stats_snapshot().h3_reuses_total > before_idx_h3,
             "Document aggregate with existing H3 index must reuse IndexStore H3 cover"
         );
-
         {
             let _off = ScopedGeoEnvelopeOverride::force(false);
             let pre_off = geo_envelope_stats_snapshot();

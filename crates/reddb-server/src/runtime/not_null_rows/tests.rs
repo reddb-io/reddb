@@ -169,7 +169,6 @@ fn a_new_not_null_column_needs_a_value_for_every_row() {
     run(&runtime, ADD);
     let insert = "INSERT INTO t (id, m) VALUES (1, 1)";
     assert!(refusal(&runtime, insert).contains("'n'"));
-
     run(&runtime, "CREATE DOCUMENT d");
     run(
         &runtime,

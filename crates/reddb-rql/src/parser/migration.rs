@@ -13,7 +13,6 @@ impl<'a> Parser<'a> {
         let mut depends_on: Vec<String> = Vec::new();
         let mut batch_size: Option<u64> = None;
         let mut no_rollback = false;
-
         loop {
             if self.consume_ident_ci("DEPENDS")? {
                 self.expect(Token::On)?;
@@ -45,9 +44,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         let _ = self.consume(&Token::As)?;
-
         let body = self.collect_remaining_input()?;
 
         Ok(QueryExpr::CreateMigration(CreateMigrationQuery {
@@ -74,7 +71,6 @@ impl<'a> Parser<'a> {
             let name = self.expect_ident()?;
             ApplyMigrationTarget::Named(name)
         };
-
         let for_tenant = if self.consume(&Token::For)? {
             if !self.consume_ident_ci("TENANT")? {
                 return Err(ParseError::expected(

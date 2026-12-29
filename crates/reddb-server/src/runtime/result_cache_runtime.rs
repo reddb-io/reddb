@@ -1200,7 +1200,6 @@ mod vector_tests {
         assert!(!search().cache_hit);
         drop(promotion);
         assert!(!rt.inner.result_blob_entries.read().4.contains(&key));
-
         assert!(!search().cache_hit);
         assert!(rt.inner.result_blob_entries.read().4.contains(&key));
         assert!(search().cache_hit);
@@ -1330,7 +1329,6 @@ mod crash_tests {
             hits + 1,
             "no stored answer"
         );
-
         let (asks_tx, asks_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let (read_tx, read_rx) = mpsc::channel();
@@ -1344,7 +1342,6 @@ mod crash_tests {
             let _ = read_tx.send(rows);
         });
         asks_rx.recv_timeout(LIMIT).expect("question");
-
         let (drop_tx, drop_rx) = mpsc::channel();
         let writer = runtime.clone();
         std::thread::spawn(move || {
@@ -1377,7 +1374,6 @@ mod crash_tests {
         let entry = entries.0.values().next().expect("cached result");
         let bytes = super::encode_result_cache_payload(entry).expect("encode");
         assert!(super::decode_result_cache_payload(&bytes).is_some());
-
         let mut old = b"RDRC0002".to_vec();
         old.extend_from_slice(&bytes[super::RESULT_CACHE_PAYLOAD_MAGIC.len() + 4..]);
         assert!(super::decode_result_cache_payload(&old).is_none());
@@ -1444,7 +1440,6 @@ mod crash_tests {
     fn a_statement_leaves_the_durable_tier_to_the_sweeper() {
         use std::sync::atomic::Ordering;
         use std::time::Instant;
-
         let mut runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         runtime.stop_background_tasks_for_test();
         for sql in [
@@ -1693,7 +1688,6 @@ mod crash_tests {
                 .send(result)
                 .expect("report cache publication result");
         });
-
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if runtime.inner.result_blob_promotion.try_lock().is_none() {

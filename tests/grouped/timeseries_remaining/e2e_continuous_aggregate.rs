@@ -86,12 +86,10 @@ fn drop_removes_aggregate_from_list() {
 fn refresh_absorbs_rows_and_query_returns_aggregate() {
     let rt = rt();
     let q = &rt;
-
     q.execute(ExecuteQueryInput {
         query: "CREATE TABLE metrics (ts BIGINT, load DOUBLE)".into(),
     })
     .expect("create source ok");
-
     q.execute(ExecuteQueryInput {
         query: "INSERT INTO metrics (ts, load) VALUES (1000000000, 10.0)".into(),
     })
@@ -100,14 +98,12 @@ fn refresh_absorbs_rows_and_query_returns_aggregate() {
         query: "INSERT INTO metrics (ts, load) VALUES (2000000000, 20.0)".into(),
     })
     .expect("insert row2");
-
     q.execute(ExecuteQueryInput {
         query: "SELECT CA_REGISTER('avg_load', 'metrics', '5s', \
                 'avg_load', 'avg', 'load', '0s', '365d') AS ok"
             .into(),
     })
     .expect("register ok");
-
     let now_ns: i64 = 3_600_000_000_000;
     let r = q
         .execute(ExecuteQueryInput {
@@ -119,7 +115,6 @@ fn refresh_absorbs_rows_and_query_returns_aggregate() {
         matches!(absorbed, Value::Integer(n) if *n >= 2),
         "expected >= 2 rows absorbed, got {absorbed:?}"
     );
-
     let r = q
         .execute(ExecuteQueryInput {
             query: "SELECT CA_QUERY('avg_load', 0, 'avg_load') AS v".into(),

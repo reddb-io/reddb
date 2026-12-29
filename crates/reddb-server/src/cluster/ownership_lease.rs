@@ -156,7 +156,6 @@ impl OwnershipLease {
             ttl_ms,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn grant_at_clock(
         supervisor_term: SupervisorTerm,
@@ -536,7 +535,6 @@ pub fn admit_durable_write<'c>(
             version: range.version(),
         });
     }
-
     let covered = held_lease.is_some();
 
     let mode = if covered {
@@ -858,14 +856,12 @@ mod tests {
         let now = 2_000;
         let term = SupervisorTerm::genesis();
         let epoch = OwnershipEpoch::initial();
-
         assert!(owner
             .admit_request(RangeRequest::StaleRead, term, epoch, now)
             .is_ok());
         assert!(owner
             .admit_request(RangeRequest::ReplicationCatchUp, term, epoch, now)
             .is_ok());
-
         let err = owner
             .admit_request(RangeRequest::DurableWrite, term, epoch, now)
             .unwrap_err();
@@ -1099,7 +1095,6 @@ mod tests {
         let (catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let mut owner = LeasedOwner::with_lease(lease_for(&orders, "CN=node-a", 1_000));
         let term = SupervisorTerm::genesis();
-
         assert!(admit_durable_write(
             &catalog,
             &owner,

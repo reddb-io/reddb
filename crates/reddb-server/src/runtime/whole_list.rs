@@ -40,7 +40,6 @@ impl RedDBRuntime {
                  {MAX_PENDING_RECORDS} in one call"
             )));
         }
-
         let _request = (current_connection_id() == 0).then(|| RequestConnection::enter(self));
         let connection = current_connection_id();
         if self.connection_in_transaction(connection) {

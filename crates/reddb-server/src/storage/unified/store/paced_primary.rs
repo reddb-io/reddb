@@ -399,7 +399,6 @@ impl StagedIndexCollector {
         for (name, spec, run) in self.sec_builds {
             sec_trees.push((name, spec, UnifiedStore::new_derived_btree(pager)?, run));
         }
-
         let mut sorted_runs: Vec<(Arc<BTree>, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
         let mut spilled_runs: Vec<(Arc<BTree>, StagedPostingRun)> = Vec::new();
 
@@ -564,7 +563,6 @@ impl PreparedCollection {
 
         let specs_guard = store.secondary_index_specs.read();
         let specs = specs_guard.get(&self.collection);
-
         let mut active_secondary_names: Vec<String> = Vec::new();
         let mut relabeled: HashMap<String, SecondaryIndexIdentity> = HashMap::new();
         let mut can_reuse_key_index = self.key_index.as_ref().is_some_and(|pki| {
@@ -608,7 +606,6 @@ impl PreparedCollection {
                     secondary,
                 }
             };
-
         if delta_ids.is_empty() {
             let key_index = if can_reuse_key_index {
                 self.key_index
@@ -647,7 +644,6 @@ impl PreparedCollection {
             let old_bytes = probe
                 .get(&key_bytes, read_limit)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-
             let mut current_entity = manager.get_with(id, |entity| entity.clone());
             let mut current_metadata = if current_entity.is_some() {
                 manager.get_metadata(id)
@@ -664,7 +660,6 @@ impl PreparedCollection {
                     current_metadata = manager.try_get_metadata(id, read_limit)?;
                 }
             }
-
             let mut old_entity: Option<UnifiedEntity> = None;
             let need_old_decode = old_bytes.is_some()
                 && (can_reuse_key_index
@@ -815,11 +810,9 @@ impl PreparedCollection {
             }
         }
         drop(probe);
-
         if can_reuse_key_index && !postings.is_empty() && !postings.matches_its_trees()? {
             can_reuse_key_index = false;
         }
-
         let mut batch = Vec::new();
         let mut batch_bytes = 0usize;
         for (key, value) in upserts {
@@ -894,7 +887,6 @@ impl PreparedCollection {
             #[cfg(test)]
             fire_catchup_pass_hook(&self.collection, pass);
             let pass_started = std::time::Instant::now();
-
             let snapshot_state = {
                 let _publication = store.vault_publication_lock.lock();
                 let (_, excluded, untracked_visibility_revision) =
@@ -1009,7 +1001,6 @@ impl PreparedCollection {
             ) = snapshot_state;
             let delta_len = delta_ids.len();
             let next_removed_set: HashSet<EntityId> = next_removed_vec.into_iter().collect();
-
             let mut can_reuse_key_index = self.key_index.as_ref().is_some_and(|pki| {
                 let Some(specs) = specs.as_ref() else {
                     return true;
@@ -1024,7 +1015,6 @@ impl PreparedCollection {
                 }
                 true
             });
-
             let mut upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             let mut deletes: Vec<EntityId> = Vec::new();
             let mut next_deferred_rows: Vec<EntityId> = Vec::new();
@@ -1039,7 +1029,6 @@ impl PreparedCollection {
                 let old_bytes = probe
                     .get(&key_bytes, read_limit)
                     .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-
                 let mut current_entity = manager.get_with(id, |entity| entity.clone());
                 let mut current_metadata = if current_entity.is_some() {
                     manager.get_metadata(id)
@@ -1056,7 +1045,6 @@ impl PreparedCollection {
                         current_metadata = manager.try_get_metadata(id, read_limit)?;
                     }
                 }
-
                 let mut old_entity: Option<UnifiedEntity> = None;
                 let need_old_decode = old_bytes.is_some()
                     && (can_reuse_key_index
@@ -1224,7 +1212,6 @@ impl PreparedCollection {
             if can_reuse_key_index && !postings.is_empty() && !postings.matches_its_trees()? {
                 can_reuse_key_index = false;
             }
-
             let postings_for_epoch = if can_reuse_key_index && !postings.is_empty() {
                 Some(postings)
             } else {
@@ -1267,7 +1254,6 @@ impl PreparedCollection {
                 t.catchup_rows_applied = t.catchup_rows_applied.saturating_add(delta_len as u64);
             }
         }
-
         let _publication = store.vault_publication_lock.lock();
         let Some(mutated_ids) = (match &self._staging_first_pub_guard {
             Some(guard) => guard
@@ -1360,7 +1346,6 @@ impl UnifiedStore {
             .resident_memory_bytes_max
             .and_then(|limit| usize::try_from(limit).ok())
             .unwrap_or(usize::MAX);
-
         let (
             candidates,
             sparse_delta_candidates,
@@ -1502,7 +1487,6 @@ impl UnifiedStore {
             let mut t = self.paced_primary_telemetry.lock();
             t.eligible = t.eligible.saturating_add(candidates.len() as u64);
         }
-
         let mut prepared_collections = HashMap::with_capacity(candidates.len());
         for candidate in candidates {
             let last = self
@@ -1531,7 +1515,6 @@ impl UnifiedStore {
                 prepared_collections.insert(staged.collection.clone(), staged);
             }
         }
-
         let mut prepared_sparse_deltas = HashMap::with_capacity(sparse_delta_candidates.len());
         for (name, manager) in sparse_delta_candidates {
             if let Some(delta) = self.prepare_sparse_cold_delta(&name, &manager, budget)? {
@@ -1565,7 +1548,6 @@ impl UnifiedStore {
     ) -> Result<Option<PreparedCollection>, StoreError> {
         #[cfg(test)]
         super::impl_pages::note_staged_copy(&candidate.collection);
-
         let mut resident_ids: Vec<EntityId> = Vec::new();
         candidate.manager.for_each_entity(|entity| {
             resident_ids.push(entity.id);
@@ -1579,7 +1561,6 @@ impl UnifiedStore {
         let mut snapshot_deferred_rows: Vec<EntityId> = Vec::new();
         let mut deferred_overflow = false;
         let mut staged_entity_count: u64 = 0;
-
         let mut index_collector = self
             .config
             .resident_memory_bytes_max
@@ -1658,7 +1639,6 @@ impl UnifiedStore {
                 None => Ok(None),
             }
         };
-
         let base = candidate.base.take();
         if let Some(base) = base {
             let mut cursor = base.cursor()?;
@@ -1758,7 +1738,6 @@ impl UnifiedStore {
                 guard.drain_if_needed();
             }
         }
-
         let key_index = match index_collector {
             Some(collector) => Some(collector.finish(self, pager, index_batch)?),
             None => None,
@@ -1780,7 +1759,6 @@ impl UnifiedStore {
             staged_entity_count,
             _staging_first_pub_guard: candidate._staging_first_pub_guard,
         };
-
         if !prepared.catch_up_off_lock_bounded(
             self,
             &candidate.manager,
@@ -2120,7 +2098,6 @@ mod tests {
             .expect("rows");
             rt.checkpoint().expect("publish the table");
             rt.checkpoint().expect("publish its indexes");
-
             let (id, engine, condition) = if fast {
                 (7, "runtime-dml-fast", "id = 7")
             } else {
@@ -2397,7 +2374,6 @@ mod tests {
                 (before.off_lock_consumed + 1, before.off_lock_aborted),
                 "the prepared work was thrown away"
             );
-
             let copy = tempfile::tempdir().expect("copy directory");
             for file in std::fs::read_dir(dir.path()).expect("list files") {
                 let file = file.expect("file");
@@ -2458,7 +2434,6 @@ mod tests {
             insert_rows(&rt, "late", 0..2_048);
             rt.checkpoint().expect("publish the table");
             insert_rows(&rt, "late", 2_048..3_072);
-
             let store = rt.db().store();
             let manager = store.get_collection("late").expect("collection");
             let mut ids = Vec::new();
@@ -2509,7 +2484,6 @@ mod tests {
                     &HashMap::new(),
                 )
                 .expect("publication");
-
             let copy = tempfile::tempdir().expect("copy directory");
             for file in std::fs::read_dir(dir.path()).expect("list files") {
                 let file = file.expect("file");
@@ -2586,7 +2560,6 @@ mod tests {
                         "{tbl} secondary index should be staged"
                     );
                 }
-
                 for tbl in ["multi_a", "multi_b"] {
                     for id in rows..rows + 64 {
                         rt.execute_query(&format!(
@@ -2625,7 +2598,6 @@ mod tests {
 
                 rt.graceful_shutdown(false).expect("shutdown");
             }
-
             {
                 let rt = open_disk_runtime(&path);
                 for tbl in ["multi_a", "multi_b"] {
@@ -2753,7 +2725,6 @@ mod tests {
                         }
                         (inserted, max_write_ms)
                     });
-
                 std::thread::sleep(Duration::from_millis(20));
                 super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
                 let cp_started = Instant::now();
@@ -2789,7 +2760,6 @@ mod tests {
 
                 rt.graceful_shutdown(false).expect("shutdown");
             }
-
             {
                 let rt = open_disk_runtime(&path);
                 let hot_cnt = rt
@@ -2858,7 +2828,6 @@ mod tests {
                 rt.execute_query("CREATE INDEX idx_mvcc_grp ON mvcc_t (grp)")
                     .expect("create index");
                 insert_rows(&rt, "mvcc_t", 0..base_rows);
-
                 set_current_connection_id(101);
                 rt.execute_query("BEGIN").expect("begin c1");
                 rt.execute_query(&format!(
@@ -2868,7 +2837,6 @@ mod tests {
                 .expect("c1 insert");
                 rt.execute_query("UPDATE mvcc_t SET grp = 41, val = 'c1-upd' WHERE id = 1")
                     .expect("c1 update");
-
                 set_current_connection_id(102);
                 rt.execute_query("BEGIN").expect("begin c2");
                 rt.execute_query(&format!(
@@ -2879,17 +2847,14 @@ mod tests {
                 rt.execute_query("UPDATE mvcc_t SET grp = 42, val = 'c2-upd' WHERE id = 2")
                     .expect("c2 update");
                 clear_current_connection_id();
-
                 let store = rt.db().store();
                 let prepared = store
                     .prepare_paced_primary(32 * 1024 * 1024)
                     .expect("stage")
                     .expect("expected staged mvcc_t");
                 assert!(prepared.collections.contains_key("mvcc_t"));
-
                 set_current_connection_id(101);
                 rt.execute_query("COMMIT").expect("commit c1");
-
                 set_current_connection_id(103);
                 rt.execute_query("BEGIN").expect("begin c3");
                 rt.execute_query(&format!(
@@ -2898,7 +2863,6 @@ mod tests {
                 ))
                 .expect("c3 insert");
                 clear_current_connection_id();
-
                 store
                     .persist_checkpoint(
                         false,
@@ -2908,13 +2872,11 @@ mod tests {
                         &HashMap::new(),
                     )
                     .expect("publish checkpoint");
-
                 set_current_connection_id(102);
                 rt.execute_query("ROLLBACK").expect("rollback c2");
                 set_current_connection_id(103);
                 rt.execute_query("COMMIT").expect("commit c3");
                 clear_current_connection_id();
-
                 let c1 = rt
                     .execute_query("SELECT id FROM mvcc_t WHERE grp = 41 ORDER BY id")
                     .expect("c1 query")
@@ -2939,7 +2901,6 @@ mod tests {
                 rt.checkpoint().expect("second checkpoint");
                 rt.graceful_shutdown(false).expect("shutdown");
             }
-
             {
                 let rt = open_disk_runtime(&path);
                 let mut by_grp: BTreeMap<i64, usize> = BTreeMap::new();
@@ -3162,7 +3123,6 @@ mod tests {
                 assert_eq!(tel.cut_aborted_delta_limit, 0);
                 assert_eq!(tel.cut_aborted_journal_lost, 0);
             }
-
             let reopened = open_disk_runtime(&path);
             let expected_count = total_inserted - 10;
             let cnt = reopened
@@ -3244,10 +3204,8 @@ mod tests {
                     "expected abort telemetry counter, got {tel:?}"
                 );
                 assert!(tel.last_fallback_reason.is_some());
-
                 rt.checkpoint().expect("fallback authoritative checkpoint");
             }
-
             let reopened = open_disk_runtime(&path);
             let cnt = reopened
                 .execute_query("SELECT COUNT(*) AS c FROM overflow_tbl")

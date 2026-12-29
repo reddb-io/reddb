@@ -193,7 +193,6 @@ fn composite_lookup_parts(
 )> {
     use reddb_rql::ast::FieldRef;
     use reddb_types::CanonicalKey;
-
     let extract_eq = |f: &Filter| -> Option<(String, CanonicalKey)> {
         let Filter::Compare {
             field,
@@ -751,7 +750,6 @@ fn try_composite_skip_scan_lookup(
             }
             continue;
         }
-
         let mut merged = Vec::new();
         let mut total_stats = super::super::index_store::SkipScanStats::default();
         let mut complete = true;
@@ -1134,7 +1132,6 @@ pub(crate) fn extract_cross_index_predicates<'a>(
     let Filter::And(left, right) = filter else {
         return None;
     };
-
     if is_range_filter_with_sorted_index(right, table, idx_store) {
         if let Some((col, bytes)) = super::helpers::extract_index_candidate(left) {
             if idx_store.find_hash_index_for_column(table, &col).is_some() {
@@ -1142,7 +1139,6 @@ pub(crate) fn extract_cross_index_predicates<'a>(
             }
         }
     }
-
     if is_range_filter_with_sorted_index(left, table, idx_store) {
         if let Some((col, bytes)) = super::helpers::extract_index_candidate(right) {
             if idx_store.find_hash_index_for_column(table, &col).is_some() {
@@ -1150,7 +1146,6 @@ pub(crate) fn extract_cross_index_predicates<'a>(
             }
         }
     }
-
     extract_cross_index_predicates(left, table, idx_store)
         .or_else(|| extract_cross_index_predicates(right, table, idx_store))
 }
@@ -1316,7 +1311,6 @@ mod tests {
             op: CompareOp::Ge,
             value: Value::Integer(10),
         };
-
         assert!(
             try_sorted_index_lookup(&filter, "metrics", &idx_store, None)
                 .expect("candidate admission")
@@ -1411,17 +1405,14 @@ mod tests {
             low: Value::Integer(1),
             high: Value::Integer(1000),
         };
-
         let all = try_sorted_index_lookup(&filter, "t", &idx_store, None)
             .expect("candidate admission")
             .expect("should use sorted index");
         assert_eq!(all.len(), 1000);
-
         let limited = try_sorted_index_lookup(&filter, "t", &idx_store, Some(10))
             .expect("candidate admission")
             .expect("should use sorted index with limit");
         assert_eq!(limited.len(), 10);
-
         let all_set: std::collections::HashSet<u64> = all.iter().map(|id| id.raw()).collect();
         for id in limited.iter() {
             assert!(
@@ -1449,14 +1440,12 @@ mod tests {
             low: Value::Integer(1),
             high: Value::Integer(210_000),
         };
-
         assert!(
             try_sorted_index_lookup(&filter, "t", &idx_store, None)
                 .expect("candidate admission")
                 .is_none(),
             "should fall back to full scan when > 200K results and no limit"
         );
-
         let limited = try_sorted_index_lookup(&filter, "t", &idx_store, Some(100))
             .expect("candidate admission")
             .expect("should use sorted index with limit even when total > 200K");
@@ -1561,7 +1550,6 @@ mod tests {
                 "CREATE INDEX idx_region_created ON orders (region, created_at) USING BTREE",
             )
             .expect("composite index");
-
         let mut expected_250 = Vec::new();
         let mut expected_between = Vec::new();
         let mut expected_lt_2 = Vec::new();
@@ -1609,7 +1597,6 @@ mod tests {
         expected_lt_2.sort_unstable();
         expected_r2_r4.sort_unstable();
         expected_in.sort_unstable();
-
         let _ = take_last_resident_skip_scan_stats();
         let got = query_i64_col(
             &runtime,
@@ -1620,7 +1607,6 @@ mod tests {
         let stats = take_last_resident_skip_scan_stats().expect("resident skip scan stats");
         assert_eq!(stats.prefix_jumps, 9);
         assert!(stats.keys_visited < 40, "got {}", stats.keys_visited);
-
         let got = query_i64_col(
             &runtime,
             "SELECT amount FROM orders WHERE created_at BETWEEN 10 AND 12 ORDER BY amount",
@@ -1629,7 +1615,6 @@ mod tests {
         assert_eq!(got, expected_between);
         let stats = take_last_resident_skip_scan_stats().expect("between skip scan stats");
         assert_eq!(stats.prefix_jumps, 9);
-
         let got = query_i64_col(
             &runtime,
             "SELECT amount FROM orders WHERE created_at < 2 ORDER BY amount",
@@ -1638,7 +1623,6 @@ mod tests {
         assert_eq!(got, expected_lt_2);
         let stats = take_last_resident_skip_scan_stats().expect("lt skip scan stats");
         assert_eq!(stats.prefix_jumps, 9);
-
         let got = query_i64_col(
             &runtime,
             "SELECT amount FROM orders WHERE region BETWEEN 'r2' AND 'r4' AND created_at = 150 ORDER BY amount",
@@ -1647,7 +1631,6 @@ mod tests {
         assert_eq!(got, expected_r2_r4);
         let stats = take_last_resident_skip_scan_stats().expect("leading range skip scan stats");
         assert_eq!(stats.prefix_jumps, 3);
-
         let got = query_i64_col(
             &runtime,
             "SELECT amount FROM orders WHERE region IN ('r1', 'r6') AND created_at = 150 ORDER BY amount",
@@ -1656,7 +1639,6 @@ mod tests {
         assert_eq!(got, expected_in);
         let stats = take_last_resident_skip_scan_stats().expect("leading IN skip scan stats");
         assert_eq!(stats.prefix_jumps, 2);
-
         let explain = runtime
             .explain_query("SELECT * FROM orders WHERE created_at = 150")
             .expect("explain");
@@ -1752,7 +1734,6 @@ mod tests {
     #[test]
     fn sql_resident_skip_scan_high_cardinality_guardrail_and_mvcc_precedence() {
         let runtime = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
-
         runtime
             .execute_query("CREATE TABLE high_card (uid TEXT, bucket INTEGER)")
             .expect("table");
@@ -1789,7 +1770,6 @@ mod tests {
             take_last_resident_skip_scan_stats().is_none(),
             "high-cardinality query must not report completed skip scan"
         );
-
         runtime
             .execute_query("CREATE TABLE mvcc_skip (grp TEXT, code INTEGER, id INTEGER)")
             .expect("table");
@@ -1829,7 +1809,6 @@ mod tests {
             ),
             vec![7, 107, 207, 307]
         );
-
         runtime
             .execute_query("DELETE FROM mvcc_skip WHERE grp = 'g1' AND code = 7")
             .expect("commit delete");
@@ -1844,7 +1823,6 @@ mod tests {
             ),
             vec![7, 207, 307, 907]
         );
-
         runtime
             .execute_query("CREATE INDEX idx_mvcc_code ON mvcc_skip (code) USING BTREE")
             .expect("direct idx");

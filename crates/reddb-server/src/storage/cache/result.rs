@@ -138,7 +138,6 @@ impl CacheEntry {
         let frequency = self.access_count.load(Ordering::Relaxed);
         let recency = self.last_accessed.elapsed().as_secs();
         let priority = self.policy.priority as u64;
-
         frequency
             .saturating_mul(priority)
             .checked_div(recency)
@@ -229,15 +228,12 @@ impl ResultCache {
 
     pub fn insert(&mut self, key: CacheKey, data: Vec<u8>, policy: CachePolicy) {
         let entry_size = data.len() + std::mem::size_of::<CacheEntry>();
-
         if self.entries.contains_key(&key) {
             self.remove(&key);
         }
-
         while self.current_memory + entry_size > self.max_memory && !self.entries.is_empty() {
             self.evict_one();
         }
-
         for dep in &policy.dependencies {
             self.dependency_index
                 .entry(dep.clone())
@@ -255,7 +251,6 @@ impl ResultCache {
     pub fn remove(&mut self, key: &CacheKey) -> Option<Vec<u8>> {
         if let Some(entry) = self.entries.remove(key) {
             self.current_memory = self.current_memory.saturating_sub(entry.size);
-
             for dep in &entry.policy.dependencies {
                 if let Some(keys) = self.dependency_index.get_mut(dep) {
                     keys.remove(key);
@@ -590,13 +585,10 @@ mod tests {
 
         let t0 = Instant::now();
         assert!(cache.claim_due_at(t0).is_empty());
-
         let t1 = t0 + Duration::from_millis(150);
         let due = cache.claim_due_at(t1);
         assert_eq!(due, vec!["v1".to_string()]);
-
         assert!(cache.claim_due_at(t1).is_empty());
-
         let t2 = t1 + Duration::from_millis(150);
         assert_eq!(cache.claim_due_at(t2), vec!["v1".to_string()]);
     }
@@ -705,13 +697,11 @@ mod tests {
 
         let key = CacheKey::new("test");
         let data = vec![1, 2, 3];
-
         cache.insert(
             key.clone(),
             data,
             CachePolicy::default().ttl(Duration::from_millis(1)),
         );
-
         std::thread::sleep(Duration::from_millis(10));
 
         assert!(cache.get(&key).is_none());
@@ -730,7 +720,6 @@ mod tests {
         );
 
         assert!(cache.contains(&key));
-
         cache.invalidate_by_dependency("hosts");
 
         assert!(!cache.contains(&key));
@@ -740,12 +729,10 @@ mod tests {
     #[test]
     fn test_memory_eviction() {
         let mut cache = ResultCache::new(100);
-
         for i in 0..10 {
             let key = CacheKey::new("query").param("i", i.to_string());
             cache.insert(key, vec![0u8; 20], CachePolicy::default());
         }
-
         assert!(cache.stats().evictions > 0);
         assert!(cache.stats().memory_bytes <= 100);
     }
@@ -761,13 +748,10 @@ mod tests {
             refresh: RefreshPolicy::OnChange,
             retention_duration_ms: None,
         });
-
         assert!(cache.needs_refresh("active_hosts"));
-
         cache.refresh("active_hosts", vec![1, 2, 3]);
         assert!(!cache.needs_refresh("active_hosts"));
         assert_eq!(cache.get("active_hosts"), Some(&[1, 2, 3][..]));
-
         cache.mark_stale("hosts");
         assert!(cache.needs_refresh("active_hosts"));
     }

@@ -42,7 +42,6 @@ fn rows_for(rt: &RedDBRuntime, sql: &str) -> Vec<Vec<String>> {
 fn groupby_column_and_row_ordering_is_stable_across_runs() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     seed_groupby(&rt);
-
     let sql = "SELECT region, SUM(amount), SUM(units) FROM sales GROUP BY region";
 
     let first_cols = columns_for(&rt, sql);
@@ -74,7 +73,6 @@ fn groupby_column_and_row_ordering_is_stable_across_runs() {
 fn multi_aggregate_column_ordering_is_stable_across_runs() {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     seed_groupby(&rt);
-
     let sql = "SELECT COUNT(*), SUM(amount), SUM(units), MIN(amount), MAX(amount) FROM sales";
     let first_cols = columns_for(&rt, sql);
     let first_rows = rows_for(&rt, sql);

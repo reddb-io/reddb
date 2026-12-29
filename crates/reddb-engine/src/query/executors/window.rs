@@ -13,13 +13,11 @@ pub enum WindowFuncType {
     Ntile(i64),
     PercentRank,
     CumeDist,
-
     FirstValue(Var),
     LastValue(Var),
     NthValue(Var, i64),
     Lag(Var, i64, Option<Value>),
     Lead(Var, i64, Option<Value>),
-
     Aggregate(String, Var),
 }
 
@@ -233,7 +231,6 @@ impl WindowExecutor {
         if bindings.is_empty() || functions.is_empty() {
             return bindings;
         }
-
         let mut result = bindings;
 
         for func in functions {
@@ -245,12 +242,10 @@ impl WindowExecutor {
 
     fn apply_window_function(bindings: &[Binding], func: &WindowFunc) -> Vec<Binding> {
         let partitions = Self::partition_bindings(bindings, &func.window.partition_by);
-
         let mut result: Vec<Option<Binding>> = vec![None; bindings.len()];
 
         for (_key, mut partition) in partitions {
             Self::sort_partition(&mut partition, &func.window.order_by);
-
             let computed = Self::compute_for_partition(&partition, func);
             for entry in computed {
                 if entry.index < result.len() {
@@ -298,7 +293,6 @@ impl WindowExecutor {
                 .or_default()
                 .push(IndexedBinding { index, binding });
         }
-
         key_order
             .into_iter()
             .filter_map(|values| partitions.remove(&values).map(|rows| (values, rows)))
@@ -344,7 +338,6 @@ impl WindowExecutor {
         func: &WindowFunc,
     ) -> Vec<IndexedBinding> {
         let partition_size = partition.len();
-
         let peer_groups = Self::compute_peer_groups(partition, &func.window.order_by);
 
         partition
@@ -353,7 +346,6 @@ impl WindowExecutor {
             .map(|(row_idx, indexed)| {
                 let value =
                     Self::compute_value(partition, row_idx, &peer_groups, partition_size, func);
-
                 let result_binding = Binding::one(func.result_var.clone(), value);
                 let binding = indexed
                     .binding
@@ -430,7 +422,6 @@ impl WindowExecutor {
                 }
                 let bucket_size = partition_size / n;
                 let remainder = partition_size % n;
-
                 let mut row = 0;
                 let mut bucket = 1;
                 for i in 0..n {
@@ -462,7 +453,6 @@ impl WindowExecutor {
                 let count = peer_groups.iter().filter(|&&g| g <= current_group).count();
                 Value::Float(count as f64 / partition_size as f64)
             }
-
             WindowFuncType::FirstValue(var) => {
                 let (start, _) = Self::get_frame_bounds(
                     row_idx,
@@ -544,7 +534,6 @@ impl WindowExecutor {
                     default.clone().unwrap_or(Value::Null)
                 }
             }
-
             WindowFuncType::Aggregate(agg_name, var) => {
                 let (start, end) = Self::get_frame_bounds(
                     row_idx,
@@ -715,7 +704,6 @@ mod tests {
         );
 
         let result = WindowExecutor::execute(bindings, &[func]);
-
         let rns = get_values(&result, "rn");
         assert_eq!(rns, vec![1, 2, 1]);
     }
@@ -737,7 +725,6 @@ mod tests {
 
         let result = WindowExecutor::execute(bindings, &[func]);
         let ranks = get_values(&result, "rank");
-
         assert_eq!(ranks, vec![1, 1, 3, 4]);
     }
 
@@ -757,7 +744,6 @@ mod tests {
 
         let result = WindowExecutor::execute(bindings, &[func]);
         let ranks = get_values(&result, "drank");
-
         assert_eq!(ranks, vec![1, 1, 2]);
     }
 
@@ -775,7 +761,6 @@ mod tests {
 
         let result = WindowExecutor::execute(bindings, &[func]);
         let buckets = get_values(&result, "bucket");
-
         assert_eq!(buckets, vec![1, 1, 1, 2, 2, 2, 3, 3, 4, 4]);
     }
 
@@ -821,7 +806,6 @@ mod tests {
 
         let result = WindowExecutor::execute(bindings, &[func]);
         let sums = get_values(&result, "running_sum");
-
         assert_eq!(sums, vec![1, 3, 6, 10, 15]);
     }
 
@@ -885,7 +869,6 @@ mod tests {
 
         let result = WindowExecutor::execute(bindings, &[func]);
         let totals = get_values(&result, "dept_total");
-
         assert_eq!(totals, vec![300, 300, 400, 400]);
     }
 
@@ -945,7 +928,6 @@ mod tests {
         );
 
         let result = WindowExecutor::execute(bindings, &[func]);
-
         for (i, binding) in result.iter().enumerate() {
             if let Some(Value::Float(pr)) = binding.get(&Var::new("prank")) {
                 let expected = i as f64 / 3.0;

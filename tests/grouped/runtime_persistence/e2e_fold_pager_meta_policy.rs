@@ -37,7 +37,6 @@ fn folded_meta_skips_meta_shadow_and_data_round_trips() {
         !shadow.exists(),
         "<data>-meta shadow must never be written: {shadow:?}",
     );
-
     {
         let rt = RedDBRuntime::with_options(pager_meta_options(path))
             .expect("persistent runtime reopens");
@@ -51,7 +50,6 @@ fn folded_meta_skips_meta_shadow_and_data_round_trips() {
 fn massive_catalog_forces_meta_overflow_chain() {
     let db = support::temp_db_file("fold_overflow");
     let path = db.path();
-
     const COLLECTIONS: usize = 200;
     let names: Vec<String> = (0..COLLECTIONS)
         .map(|i| format!("collection_with_a_padded_name_{i:05}"))
@@ -82,7 +80,6 @@ fn massive_catalog_forces_meta_overflow_chain() {
 fn freelist_trunk_chain_handles_many_pages() {
     use reddb::storage::engine::freelist::{FreeList, FREE_IDS_PER_TRUNK};
     use reddb::storage::engine::page::PageType;
-
     let total = FREE_IDS_PER_TRUNK * 3 + 7;
 
     let mut fl = FreeList::new();
@@ -105,7 +102,6 @@ fn freelist_trunk_chain_handles_many_pages() {
     for trunk in &trunks {
         assert_eq!(trunk.page_type().unwrap(), PageType::FreelistTrunk);
     }
-
     let head = fl.trunk_head();
     let by_id: std::collections::HashMap<u32, _> =
         trunks.iter().map(|t| (t.page_id(), t.clone())).collect();

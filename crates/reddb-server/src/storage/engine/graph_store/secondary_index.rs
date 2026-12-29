@@ -248,7 +248,6 @@ mod tests {
     fn bloom_prunes_absent_label() {
         let idx = NodeSecondaryIndex::new(64);
         idx.insert("host:1", LabelId::new(1), "Web Server");
-
         assert!(idx.may_contain_label("Web Server"));
         assert!(idx.nodes_by_label("DefinitelyNotThere").is_empty());
     }

@@ -69,13 +69,11 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
     let cap = 2;
     let handler_timeout = Duration::from_millis(3_000);
     let (_db, addr, server) = boot(cap, handler_timeout);
-
     let happy = send_request(&addr, "/");
     assert!(
         happy.starts_with("HTTP/1.1 2"),
         "happy-path root request should succeed: {happy:?}"
     );
-
     server.set_test_slow_inject_ms(2_000);
     let mut held = Vec::new();
     for _ in 0..cap {
@@ -92,13 +90,11 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         cap,
         "limiter should be saturated by held connections"
     );
-
     let rejected = send_request(&addr, "/__test/rejected-query");
     assert!(
         rejected.starts_with("HTTP/1.1 503"),
         "expected limiter 503, got: {rejected:?}"
     );
-
     server.set_test_slow_inject_ms(0);
     for handle in held {
         let body = handle.join().expect("held request thread");
@@ -113,9 +109,7 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-
     thread::sleep(Duration::from_millis(100));
-
     server.set_test_slow_inject_ms(4_000);
     let timed_out = send_request(&addr, "/__test/timed-out-query");
     assert!(
@@ -123,21 +117,18 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         "expected deadline 503, got: {timed_out:?}"
     );
     server.set_test_slow_inject_ms(0);
-
     for _ in 0..100 {
         if server.http_limiter().current() == 0 {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
-
     let metrics = send_request(&addr, "/metrics");
     assert!(
         metrics.starts_with("HTTP/1.1 200"),
         "scrape should succeed: {metrics:?}"
     );
     let body = metrics.split("\r\n\r\n").nth(1).unwrap_or("");
-
     assert_eq!(
         metric_value(body, "http_handler_cap{transport=\"http\"} "),
         cap as u64
@@ -151,7 +142,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
     assert_eq!(metric_value(body, "http_execution_active "), 1);
     assert_eq!(metric_value(body, "http_execution_queued "), 0);
     assert_eq!(metric_value(body, "http_execution_queue_capacity "), 1);
-
     assert_eq!(
         metric_value(body, "http_active_handler_threads{transport=\"http\"} "),
         1
@@ -160,7 +150,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         metric_value(body, "http_active_handler_threads{transport=\"https\"} "),
         1
     );
-
     let http_cap_rejected = metric_value(
         body,
         "http_handler_rejected_total{transport=\"http\",reason=\"cap_exhausted\"} ",
@@ -191,7 +180,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         ),
         0
     );
-
     let http_count = metric_value(
         body,
         "http_handler_duration_seconds_count{transport=\"http\"} ",
@@ -235,7 +223,6 @@ fn metrics_emit_admission_and_execution_series_with_expected_label_sets() {
         ),
         0
     );
-
     let metrics2 = send_request(&addr, "/metrics");
     let body2 = metrics2.split("\r\n\r\n").nth(1).unwrap_or("");
     let http_cap_rejected_2 = metric_value(

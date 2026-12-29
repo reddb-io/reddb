@@ -302,7 +302,6 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
     let port = free_port();
     let http_addr = format!("127.0.0.1:{port}");
     let stderr_path = dir.join("server.stderr");
-
     assert!(!db_path.exists(), "fresh volume precondition");
 
     let mut server = spawn_server_with_envs(
@@ -334,7 +333,6 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
     );
     #[cfg(not(windows))]
     drop(server);
-
     let stderr_path2 = dir.join("server2.stderr");
     let mut server2 = spawn_server_with_envs(
         &cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s),
@@ -376,7 +374,6 @@ fn no_intent_fresh_path_keeps_vault_gate_error() {
         ],
         &stderr_path,
     );
-
     let code = wait_for_exit(&mut server, Duration::from_secs(15));
     let stderr = server.stderr();
     assert_eq!(
@@ -416,7 +413,6 @@ fn first_boot_cert_out_writes_cert_then_unseal_roundtrip_no_churn() {
         cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
     cloud_with_cert_out.push("--bootstrap-cert-out");
     cloud_with_cert_out.push(cert_out_s);
-
     let stderr_path = dir.join("server.stderr");
     let mut server = spawn_server(&cloud_with_cert_out, &stderr_path);
     let wrote_cert = wait_for_file(&mut server, &cert_out, Duration::from_secs(30));
@@ -435,7 +431,6 @@ fn first_boot_cert_out_writes_cert_then_unseal_roundtrip_no_churn() {
         wait_for_paged_vault(&db_path),
         "first boot must create the paged vault in place.\nstderr:\n{stderr}"
     );
-
     let cert_first = std::fs::read_to_string(&cert_out).expect("read cert-out");
     let cert_trimmed = cert_first.trim();
     assert_eq!(
@@ -452,7 +447,6 @@ fn first_boot_cert_out_writes_cert_then_unseal_roundtrip_no_churn() {
     let mtime_first = std::fs::metadata(&cert_out)
         .and_then(|m| m.modified())
         .expect("cert-out mtime");
-
     let stderr_path2 = dir.join("server2.stderr");
     let mut server2 = spawn_server_with_cert_file(&cloud_with_cert_out, &stderr_path2, &cert_out);
     let serving2 = wait_until_http_ready(&mut server2, &http_addr, Duration::from_secs(30));
@@ -721,7 +715,6 @@ fn first_boot_tolerates_cert_file_env_pointing_at_absent_bootstrap_cert_out() {
     let mut args = cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
     args.push("--bootstrap-cert-out");
     args.push(cert_out_s);
-
     let stderr_path = dir.join("server.stderr");
     let mut server = spawn_server_with_cert_file(&args, &stderr_path, &cert_out);
     let serving = wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(30));
@@ -740,7 +733,6 @@ fn first_boot_tolerates_cert_file_env_pointing_at_absent_bootstrap_cert_out() {
         "self-bootstrap must write the cert to --bootstrap-cert-out.\nstderr:\n{stderr}"
     );
     drop(server);
-
     let stderr_path2 = dir.join("server2.stderr");
     let mut server2 = spawn_server_with_cert_file(&args, &stderr_path2, &cert_out);
     let serving2 = wait_until_http_ready(&mut server2, &http_addr, Duration::from_secs(30));
@@ -814,7 +806,6 @@ fn explicit_wire_tls_bind_failure_is_fatal() {
     let customer_pw_s = customer_pw.to_str().unwrap();
     let http_port = free_port();
     let http_addr = format!("127.0.0.1:{http_port}");
-
     let blocker = TcpListener::bind("127.0.0.1:0").expect("bind blocker");
     let wire_tls_addr = blocker.local_addr().expect("blocker addr").to_string();
     let grpc_port = free_port();
@@ -866,7 +857,6 @@ fn http_only_env_plaintext_wire_listener_accepts_connections() {
     let http_addr = format!("127.0.0.1:{http_port}");
     let wire_port = free_port();
     let wire_addr = format!("127.0.0.1:{wire_port}");
-
     let args = cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
     let stderr_path = dir.join("server.stderr");
     let mut server = spawn_server_with_envs(
@@ -956,7 +946,6 @@ fn http_only_reports_wire_transport_ready_on_health() {
     let http_addr = format!("127.0.0.1:{http_port}");
     let wire_port = free_port();
     let wire_addr = format!("127.0.0.1:{wire_port}");
-
     let mut args = cloud_server_args(&db_path_str, &http_addr, head_pw_s, customer_pw_s);
     args.extend_from_slice(&["--wire-bind", &wire_addr]);
     let stderr_path = dir.join("server.stderr");
@@ -972,7 +961,6 @@ fn http_only_reports_wire_transport_ready_on_health() {
         serving,
         "HTTP-only boot with --wire-bind must serve.\nstderr:\n{stderr}"
     );
-
     let mut answer = ureq::get(&format!("http://{http_addr}/health"))
         .config()
         .http_status_as_error(false)
@@ -1236,7 +1224,6 @@ fn no_create_if_missing_reopens_existing_store_with_its_data() {
     let data_dir = boot.root.join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let http_addr = format!("127.0.0.1:{}", free_port());
-
     let mut server = boot.spawn(&data_dir, &http_addr, &[], &[], "first.stderr");
     assert!(
         wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
@@ -1256,7 +1243,6 @@ fn no_create_if_missing_reopens_existing_store_with_its_data() {
         "INSERT INTO notes (body) VALUES ('kept-across-restart')",
     );
     drop(server);
-
     let mut server = boot.spawn(
         &data_dir,
         &http_addr,
@@ -1453,7 +1439,6 @@ fn server_warns_about_unsaved_accounts_until_the_vault_saves_them() {
                 server.stderr()
             );
         }
-
         let (status, text) = http_post(&http_addr, "/auth/login", None, ANN);
         assert_eq!(status == 200, boot == 2, "boot {boot}: {status} {text}");
 

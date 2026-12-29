@@ -141,7 +141,6 @@ fn spawn_tls_get(
 fn tls_rejection_when_clear_text_saturates_then_recovers() {
     let cap = 1;
     let (_dir, tls_cfg, cert_der) = build_tls_config("cross");
-
     let (_db, runtime) = support::persistent_runtime("http-tls-limiter-cross");
     let server = RedDBServer::new(runtime).with_http_limiter_cap(cap);
 
@@ -160,7 +159,6 @@ fn tls_rejection_when_clear_text_saturates_then_recovers() {
         let _ = s2.serve_tls_on(tls_listener, cfg_arc);
     });
     thread::sleep(Duration::from_millis(120));
-
     server.set_test_slow_inject_ms(u64::MAX);
     let mut held = Vec::new();
     for _ in 0..cap {
@@ -171,7 +169,6 @@ fn tls_rejection_when_clear_text_saturates_then_recovers() {
         "clear-text requests must saturate the shared cap, current={}",
         server.http_limiter().current()
     );
-
     let client_cfg = client_config_trusting(&cert_der);
     let body = tls_get(&tls_addr, Arc::clone(&client_cfg), "/__test/rejected-query");
     assert!(
@@ -182,7 +179,6 @@ fn tls_rejection_when_clear_text_saturates_then_recovers() {
         body.to_ascii_lowercase().contains("retry-after: 5"),
         "expected Retry-After header, got: {body:?}"
     );
-
     server.set_test_slow_inject_ms(0);
     for handle in held {
         let body = handle.join().expect("held clear-text request");
@@ -197,7 +193,6 @@ fn tls_rejection_when_clear_text_saturates_then_recovers() {
         server.http_limiter().current()
     );
     thread::sleep(Duration::from_millis(100));
-
     let body2 = tls_get(&tls_addr, client_cfg, "/health/live");
     assert!(
         body2.starts_with("HTTP/1.1 2"),
@@ -246,7 +241,6 @@ fn tls_handler_deadline_emits_503_then_recovers() {
         elapsed < Duration::from_millis(inject_ms),
         "the deadline must answer before the slow handler finishes: {elapsed:?}"
     );
-
     let drain_started = Instant::now();
     while server.http_limiter().current() != 0 && drain_started.elapsed() < drain_guard {
         thread::sleep(Duration::from_millis(20));
@@ -256,7 +250,6 @@ fn tls_handler_deadline_emits_503_then_recovers() {
         0,
         "permit should drop when TLS handler exits"
     );
-
     server.set_test_slow_inject_ms(0);
     let body2 = tls_get(&addr, client_cfg, "/health/live");
     assert!(
@@ -269,7 +262,6 @@ fn tls_handler_deadline_emits_503_then_recovers() {
 fn tls_saturation_rejects_both_transports_then_recovers() {
     let cap = 1;
     let (_dir, tls_cfg, cert_der) = build_tls_config("mixed");
-
     let (_db, runtime) = support::persistent_runtime("http-tls-limiter-mixed");
     let server = RedDBServer::new(runtime).with_http_limiter_cap(cap);
 
@@ -290,7 +282,6 @@ fn tls_saturation_rejects_both_transports_then_recovers() {
     thread::sleep(Duration::from_millis(120));
 
     let client_cfg = client_config_trusting(&cert_der);
-
     server.set_test_slow_inject_ms(u64::MAX);
     let hold_https = spawn_tls_get(
         tls_addr.clone(),
@@ -302,7 +293,6 @@ fn tls_saturation_rejects_both_transports_then_recovers() {
         "one HTTPS request must saturate the shared cap, current={}",
         server.http_limiter().current()
     );
-
     let http_body = http_get(&clear_addr, "/__test/rejected-query");
     assert!(
         http_body.starts_with("HTTP/1.1 503"),
@@ -312,7 +302,6 @@ fn tls_saturation_rejects_both_transports_then_recovers() {
         http_body.to_ascii_lowercase().contains("retry-after: 5"),
         "expected Retry-After header, got: {http_body:?}"
     );
-
     let https_body = tls_get(&tls_addr, Arc::clone(&client_cfg), "/__test/rejected-query");
     assert!(
         https_body.starts_with("HTTP/1.1 503"),
@@ -322,7 +311,6 @@ fn tls_saturation_rejects_both_transports_then_recovers() {
         https_body.to_ascii_lowercase().contains("retry-after: 5"),
         "expected Retry-After header, got: {https_body:?}"
     );
-
     server.set_test_slow_inject_ms(0);
     let https_done = hold_https.join().expect("held HTTPS request");
     assert!(
@@ -335,7 +323,6 @@ fn tls_saturation_rejects_both_transports_then_recovers() {
         server.http_limiter().current()
     );
     thread::sleep(Duration::from_millis(100));
-
     let http_ok = http_get(&clear_addr, "/health/live");
     assert!(
         http_ok.starts_with("HTTP/1.1 2"),

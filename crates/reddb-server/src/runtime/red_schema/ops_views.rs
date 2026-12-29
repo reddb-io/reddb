@@ -274,7 +274,6 @@ pub(super) fn retention_snapshot(
             let ts_column = contract
                 .as_ref()
                 .and_then(crate::runtime::retention_filter::resolve_timestamp_column);
-
             let cutoff = retention_ms.map(|ret| {
                 super::super::retention_sweeper::cutoff_ms(
                     u64::try_from(now_ms).unwrap_or(u64::MAX),
@@ -395,7 +394,6 @@ pub(super) fn queue_pending_snapshot(
     let Some(manager) = store.get_collection("red.queue.meta") else {
         return Ok(Vec::new());
     };
-
     let snapshot = runtime.try_catalog()?;
     let queue_lock_ms: HashMap<String, u64> = snapshot
         .collections
@@ -527,7 +525,6 @@ pub(super) fn queues_snapshot(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-
     let queue_lock_ms: HashMap<String, u64> = snapshot
         .collections
         .iter()

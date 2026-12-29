@@ -391,7 +391,6 @@ mod tests {
         ));
         let vote = stores["c"].load().unwrap();
         assert_eq!(vote.voted_for.as_deref(), Some("b"));
-
         net.partition("b", "c");
         net.heal("a", "c");
         assert_eq!(elect(&mut net, "a", 4, 100, 100), minority);

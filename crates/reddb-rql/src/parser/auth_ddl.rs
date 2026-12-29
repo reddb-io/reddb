@@ -67,7 +67,6 @@ impl<'a> Parser<'a> {
 
     pub fn parse_revoke_statement(&mut self) -> Result<RevokeStmt, ParseError> {
         self.advance()?;
-
         let grant_option_for = self.consume_grant_option_for_prefix()?;
 
         let (actions, all, columns) = self.parse_privilege_list()?;
@@ -468,7 +467,6 @@ impl<'a> Parser<'a> {
             let columns = self.parse_optional_column_list()?;
             return Ok((vec!["ALL".to_string()], true, columns));
         }
-
         let mut actions = Vec::new();
         loop {
             actions.push(self.parse_privilege_keyword()?);

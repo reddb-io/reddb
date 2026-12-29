@@ -75,40 +75,32 @@ fn async_read_replica_resolves_to_the_intermediate() {
 fn cascaded_leaf_syncs_through_intermediate_and_frontier_propagates() {
     let path = temp_data_path("chain");
     let primary = PrimaryReplication::new(Some(&path));
-
     primary.register_replica("inter-a".to_string());
     fill_wal(&primary, 10);
     assert_eq!(primary.current_logical_lsn(), 10);
-
     let batch: Vec<(u64, Vec<u8>)> = primary.wal_buffer.read_since(0, 1000);
     assert_eq!(batch.len(), 10, "intermediate pulls the full WAL");
     let mut relay = CascadeRelay::new("inter-a");
     let highest = batch.iter().map(|(lsn, _)| *lsn).max().unwrap();
     relay.record_self_applied(highest);
-
     let resume = relay.register_downstream("leaf-1", 0);
     assert_eq!(resume, 0, "fresh leaf resumes from the start");
-
     let forwarded = relay.records_to_forward(0, &batch);
     let forwarded_lsns: Vec<u64> = forwarded.iter().map(|(lsn, _)| *lsn).collect();
     assert_eq!(forwarded_lsns, (1..=10).collect::<Vec<_>>());
-
     relay.note_forwarded("leaf-1", 10);
     relay.record_downstream_ack("leaf-1", 4);
-
     let chain_frontier = relay.upstream_confirmed_lsn();
     assert_eq!(
         chain_frontier, 4,
         "the slow leaf, not the intermediate, sets the chain frontier"
     );
     primary.ack_replica_lsn("inter-a", chain_frontier, chain_frontier);
-
     assert_eq!(
         primary.retention_floor_lsn(),
         Some(4),
         "the cascaded slow leaf holds the primary's slot open"
     );
-
     relay.record_downstream_ack("leaf-1", 10);
     let chain_frontier = relay.upstream_confirmed_lsn();
     assert_eq!(chain_frontier, 10);
@@ -126,13 +118,10 @@ fn bookmark_read_routes_by_visible_frontier_through_the_chain() {
     let mut relay = CascadeRelay::new("inter-a");
     relay.record_self_applied(10);
     relay.register_downstream("leaf-1", 0);
-
     relay.record_downstream_ack("leaf-1", 6);
     assert_eq!(relay.downstream_visible_frontier("leaf-1"), Some(6));
-
     assert!(relay.downstream_can_serve("leaf-1", &CausalBookmark::new(TERM, 6)));
     assert!(!relay.downstream_can_serve("leaf-1", &CausalBookmark::new(TERM, 7)));
-
     let inter_bookmark = relay.upstream_confirmed_bookmark(TERM);
     assert_eq!(inter_bookmark.commit_lsn(), 6);
     assert_eq!(inter_bookmark.term(), TERM);
@@ -142,7 +131,6 @@ fn bookmark_read_routes_by_visible_frontier_through_the_chain() {
 fn intermediate_fan_out_is_one_stream_at_the_primary() {
     let path = temp_data_path("fanout");
     let primary = PrimaryReplication::new(Some(&path));
-
     primary.register_replica("inter-a".to_string());
     fill_wal(&primary, 20);
 
@@ -161,7 +149,6 @@ fn intermediate_fan_out_is_one_stream_at_the_primary() {
         3,
         "three leaves on the intermediate"
     );
-
     assert_eq!(relay.upstream_confirmed_lsn(), 12);
     primary.ack_replica_lsn("inter-a", 12, 12);
     assert_eq!(primary.retention_floor_lsn(), Some(12));

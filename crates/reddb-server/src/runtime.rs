@@ -1713,7 +1713,6 @@ impl RedDBRuntime {
         }
         self.inner.cluster_coordinator.read().clone()
     }
-
     #[inline]
     pub(crate) fn has_cluster_coordinator(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
@@ -1792,7 +1791,6 @@ impl RedDBRuntime {
 
 fn has_causal_historical_source(query: &str) -> bool {
     use reddb_rql::lexer::{Lexer, Spanned, Token};
-
     if !query
         .as_bytes()
         .windows(2)

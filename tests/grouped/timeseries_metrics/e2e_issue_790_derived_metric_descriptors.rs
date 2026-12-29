@@ -148,7 +148,6 @@ fn read_metric_output_returns_not_yet_implemented() {
          QUERY 'count_distinct(user_id)' \
          WINDOW 1 DAY",
     );
-
     let descriptor = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics \

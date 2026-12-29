@@ -15,13 +15,9 @@ impl Serializer {
         let total_len = 4 + key_len + value_len;
 
         let mut buf = Vec::with_capacity(4 + total_len as usize);
-
         buf.write_all(&total_len.to_le_bytes())?;
-
         buf.write_all(&key_len.to_le_bytes())?;
-
         buf.write_all(&record.key)?;
-
         buf.write_all(&record.value)?;
 
         Ok(buf)

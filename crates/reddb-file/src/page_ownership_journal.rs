@@ -350,7 +350,6 @@ mod tests {
             recovery_plan(&published, 7, 67, 100).is_err(),
             "ambiguous live page must not be freed"
         );
-
         let mut given_back = pending.clone();
         given_back.retired_pages.insert(120);
         assert_eq!(

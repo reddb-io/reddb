@@ -389,11 +389,9 @@ fn redact_applied_to_before_in_delete_event() {
 fn tenant_insert_routes_to_tenant_scoped_queue() {
     let rt = rt();
     exec(&rt, "CREATE TABLE users (id INT, name TEXT) WITH EVENTS");
-
     set_current_tenant("acme".to_string());
     exec(&rt, "INSERT INTO users (id, name) VALUES (1, 'Alice')");
     clear_current_tenant();
-
     exec(&rt, "QUEUE GROUP CREATE acme__users_events evt_readers");
     let payload = read_event_payload(&rt, "acme__users_events");
     assert_eq!(
@@ -402,7 +400,6 @@ fn tenant_insert_routes_to_tenant_scoped_queue() {
         "event payload must carry acme tenant"
     );
     assert_eq!(payload.get("op").and_then(|v| v.as_str()), Some("insert"));
-
     let globex_queue = rt.db().collection_contract("globex__users_events");
     assert!(
         globex_queue.is_none(),
@@ -414,7 +411,6 @@ fn tenant_insert_routes_to_tenant_scoped_queue() {
 fn cross_tenant_subscription_rejected_without_capability() {
     let rt = rt();
     exec(&rt, "CREATE TABLE users (id INT) WITH EVENTS");
-
     set_current_tenant("acme".to_string());
     let err = exec_err(
         &rt,
@@ -432,7 +428,6 @@ fn cross_tenant_subscription_rejected_without_capability() {
 fn cross_tenant_subscription_allowed_for_cluster_admin() {
     let rt = rt();
     exec(&rt, "CREATE TABLE users (id INT) WITH EVENTS");
-
     exec(
         &rt,
         "ALTER TABLE users ENABLE EVENTS TO global_audit ON ALL TENANTS",
@@ -553,10 +548,8 @@ fn drop_subscription_stops_events_to_that_queue() {
 
     setup_event_queue_group(&rt, "e3_q2");
     exec(&rt, "INSERT INTO events3 (id, val) VALUES (1, 'x')");
-
     let e2 = read_event_payload(&rt, "e3_q2");
     assert_eq!(e2["op"], "insert");
-
     exec(&rt, "QUEUE GROUP CREATE e3_q1 evt_readers");
     let result = &rt
         .execute(ExecuteQueryInput {

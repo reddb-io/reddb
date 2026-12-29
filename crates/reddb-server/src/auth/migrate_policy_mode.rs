@@ -19,7 +19,6 @@ pub fn simulate_migration_delta(
     now_ms: u128,
 ) -> Vec<MigratePolicyDelta> {
     let mut deltas: Vec<MigratePolicyDelta> = Vec::new();
-
     let mut users = store.list_users();
     users.sort_by(|a, b| {
         a.tenant_id

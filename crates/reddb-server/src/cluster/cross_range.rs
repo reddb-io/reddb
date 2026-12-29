@@ -698,7 +698,6 @@ impl ShardOwnershipCatalog {
             .map_err(|(collection, key)| ConsistentReadReject::Unroutable { collection, key })?;
 
         let snapshot = snapshot.ok_or(ConsistentReadReject::NoSafeSnapshot)?;
-
         let mut pinned = Vec::with_capacity(resolved.len());
         for target in resolved {
             let watermark = snapshot

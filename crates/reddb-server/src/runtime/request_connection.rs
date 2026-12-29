@@ -338,7 +338,6 @@ mod tests {
                 ok(&runtime, first, sql);
             }
             drop(connection);
-
             let connection = runtime.acquire().expect("connection");
             assert_eq!(connection.id(), first);
             let main = notes(&runtime, SHARED);
@@ -346,7 +345,6 @@ mod tests {
             ok(&runtime, first, "UPDATE orders SET note = 'main'");
             ok(&runtime, first, "CHECKPOINT 'on main'");
             let main = notes(&runtime, SHARED);
-
             ok(&runtime, first, "MERGE draft");
             let write = "INSERT INTO orders (id, note) VALUES (3, 'new')";
             let conflicts = ok(&runtime, first, "SELECT id FROM red.conflicts").result;
@@ -367,7 +365,6 @@ mod tests {
             ok(&runtime, SHARED, "DELETE FROM orders WHERE id = 3");
             ok(&runtime, SHARED, "CHECKPOINT 'after it'");
             ok(&runtime, SHARED, "CHECKOUT kept");
-
             let connection = runtime.acquire().expect("connection");
             ok(&runtime, first, "MERGE draft");
             assert!(run(&runtime, first, "CHECKPOINT 'merged'").is_err());
@@ -460,7 +457,6 @@ mod tests {
             assert_eq!(state(), before, "{who}");
             assert!(in_request(who, "MERGE ABORT").is_err(), "nothing waits");
         }
-
         let outcome = as_user("writer", Role::Write, || {
             runtime.vcs_merge(MergeInput {
                 connection_id: SHARED,
@@ -514,7 +510,6 @@ mod tests {
         let refused = refused.to_string();
         assert!(refused.contains("administrator"), "{refused}");
         assert_eq!(branch(), main);
-
         let previous = current_connection_id();
         let connection = runtime.acquire().expect("connection");
         set_current_connection_id(connection.id());

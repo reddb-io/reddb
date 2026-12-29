@@ -6,7 +6,6 @@ use crate::lexer::Token;
 impl<'a> Parser<'a> {
     pub fn parse_hybrid_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Hybrid)?;
-
         let structured = match self.peek() {
             Token::From => self.parse_from_query()?,
             Token::Match => self.parse_match_query()?,
@@ -19,7 +18,6 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-
         self.expect(Token::Vector)?;
         self.expect(Token::Search)?;
 
@@ -29,13 +27,11 @@ impl<'a> Parser<'a> {
         self.expect(Token::To)?;
 
         let query_vector = self.parse_vector_operand()?;
-
         let filter = if self.consume(&Token::Where)? {
             Some(self.parse_vector_where()?)
         } else {
             None
         };
-
         let metric = if self.consume(&Token::Metric)? {
             Some(self.parse_distance_metric()?)
         } else {
@@ -60,10 +56,8 @@ impl<'a> Parser<'a> {
             include_metadata: true,
             threshold: None,
         };
-
         self.expect(Token::Fusion)?;
         let fusion = self.parse_fusion_strategy()?;
-
         let limit = if self.consume(&Token::Limit)? {
             Some(self.parse_integer()? as usize)
         } else {

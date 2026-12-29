@@ -827,7 +827,6 @@ fn join_integer_average(total: i128, count: u64) -> Value {
     let (count_weight, count_digit) = leading_group(count);
     let quotient_weight = sum_weight - count_weight - i32::from(sum_digit <= count_digit);
     let scale = (16 - 4 * quotient_weight).max(0) as usize;
-
     let mut whole = magnitude / count;
     let mut remainder = magnitude % count;
     let mut fraction = 0_u128;
@@ -1965,7 +1964,6 @@ fn try_execute_direct_table_radix_join(
     if projections.is_empty() || projections.iter().any(|p| matches!(p, Projection::All)) {
         return Ok(None);
     }
-
     #[derive(Clone, Copy)]
     enum OutSrc {
         Left(usize),
@@ -2605,7 +2603,6 @@ fn try_execute_direct_table_join_aggregate(
             return Ok(None);
         }
     }
-
     let mut group_cols: Vec<(bool, usize)> = Vec::with_capacity(query.group_by.len());
     for field in &query.group_by {
         let Some(side_col) = resolve_side_col(field) else {
@@ -2613,7 +2610,6 @@ fn try_execute_direct_table_join_aggregate(
         };
         group_cols.push(side_col);
     }
-
     let mut right_needed: Vec<usize> = Vec::new();
     let mut intern_right = |col_idx: usize| -> usize {
         if let Some(pos) = right_needed.iter().position(|&c| c == col_idx) {
@@ -2639,7 +2635,6 @@ fn try_execute_direct_table_join_aggregate(
             ValSrc::Left(col_idx)
         });
     }
-
     let mut select_items = query
         .return_items
         .iter()
@@ -2745,7 +2740,6 @@ fn try_execute_direct_table_join_aggregate(
             _ => return Ok(None),
         }
     }
-
     #[derive(Clone, Copy)]
     enum FastOrderSrc {
         OutSlot(usize),
@@ -2863,7 +2857,6 @@ fn try_execute_direct_table_join_aggregate(
     if bail {
         return Ok(None);
     }
-
     let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
         crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(right_keys.len(), hasher);
     let mut next: Vec<u32> = vec![CHAIN_END; right_keys.len()];

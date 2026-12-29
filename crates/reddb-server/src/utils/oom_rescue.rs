@@ -51,7 +51,6 @@ impl StatementCondemnationToken {
     pub fn is_condemned(&self) -> bool {
         self.condemned.load(Ordering::Acquire)
     }
-
     #[inline]
     pub fn condemn(&self) -> bool {
         !self.condemned.swap(true, Ordering::AcqRel)
@@ -71,7 +70,6 @@ impl StatementCondemnationGuard {
     pub fn token(&self) -> StatementCondemnationToken {
         self.token.clone()
     }
-
     #[inline]
     pub fn is_condemned(&self) -> bool {
         self.token.is_condemned()
@@ -182,7 +180,6 @@ impl OomRescue {
             }
         }
     }
-
     #[inline]
     pub fn is_armed(&self) -> bool {
         self.reserve_armed.load(Ordering::Acquire)
@@ -335,12 +332,10 @@ mod tests {
     #[test]
     fn statement_condemnation_isolates_single_runaway_query_from_siblings() {
         let rescue = OomRescue::with_reserve_bytes(0);
-
         let guard_a = install_statement_condemnation();
         let token_a = guard_a.token();
         assert!(!is_current_statement_condemned());
         assert!(check_current_statement_not_condemned().is_ok());
-
         let sibling_ok = std::thread::spawn(move || {
             let _guard_b = install_statement_condemnation();
             assert!(!is_current_statement_condemned());
@@ -356,7 +351,6 @@ mod tests {
         assert_eq!(rescue.snapshot().statements_condemned_total, 1);
 
         assert!(sibling_ok.join().expect("sibling thread"));
-
         drop(guard_a);
         assert!(!is_current_statement_condemned());
         assert!(check_current_statement_not_condemned().is_ok());

@@ -1077,7 +1077,6 @@ impl BlobCache {
     pub fn invalidate_dependencies(&self, namespace: &str, dependencies: &[&str]) -> usize {
         self.invalidate_indexed_many(namespace, dependencies, IndexedKind::Dependency)
     }
-
     #[deprecated(
         since = "0.1.0",
         note = "use `invalidate_tags(namespace, &[tag])` for batched callers"
@@ -1085,7 +1084,6 @@ impl BlobCache {
     pub fn invalidate_tag(&self, namespace: &str, tag: &str) -> usize {
         self.invalidate_indexed_many(namespace, &[tag], IndexedKind::Tag)
     }
-
     #[deprecated(
         since = "0.1.0",
         note = "use `invalidate_dependencies(namespace, &[dependency])` for batched callers"
@@ -1719,7 +1717,6 @@ impl BlobCache {
         if labels.is_empty() || !self.namespace_exists(namespace) {
             return 0;
         }
-
         let mut candidates: HashMap<BlobCacheKey, HashSet<String>> = HashMap::new();
         {
             let index = match kind {
@@ -1738,7 +1735,6 @@ impl BlobCache {
                 }
             }
         }
-
         let mut by_shard: HashMap<usize, Vec<(BlobCacheKey, HashSet<String>)>> = HashMap::new();
         for (key, matched_labels) in candidates {
             let shard_idx = self.shard_index(&key);

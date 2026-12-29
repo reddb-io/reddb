@@ -1227,7 +1227,6 @@ mod tests {
                 generation: 5
             })
         );
-
         let mut torn = zone.clone();
         torn[PAGED_SUPERBLOCK_SLOT_SIZE + 64] ^= 0xFF;
         assert_eq!(

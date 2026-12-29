@@ -30,7 +30,6 @@ mod tests {
 
     fn create_test_graph() -> GraphStore {
         let graph = GraphStore::new();
-
         let _ = graph.add_node_with_label("A", "Node A", "host");
         let _ = graph.add_node_with_label("B", "Node B", "host");
         let _ = graph.add_node_with_label("C", "Node C", "host");
@@ -46,7 +45,6 @@ mod tests {
 
     fn create_cycle_graph() -> GraphStore {
         let graph = GraphStore::new();
-
         let _ = graph.add_node_with_label("A", "Node A", "host");
         let _ = graph.add_node_with_label("B", "Node B", "host");
         let _ = graph.add_node_with_label("C", "Node C", "host");
@@ -60,17 +58,14 @@ mod tests {
 
     fn create_disconnected_graph() -> GraphStore {
         let graph = GraphStore::new();
-
         let _ = graph.add_node_with_label("A", "Node A", "host");
         let _ = graph.add_node_with_label("B", "Node B", "host");
         let _ = graph.add_edge_with_label("A", "B", "connects_to", 1.0);
-
         let _ = graph.add_node_with_label("C", "Node C", "host");
         let _ = graph.add_node_with_label("D", "Node D", "host");
         let _ = graph.add_node_with_label("E", "Node E", "host");
         let _ = graph.add_edge_with_label("C", "D", "connects_to", 1.0);
         let _ = graph.add_edge_with_label("D", "E", "connects_to", 1.0);
-
         let _ = graph.add_node_with_label("F", "Node F", "host");
 
         graph
@@ -98,7 +93,6 @@ mod tests {
     fn test_pagerank_diamond() {
         let graph = create_test_graph();
         let result = PageRank::new().run(&graph);
-
         let top = result.top(4);
         assert_eq!(top[0].0, "D");
         assert!(result.converged);
@@ -161,7 +155,6 @@ mod tests {
     fn test_betweenness_diamond() {
         let graph = create_test_graph();
         let result = BetweennessCentrality::compute(&graph, false);
-
         assert!(result.score("A").unwrap() < result.score("B").unwrap());
     }
 
@@ -169,7 +162,6 @@ mod tests {
     fn test_betweenness_normalized() {
         let graph = create_test_graph();
         let result = BetweennessCentrality::compute(&graph, true);
-
         for score in result.scores.values() {
             assert!(*score >= 0.0 && *score <= 1.0);
         }
@@ -179,7 +171,6 @@ mod tests {
     fn test_communities_connected() {
         let graph = create_test_graph();
         let result = LabelPropagation::new().run(&graph);
-
         assert!(result.communities.len() <= 2);
     }
 
@@ -187,7 +178,6 @@ mod tests {
     fn test_communities_disconnected() {
         let graph = create_disconnected_graph();
         let result = LabelPropagation::new().run(&graph);
-
         assert!(result.communities.len() >= 3);
     }
 
@@ -220,7 +210,6 @@ mod tests {
     fn test_cycles_max_length() {
         let graph = create_cycle_graph();
         let result = CycleDetector::new().max_length(2).find(&graph);
-
         assert!(result.cycles.is_empty());
     }
 

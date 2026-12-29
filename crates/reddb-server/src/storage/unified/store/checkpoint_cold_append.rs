@@ -421,7 +421,6 @@ impl UnifiedStore {
         if max_bytes < 256 * 1024 {
             return Ok(None);
         }
-
         let (
             format_version,
             previous_segments,
@@ -1058,7 +1057,6 @@ impl UnifiedStore {
         if rows.is_empty() {
             return Ok(None);
         }
-
         let probe_started = std::time::Instant::now();
         for postings in &mut pre_verified_postings {
             postings.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1093,7 +1091,6 @@ impl UnifiedStore {
             }
         }
         let probe_ms = probe_started.elapsed().as_millis() as u64;
-
         let mut presync_ms = 0u64;
         let prewritten_pages = prewrite_guard.page_ids.len();
         let prewrite_epoch = if let Some(epoch) = prewrite_guard.epoch.take() {
@@ -1309,7 +1306,6 @@ impl UnifiedStore {
                         let mut data_deletes = Vec::new();
                         let mut postings = PostingPlan::new(limits);
                         let base_max_id = source.max_entity_id().map(|id| id.raw());
-
                         let usable_prep = prepared_delta.and_then(|prep| {
                             let valid = prep.collection == collection
                                 && prep.manager.ptr_eq(&Arc::downgrade(manager))

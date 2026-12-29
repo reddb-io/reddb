@@ -58,7 +58,6 @@ fn n_threads_racing_for_one_lease_yield_exactly_one_winner() {
         CONTENDERS - 1,
         "every loser must report Held or LostRace"
     );
-
     let observed = store.current("main").unwrap().expect("lease present");
     assert_eq!(
         Some(observed.holder_id.clone()),

@@ -104,11 +104,9 @@ fn auto_embed_insert_with_local_provider_persists_backend_vectors() {
         "INSERT INTO docs (id, body) VALUES (1, 'alpha') \
          WITH AUTO EMBED (body) USING local MODEL 'mini'",
     );
-
     let observed = calls.lock().unwrap().clone();
     assert_eq!(observed.len(), 1, "expected one batched local call");
     assert_eq!(observed[0], vec!["alpha".to_string()]);
-
     let result = exec(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5");
     assert_eq!(
         result.result.records.len(),
@@ -143,7 +141,6 @@ fn auto_embed_insert_with_local_provider_fails_before_writing_when_model_missing
         message.contains("nope") && message.contains("not registered"),
         "error should name missing model and mention registration: {message}"
     );
-
     let select_err = exec_err(&rt, "SELECT * FROM docs");
     assert!(
         matches!(select_err, RedDBError::NotFound(_)),
@@ -205,7 +202,6 @@ fn auto_embed_insert_with_local_provider_requires_model_clause() {
         message.contains("MODEL") && message.contains("local"),
         "error should explain the local provider needs MODEL '<name>': {message}"
     );
-
     let select_err = exec_err(&rt, "SELECT * FROM docs");
     assert!(
         matches!(select_err, RedDBError::NotFound(_)),
@@ -226,9 +222,7 @@ fn auto_embed_over_cdc_attaches_after_commit_and_excludes_pending() {
     let rt = rt();
     register_installed_local_model(&rt, "mini", 2);
     create_docs_with_embed_policy(&rt);
-
     exec(&rt, "INSERT INTO docs (id, body) VALUES (1, 'alpha')");
-
     assert_eq!(
         search_hits(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5"),
         0,
@@ -239,7 +233,6 @@ fn auto_embed_over_cdc_attaches_after_commit_and_excludes_pending() {
     let stats = consumer.tick(&rt, 0).expect("enrichment tick");
     assert!(stats.ingested >= 1, "insert event should be ingested");
     assert_eq!(stats.attached, 1, "one vector should be attached");
-
     let result = exec(&rt, "VECTOR SEARCH docs SIMILAR TO [1.0, 0.0] LIMIT 5");
     assert_eq!(
         result.result.records.len(),
@@ -262,13 +255,11 @@ fn auto_embed_over_cdc_revectorizes_on_update() {
     let rt = rt();
     register_installed_local_model(&rt, "mini", 2);
     create_docs_with_embed_policy(&rt);
-
     exec(&rt, "INSERT INTO docs (id, body) VALUES (1, 'alpha')");
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
     consumer.tick(&rt, 0).expect("initial enrichment tick");
     let calls_after_insert = calls.lock().unwrap().len();
     assert!(calls_after_insert >= 1, "insert should embed the row");
-
     exec(&rt, "UPDATE docs SET body = 'beta' WHERE id = 1");
     let stats = consumer.tick(&rt, 1).expect("update enrichment tick");
     assert!(
@@ -297,7 +288,6 @@ fn auto_embed_over_cdc_retries_then_dead_letters_then_redrives() {
     let rt = rt();
     register_installed_local_model(&rt, "mini", 2);
     create_docs_with_embed_policy(&rt);
-
     exec(&rt, "INSERT INTO docs (id, body) VALUES (1, 'alpha')");
 
     let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
@@ -305,12 +295,10 @@ fn auto_embed_over_cdc_retries_then_dead_letters_then_redrives() {
         base_backoff_ms: 10,
         poll_max: 1024,
     });
-
     let s1 = consumer.tick(&rt, 0).expect("tick 1");
     assert_eq!(s1.retried, 1, "first failure retries: {s1:?}");
     assert_eq!(consumer.pending_len(), 1, "row stays pending after retry");
     assert!(consumer.dead_letters().is_empty());
-
     let s_early = consumer.tick(&rt, 5).expect("early tick");
     assert_eq!(
         s_early,
@@ -318,10 +306,8 @@ fn auto_embed_over_cdc_retries_then_dead_letters_then_redrives() {
         "backoff must defer the retry: {s_early:?}"
     );
     assert_eq!(consumer.pending_len(), 1);
-
     let s2 = consumer.tick(&rt, 10).expect("tick 2");
     assert_eq!(s2.retried, 1, "second failure retries: {s2:?}");
-
     let s3 = consumer.tick(&rt, 30).expect("tick 3");
     assert_eq!(s3.dead_lettered, 1, "third failure dead-letters: {s3:?}");
     assert_eq!(
@@ -337,7 +323,6 @@ fn auto_embed_over_cdc_retries_then_dead_letters_then_redrives() {
         0,
         "a dead-lettered row never enters vector search"
     );
-
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0],
         calls: Arc::new(Mutex::new(Vec::new())),

@@ -52,26 +52,20 @@ impl GroupCommit {
                     .unwrap_or_else(|p| p.into_inner());
                 continue;
             }
-
             state.in_progress = true;
             break;
         }
-
         drop(state);
         let _leader = LeadershipGuard { group_commit: self };
-
         let sync = {
             let mut wal_guard = wal.lock().unwrap_or_else(|p| p.into_inner());
             wal_guard.drain_for_group_sync()?
         };
-
         sync.sync()?;
-
         {
             let mut wal_guard = wal.lock().unwrap_or_else(|p| p.into_inner());
             wal_guard.mark_durable(&sync);
         }
-
         self.flushed_lsn.store(sync.target_lsn(), Ordering::Release);
 
         Ok(())
@@ -151,7 +145,6 @@ mod tests {
         let wal = Mutex::new(WalWriter::open(&path).unwrap());
         let initial = wal.lock().unwrap().durable_lsn();
         let gc = GroupCommit::new(initial);
-
         let target = {
             let mut w = wal.lock().unwrap();
             w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
@@ -170,7 +163,6 @@ mod tests {
         let wal = Mutex::new(WalWriter::open(&path).unwrap());
         let initial = wal.lock().unwrap().durable_lsn();
         let gc = GroupCommit::new(initial);
-
         let lo = {
             let mut w = wal.lock().unwrap();
             w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
@@ -178,7 +170,6 @@ mod tests {
         };
         gc.commit_at_least(lo, &wal).unwrap();
         let after_lo = gc.flushed_lsn();
-
         let hi = {
             let mut w = wal.lock().unwrap();
             w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
@@ -320,13 +311,11 @@ mod tests {
         let wal = Arc::new(Mutex::new(WalWriter::open(&path).unwrap()));
         let initial = wal.lock().unwrap().durable_lsn();
         let gc = Arc::new(GroupCommit::new(initial));
-
         let gc_c = Arc::clone(&gc);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _state = gc_c.state.lock().unwrap();
             panic!("intentional poison");
         }));
-
         let target = {
             let mut w = wal.lock().unwrap();
             w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();

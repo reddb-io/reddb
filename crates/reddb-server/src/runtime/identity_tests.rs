@@ -52,13 +52,11 @@ fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
     let last = |runtime: &RedDBRuntime| runtime.identity_values("t").expect("numbers");
     assert_eq!(last(&runtime), [("id".to_string(), 70)]);
     assert_eq!(new_number("first"), 71);
-
     run(&runtime, "INSERT INTO t (id, x) VALUES (80, 'given later')");
     assert_eq!(new_number("second"), 72);
     assert_eq!(last(&runtime), [("id".to_string(), 72)]);
     applied(9);
     assert_eq!(new_number("a replica again"), 81);
-
     let end = i32::MAX;
     run(
         &runtime,

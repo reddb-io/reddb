@@ -337,7 +337,6 @@ mod tests {
             names.map(|contract| contract.name).collect()
         };
         let before = names();
-
         let mut metadata = db.physical_metadata().expect("metadata");
         metadata.collection_contracts.clear();
         let refused = db.catalog_copy.encode(&metadata).expect("encode");

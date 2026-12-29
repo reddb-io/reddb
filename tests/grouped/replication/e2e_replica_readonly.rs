@@ -25,7 +25,6 @@ fn assert_read_only_err<T: std::fmt::Debug>(
 #[test]
 fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
     let primary_path = support::temp_db_file("replica-primary");
-
     {
         let rt = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path).with_bounded_disk_residency(false),
@@ -36,7 +35,6 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
         rt.execute_query("INSERT INTO accounts (id, name) VALUES (1, 'alice')")
             .expect("primary INSERT");
     }
-
     let opts = RedDBOptions::persistent(&primary_path)
         .with_bounded_disk_residency(false)
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
@@ -85,7 +83,6 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
         "SQL DML DELETE",
         "replica",
     );
-
     let entity = EntityUseCases::new(&rt);
     assert_read_only_err(
         entity.create_row(CreateRowInput {
@@ -233,7 +230,6 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
     assert_read_only_err(vcs.branch_delete("work"), "branch_delete", REFUSED);
     assert_read_only_err(vcs.tag_delete("one"), "tag_delete", REFUSED);
     assert_eq!(refs(), before);
-
     let old = format!("SELECT id FROM items AS OF COMMIT '{first}'");
     assert_eq!(count(&rt, &old), 1);
     exec(&rt, "CHECKOUT work");
@@ -245,7 +241,6 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
 #[test]
 fn explicit_read_only_flag_rejects_writes_on_standalone() {
     let path = support::temp_db_file("readonly-flag");
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("seed open");
         rt.execute_query("CREATE TABLE flag_test (id INT)")
@@ -256,7 +251,6 @@ fn explicit_read_only_flag_rejects_writes_on_standalone() {
 
     let opts = RedDBOptions::persistent(&path).with_read_only(true);
     let rt = RedDBRuntime::with_options(opts).expect("read-only open");
-
     assert_read_only_err(
         rt.execute_query("INSERT INTO flag_test (id) VALUES (2)"),
         "SQL INSERT under read_only flag",
@@ -304,13 +298,11 @@ fn replica_internal_apply_path_remains_privileged() {
         .with_bounded_disk_residency(false)
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
     let rt = RedDBRuntime::with_options(opts).expect("replica open");
-
     assert_read_only_err(
         rt.execute_query("INSERT INTO shipped (id, payload) VALUES (1, 'x')"),
         "SQL INSERT on replica",
         "replica",
     );
-
     use std::sync::Arc;
 
     let store = rt.db().store();
@@ -338,7 +330,6 @@ fn replica_internal_apply_path_remains_privileged() {
     let _ = store
         .insert_auto("shipped", entity)
         .expect("privileged store insert must succeed on replica");
-
     let read = rt
         .execute_query("SELECT id, payload FROM shipped WHERE id = 7")
         .expect("replica read");

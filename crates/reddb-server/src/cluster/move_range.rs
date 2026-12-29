@@ -90,9 +90,7 @@ pub fn split_range(
         SplitSide::Lower => (upper_bounds, lower_bounds),
         SplitSide::Upper => (lower_bounds, upper_bounds),
     };
-
     let retained = range.with_bounds(retained_bounds);
-
     let mut replicas: Vec<NodeIdentity> = range.replicas().to_vec();
     if &target != range.owner() && !replicas.contains(&target) {
         replicas.push(target);
@@ -185,14 +183,12 @@ impl MoveRange {
                 owner: source,
             });
         }
-
         if !current.replicas().contains(&target) {
             let mut replicas: Vec<NodeIdentity> = current.replicas().to_vec();
             replicas.push(target.clone());
             let enlisted = current.update_replicas(replicas);
             catalog.apply_update(enlisted).map_err(MoveError::Catalog)?;
         }
-
         let current = catalog
             .range(&collection, range_id)
             .expect("range present immediately after enlist");
@@ -399,7 +395,6 @@ pub fn recover_interrupted_move(
         target_position.accepted_term,
         target_position.applied_lsn,
     );
-
     if !evidence.covers(live) {
         return Ok(MoveRecovery::AbortedSourceRetained {
             applied_term: evidence.applied_term,
@@ -671,7 +666,6 @@ mod tests {
             ident("CN=node-b"),
         )
         .expect("split ok");
-
         assert_eq!(split.retained().range_id(), RangeId::new(1));
         assert_eq!(split.retained().bounds().lower(), &RangeBound::Min);
         assert_eq!(
@@ -684,14 +678,12 @@ mod tests {
             &RangeBound::key(b"m".to_vec())
         );
         assert_eq!(split.moved().bounds().upper(), &RangeBound::Max);
-
         assert_eq!(split.retained().owner(), &ident("CN=node-a"));
         assert_eq!(split.moved().owner(), &ident("CN=node-a"));
         assert_eq!(
             split.moved().role_of(&ident("CN=node-b")),
             RangeRole::Replica
         );
-
         assert_eq!(split.retained().epoch(), range.epoch());
         assert!(split.retained().version() > range.version());
     }
@@ -710,7 +702,6 @@ mod tests {
             ),
             Err(SplitError::MovedIdCollision { .. })
         ));
-
         let bounded = RangeOwnership::establish(
             orders.clone(),
             RangeId::new(5),
@@ -772,7 +763,6 @@ mod tests {
         )
         .expect("begin ok");
         assert_eq!(mv.phase(), MovePhase::CopyingSnapshot);
-
         let serving_epoch = catalog.range(&orders, RangeId::new(1)).unwrap().epoch();
         assert!(catalog
             .admit_public_write(&ident("CN=node-a"), &orders, b"k", serving_epoch)
@@ -781,7 +771,6 @@ mod tests {
             .admit_public_write(&ident("CN=node-b"), &orders, b"k", serving_epoch)
             .unwrap_err();
         assert!(matches!(err, RangeWriteReject::NotOwner { .. }));
-
         mv.complete_snapshot(CommitWatermark::new(1, 100)).unwrap();
         assert_eq!(mv.phase(), MovePhase::CatchingUp);
         let plan = mv
@@ -800,7 +789,6 @@ mod tests {
         assert_eq!(mv.phase(), MovePhase::Completed);
         assert_eq!(outcome.kind, TransitionKind::Handoff);
         assert!(outcome.fenced_old_owner());
-
         let err = catalog
             .admit_public_write(&ident("CN=node-a"), &orders, b"k", serving_epoch)
             .unwrap_err();
@@ -898,7 +886,6 @@ mod tests {
         )
         .unwrap();
         split.apply(&mut catalog).unwrap();
-
         let mut mv = MoveRange::begin(
             &mut catalog,
             orders.clone(),
@@ -910,7 +897,6 @@ mod tests {
         mv.record_catch_up(&[record(2, 1, 20, 1)]).unwrap();
         mv.cut_over(&mut catalog, CommitWatermark::new(1, 20))
             .unwrap();
-
         assert_eq!(
             catalog.range(&orders, RangeId::new(2)).unwrap().owner(),
             &ident("CN=node-b")
@@ -940,7 +926,6 @@ mod tests {
         )
         .unwrap();
         mv.complete_snapshot(CommitWatermark::new(1, 100)).unwrap();
-
         let plan = mv
             .record_catch_up(&[
                 record(99, 1, 105, 1),

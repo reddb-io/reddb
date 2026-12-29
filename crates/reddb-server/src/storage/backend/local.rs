@@ -679,19 +679,16 @@ mod tests {
             .unwrap();
         assert!(v1.token.contains("sha256:"));
         assert!(!nfs_lock_path_for(&remote).exists());
-
         let slice = backend
             .download_range(remote.to_str().unwrap(), 10, 6)
             .unwrap()
             .expect("slice present");
         assert_eq!(slice, b"abcdef");
-
         let err = backend
             .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
             .unwrap_err();
         assert!(matches!(err, BackendError::PreconditionFailed(_)));
         assert!(!nfs_lock_path_for(&remote).exists());
-
         fs::write(&src, b"updated-over-nfs").unwrap();
         let v2 = backend
             .upload_conditional(

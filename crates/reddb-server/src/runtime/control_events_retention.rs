@@ -304,14 +304,12 @@ mod tests {
             }
         });
         narrow_the_window_after_the_first_pass(&runtime);
-
         runtime.sweep_retention_tick(16);
         assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
         assert!(
             !pass_in_progress(&runtime),
             "the first event inside the window ends the pass"
         );
-
         runtime.sweep_retention_tick(16);
         assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
         assert!(!pass_in_progress(&runtime));
@@ -368,7 +366,6 @@ mod tests {
         narrow_the_window_after_the_first_pass(&runtime);
         runtime.sweep_retention_tick(1_000);
         assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
-
         for _ in 0..4 {
             runtime.sweep_retention_tick(1_000);
         }
@@ -394,7 +391,6 @@ mod tests {
         runtime.sweep_retention_tick(1_000);
         assert_eq!(swept_total(&runtime), Some(Value::UnsignedInteger(3)));
         let removed_logically = ledger_entities(&runtime);
-
         for _ in 0..2_000 {
             runtime.try_reclaim_history_tick();
             if ledger_entities(&runtime) + 3 <= removed_logically {

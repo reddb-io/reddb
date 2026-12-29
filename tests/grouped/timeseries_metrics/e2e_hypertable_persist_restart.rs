@@ -37,7 +37,6 @@ fn hypertable_chunk_metadata_survives_restart() {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '7d'".into(),
     })
     .expect("create hypertable ok");
-
     {
         let db = rt.db();
         let reg = db.hypertables();
@@ -51,11 +50,9 @@ fn hypertable_chunk_metadata_survives_restart() {
         let last = reg
             .route("metrics", day0 + 5 * DAY_NS)
             .expect("route day-5");
-
         assert!(reg.seal_chunk(&last));
         assert!(reg.set_chunk_ttl_ns(&last, Some(3 * HOUR_NS)));
     }
-
     let before: Vec<_> = rt
         .db()
         .hypertables()
@@ -64,9 +61,7 @@ fn hypertable_chunk_metadata_survives_restart() {
         .map(chunk_fingerprint)
         .collect();
     assert_eq!(before.len(), 4, "four chunks allocated pre-restart");
-
     let rt = checkpoint_and_reopen(&path, rt);
-
     let spec = rt
         .db()
         .hypertables()
@@ -79,7 +74,6 @@ fn hypertable_chunk_metadata_survives_restart() {
         Some(7 * DAY_NS),
         "default TTL recovered after restart"
     );
-
     let after: Vec<_> = rt
         .db()
         .hypertables()
@@ -91,7 +85,6 @@ fn hypertable_chunk_metadata_survives_restart() {
         after, before,
         "chunk metadata must be recovered identical to pre-restart"
     );
-
     let recovered = rt.db().hypertables().show_chunks("metrics");
     let last = recovered
         .iter()
@@ -99,7 +92,6 @@ fn hypertable_chunk_metadata_survives_restart() {
         .expect("day-5 chunk recovered");
     assert!(last.sealed, "sealed flag must survive restart");
     assert_eq!(last.ttl_override_ns, Some(3 * HOUR_NS));
-
     let db = rt.db();
     let reg = db.hypertables();
     let routed = reg

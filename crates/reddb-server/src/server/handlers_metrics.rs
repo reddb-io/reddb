@@ -2799,7 +2799,6 @@ fn decode_metric_batch(
             "gauge"
         };
         tags.insert("__reddb_kind".to_string(), kind.to_string());
-
         let candidate = series_budget.map(|limit| (limit, metrics_series_key(&metric, &tags)));
         if let Some((budget, series_key)) = candidate.filter(|(_, key)| !known_series.contains(key))
         {
@@ -3520,7 +3519,6 @@ mod tenant_scope_tests {
         let (server, store, admin_key) = server_with_metrics_and_auth(
             crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac,
         );
-
         for (tenant, val) in [(Some("A"), 11.0), (Some("B"), 22.0), (None, 33.0)] {
             let res = server.route(remote_write_request(
                 "m",
@@ -3532,7 +3530,6 @@ mod tenant_scope_tests {
             ));
             assert_eq!(res.status, 204, "admin seed write failed: {:?}", res.body);
         }
-
         store
             .create_user_in_tenant(None, "w", "pw", Role::Write)
             .expect("writer user");
@@ -3569,7 +3566,6 @@ mod tenant_scope_tests {
                 "write-only-ingestor",
             )
             .expect("attach policy");
-
         let write_a = server.route(remote_write_request(
             "m",
             &w_key,
@@ -3594,7 +3590,6 @@ mod tenant_scope_tests {
             write_default.status, 204,
             "write-only key must still write to default"
         );
-
         let sql_res = server.route(HttpRequest {
             method: "POST".to_string(),
             path: "/query".to_string(),
@@ -3607,7 +3602,6 @@ mod tenant_scope_tests {
             body: br#"{"query":"SELECT metric FROM m LIMIT 1"}"#.to_vec(),
         });
         assert_eq!(sql_res.status, 403, "SQL SELECT must be denied");
-
         let instant_query = BTreeMap::from([("query".to_string(), "up".to_string())]);
         let range_query = BTreeMap::from([
             ("query".to_string(), "up".to_string()),
@@ -3701,7 +3695,6 @@ mod tenant_scope_tests {
             1_700_000_060_000,
         ));
         assert_eq!(seed.status, 204);
-
         store
             .create_user_in_tenant(None, "ingestor", "pw", Role::Write)
             .expect("ingestor");
@@ -3816,7 +3809,6 @@ mod tenant_scope_tests {
                 .status,
             204
         );
-
         store
             .create_user_in_tenant(None, "deny_tables", "pw", Role::Write)
             .expect("user");
@@ -3859,7 +3851,6 @@ mod tenant_scope_tests {
             res.status, 403,
             "deny select on table:* must block PromQL even when metrics:* is allowed"
         );
-
         store
             .create_user_in_tenant(None, "partial_reader", "pw", Role::Read)
             .expect("partial");
@@ -3972,7 +3963,6 @@ mod tenant_scope_tests {
                 .status,
             204
         );
-
         store
             .create_user_in_tenant(Some("A"), "alice", "pw", Role::Read)
             .expect("alice");
@@ -4006,7 +3996,6 @@ mod tenant_scope_tests {
             body_a.contains("\"101\"") && !body_a.contains("\"202\""),
             "{body_a}"
         );
-
         let post_a = server.route(promql_request(
             "POST",
             "/api/v1/query",
@@ -4031,7 +4020,6 @@ mod tenant_scope_tests {
             post_range.status, 200,
             "POST /api/v1/query_range must work for Role::Read"
         );
-
         let cross_b = server.route(promql_request(
             "GET",
             "/api/v1/query",
@@ -4041,7 +4029,6 @@ mod tenant_scope_tests {
             Vec::new(),
         ));
         assert_eq!(cross_b.status, 403);
-
         let write_http = server.route(remote_write_request(
             "m",
             &alice_key,
@@ -4068,7 +4055,6 @@ mod tenant_scope_tests {
             remote_write_payload("up", 303.0, 1_700_000_120_000),
         );
         assert_eq!(direct_write.status, 403);
-
         store
             .create_user_in_tenant(Some("A"), "blocked_writer", "pw", Role::Write)
             .expect("blocked_writer");
@@ -4111,7 +4097,6 @@ mod tenant_scope_tests {
             denied_write.status, 403,
             "IAM deny insert on table:m must block remote_write"
         );
-
         store
             .create_user_in_tenant(None, "cross_reader", "pw", Role::Read)
             .expect("cross_reader");

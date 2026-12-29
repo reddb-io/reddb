@@ -172,13 +172,10 @@ impl std::fmt::Debug for VaultState {
 impl VaultState {
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = String::new();
-
         if let Some(ref secret) = self.master_secret {
             out.push_str(&format!("MASTER_SECRET:{}\n", hex::encode(secret)));
         }
-
         out.push_str(&format!("SEALED:{}\n", self.bootstrapped));
-
         for user in &self.users {
             let scram_field = match &user.scram_verifier {
                 Some(v) => format!(
@@ -203,7 +200,6 @@ impl VaultState {
                 tenant_field,
             ));
         }
-
         for (owner, key) in &self.api_keys {
             let tenant_field = owner.tenant.clone().unwrap_or_default();
             let expires_field = key
@@ -221,7 +217,6 @@ impl VaultState {
                 expires_field,
             ));
         }
-
         for (k, v) in &self.kv {
             out.push_str(&format!("KV:{}\t{}\n", k, hex::encode(v.as_bytes())));
         }
@@ -339,7 +334,6 @@ impl VaultState {
             } else {
             }
         }
-
         for (owner, key) in &api_keys {
             if let Some(user) = users
                 .iter_mut()
@@ -512,7 +506,6 @@ impl Vault {
         let key_bytes: &[u8] = self.key.as_bytes();
         let key_arr: &[u8; 32] = key_bytes.try_into().map_err(|_| VaultError::Encryption)?;
         let ciphertext = aes256_gcm_encrypt(key_arr, &nonce, VAULT_LOGICAL_EXPORT_AAD, &plaintext);
-
         Ok(reddb_file::encode_vault_logical_export(
             &self.salt,
             &nonce,
@@ -585,7 +578,6 @@ impl Vault {
 
     pub(crate) fn seal(&self, state: &VaultState) -> Result<SealedVault, VaultError> {
         let plaintext = Zeroizing::new(state.serialize());
-
         let mut nonce = [0u8; NONCE_SIZE];
         os_random::fill_bytes(&mut nonce)
             .map_err(|e| VaultError::Corrupt(format!("CSPRNG failed: {e}")))?;
@@ -629,7 +621,6 @@ impl Vault {
                 self.version
             )));
         }
-
         let payload_len = u32::from_le_bytes(
             page_content[21..25]
                 .try_into()
@@ -679,7 +670,6 @@ impl Vault {
                 "vault chain head does not match declared chain count".into(),
             ));
         }
-
         let mut cipher = Vec::new();
         cipher
             .try_reserve_exact(cipher_total)
@@ -689,7 +679,6 @@ impl Vault {
         cipher.extend_from_slice(
             &page_content[header_cipher_start..header_cipher_start + header_chunk_len],
         );
-
         let mut hops = 0usize;
         while cipher.len() < cipher_total {
             if hops >= chain_count {
@@ -744,7 +733,6 @@ impl Vault {
                 hops, chain_count
             )));
         }
-
         let key_bytes: &[u8] = self.key.as_bytes();
         let key_arr: &[u8; 32] = key_bytes.try_into().map_err(|_| VaultError::Decryption)?;
         let plaintext = Zeroizing::new(
@@ -802,11 +790,9 @@ impl SealedVault {
         let cipher_total = ciphertext.len();
         let payload_len = u32::try_from(NONCE_SIZE.saturating_add(cipher_total))
             .map_err(|_| VaultError::Corrupt("vault payload exceeds on-disk format".into()))?;
-
         let header_chunk_len = cipher_total.min(VAULT_HEADER_CIPHER_CAPACITY);
         let overflow = cipher_total.saturating_sub(header_chunk_len);
         let chain_count = overflow.div_ceil(VAULT_DATA_CIPHER_CAPACITY);
-
         while pager
             .page_count()
             .map_err(|e| VaultError::Pager(e.to_string()))?
@@ -816,9 +802,7 @@ impl SealedVault {
                 .allocate_page(PageType::Vault)
                 .map_err(|e| VaultError::Pager(format!("reserve vault slot: {e}")))?;
         }
-
         let old_chain = Self::read_existing_chain_ids(pager).unwrap_or_default();
-
         let mut new_chain = Vec::new();
         new_chain
             .try_reserve_exact(chain_count)
@@ -829,7 +813,6 @@ impl SealedVault {
                 .map_err(|e| VaultError::Pager(format!("allocate vault data page: {e}")))?;
             new_chain.push(page.page_id());
         }
-
         let mut cursor = header_chunk_len;
         for i in 0..chain_count {
             let next_id = if i + 1 < chain_count {
@@ -843,7 +826,6 @@ impl SealedVault {
             cursor += take;
         }
         debug_assert_eq!(cursor, cipher_total, "ciphertext spill accounting mismatch");
-
         let first_data_page = new_chain.first().copied().unwrap_or(0);
         self.write_header_page(
             pager,
@@ -854,11 +836,9 @@ impl SealedVault {
             first_data_page,
             &ciphertext[..header_chunk_len],
         )?;
-
         pager
             .flush()
             .map_err(|e| VaultError::Pager(e.to_string()))?;
-
         for &id in old_chain.iter() {
             pager
                 .free_page(id)
@@ -1244,12 +1224,10 @@ mod tests {
         let state = sample_state();
         let serialized = state.serialize();
         let text = std::str::from_utf8(&serialized).unwrap();
-
         assert!(text.contains("SEALED:true"));
         assert!(text.contains("USER:alice\t"));
         assert!(text.contains("USER:bob\t"));
         assert!(text.contains("KEY:alice\trk_abc123\t"));
-
         let restored = VaultState::deserialize(&serialized).unwrap();
         assert!(restored.bootstrapped);
         assert_eq!(restored.users.len(), 2);
@@ -1324,17 +1302,13 @@ mod tests {
     #[test]
     fn test_vault_pager_save_load_roundtrip() {
         let (pager, tmp_dir) = temp_pager();
-
         let kp = KeyPair::generate();
         let certificate = kp.certificate_hex();
         let vault = Vault::with_certificate(&pager, &certificate).unwrap();
-
         let loaded = vault.load(&pager).unwrap();
         assert!(loaded.is_none());
-
         let state = sample_state();
         vault.save(&pager, &state).unwrap();
-
         let restored = vault.load(&pager).unwrap().unwrap();
         assert!(restored.bootstrapped);
         assert_eq!(restored.users.len(), 2);
@@ -1347,12 +1321,10 @@ mod tests {
             .unwrap();
         assert_eq!(alice.role, Role::Admin);
         assert_eq!(alice.api_keys.len(), 1);
-
         let vault2 = Vault::with_certificate(&pager, &certificate).unwrap();
         let restored2 = vault2.load(&pager).unwrap().unwrap();
         assert!(restored2.bootstrapped);
         assert_eq!(restored2.users.len(), 2);
-
         drop(pager);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -1404,7 +1376,6 @@ mod tests {
     #[test]
     fn test_vault_wrong_key_fails_decryption() {
         let (pager, tmp_dir) = temp_pager();
-
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
         let state = VaultState {
@@ -1415,13 +1386,11 @@ mod tests {
             kv: std::collections::HashMap::new(),
         };
         vault.save(&pager, &state).unwrap();
-
         let wrong = KeyPair::generate();
         let vault2 = Vault::with_certificate_bytes(&pager, &wrong.certificate).unwrap();
         let result = vault2.load(&pager);
 
         assert!(result.is_err());
-
         drop(pager);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -1441,7 +1410,6 @@ mod tests {
         restore_env_var("REDDB_CERTIFICATE", old);
         restore_env_var("REDDB_CERTIFICATE_FILE", old_file);
         assert!(matches!(result, Err(VaultError::NoKey)));
-
         drop(pager);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -1458,7 +1426,6 @@ mod tests {
             std::env::set_var("REDDB_CERTIFICATE", kp.certificate_hex());
             std::env::remove_var("REDDB_CERTIFICATE_FILE");
         }
-
         let vault = Vault::open(&pager).unwrap();
         let state = VaultState {
             users: vec![],
@@ -1468,7 +1435,6 @@ mod tests {
             kv: std::collections::HashMap::new(),
         };
         vault.save(&pager, &state).unwrap();
-
         let vault2 = Vault::open(&pager).unwrap();
         let loaded = vault2.load(&pager).unwrap().unwrap();
         assert!(!loaded.bootstrapped);
@@ -1493,7 +1459,6 @@ mod tests {
             std::env::remove_var("REDDB_CERTIFICATE");
             std::env::set_var("REDDB_CERTIFICATE_FILE", &cert_path);
         }
-
         let vault = Vault::open(&pager).unwrap();
         let state = VaultState {
             users: vec![],
@@ -1503,7 +1468,6 @@ mod tests {
             kv: std::collections::HashMap::new(),
         };
         vault.save(&pager, &state).unwrap();
-
         let vault2 = Vault::open(&pager).unwrap();
         let loaded = vault2.load(&pager).unwrap().unwrap();
         assert!(!loaded.bootstrapped);
@@ -1519,7 +1483,6 @@ mod tests {
         let kp = KeyPair::generate();
         assert_eq!(kp.master_secret.len(), 32);
         assert_eq!(kp.certificate.len(), 32);
-
         let kp2 = KeyPair::from_master_secret(kp.master_secret.clone());
         assert_eq!(kp.certificate, kp2.certificate);
     }
@@ -1530,9 +1493,7 @@ mod tests {
         let data = b"session:abc123";
         let sig = kp.sign(data);
         assert!(kp.verify(data, &sig));
-
         assert!(!kp.verify(b"session:wrong", &sig));
-
         let mut bad_sig = sig.clone();
         bad_sig[0] ^= 0xFF;
         assert!(!kp.verify(data, &bad_sig));
@@ -1550,10 +1511,8 @@ mod tests {
     #[test]
     fn test_vault_certificate_seal_roundtrip() {
         let (pager, tmp_dir) = temp_pager();
-
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
-
         let state = VaultState {
             users: vec![],
             api_keys: vec![],
@@ -1562,12 +1521,10 @@ mod tests {
             kv: std::collections::HashMap::new(),
         };
         vault.save(&pager, &state).unwrap();
-
         let vault2 = Vault::with_certificate(&pager, &kp.certificate_hex()).unwrap();
         let loaded = vault2.load(&pager).unwrap().unwrap();
         assert!(loaded.bootstrapped);
         assert_eq!(loaded.master_secret, Some(kp.master_secret.clone()));
-
         let kp2 = KeyPair::from_master_secret(loaded.master_secret.unwrap());
         assert_eq!(kp.certificate, kp2.certificate);
 
@@ -1578,7 +1535,6 @@ mod tests {
     #[test]
     fn test_vault_certificate_wrong_cert_fails() {
         let (pager, tmp_dir) = temp_pager();
-
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
         let state = VaultState {
@@ -1589,12 +1545,10 @@ mod tests {
             kv: std::collections::HashMap::new(),
         };
         vault.save(&pager, &state).unwrap();
-
         let kp2 = KeyPair::generate();
         let vault2 = Vault::with_certificate_bytes(&pager, &kp2.certificate).unwrap();
         let result = vault2.load(&pager);
         assert!(result.is_err());
-
         drop(pager);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

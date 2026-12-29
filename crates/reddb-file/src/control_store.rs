@@ -362,7 +362,6 @@ impl FileControlPlaneLog {
             *guard = Some(CachedControlPlaneLog::from_state(loaded));
         }
         let cached = guard.as_ref().expect("control-plane cache initialized");
-
         let mut needs_mutation =
             leader_commit.min(cached.state.last_index()) > cached.state.commit_index;
         if !needs_mutation {
@@ -1334,7 +1333,6 @@ mod tests {
             .expect("append e2");
         assert_eq!(e2.index, 2);
         assert_eq!(log.advance_commit_index(1).expect("commit 1"), 1);
-
         let replacement = DurableControlPlaneEntry {
             index: 2,
             term: 2,
@@ -1350,7 +1348,6 @@ mod tests {
         assert!(log.commit_entry(&missing).is_err());
         assert_eq!(log.commit_entry(&replacement).unwrap(), state);
         assert_eq!(state.entries, vec![e1.clone(), replacement]);
-
         let conflicting_committed = DurableControlPlaneEntry {
             index: 1,
             term: 9,
@@ -1358,7 +1355,6 @@ mod tests {
             payload: b"evil".to_vec(),
         };
         assert!(log.replicate_entries(&[conflicting_committed], 2).is_err());
-
         let reopened = FileControlPlaneLog::new(&path)
             .load_state()
             .expect("reopen");
@@ -1372,11 +1368,9 @@ mod tests {
     fn control_plane_log_caches_reads_serves_deltas_and_skips_noop_disk_io() {
         let path = temp_path("cplog-cache");
         let log = FileControlPlaneLog::new(&path);
-
         assert_eq!(log.last_index().expect("cold last_index"), 0);
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), 0);
-
         let e1 = log
             .append(
                 1,
@@ -1402,7 +1396,6 @@ mod tests {
         assert_eq!(log.advance_commit_index(2).expect("noop commit"), 2);
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), 4);
-
         assert_eq!(log.summary().expect("summary"), (2, 3, 2));
         assert_eq!(log.commit_index().expect("commit_index"), 2);
         assert_eq!(log.last_index().expect("last_index"), 3);
@@ -1412,7 +1405,6 @@ mod tests {
             log.entries().expect("entries"),
             vec![e1.clone(), e2.clone(), e3.clone()]
         );
-
         assert_eq!(
             log.entries_after(0).expect("full"),
             (2, 3, vec![e1.clone(), e2.clone(), e3.clone()])
@@ -1433,7 +1425,6 @@ mod tests {
             log.entries_after(99).expect("beyond tail"),
             (2, 3, Vec::new())
         );
-
         let writes_before = log.disk_write_count();
         assert_eq!(
             log.replicate_entries(&[], 2)
@@ -1449,7 +1440,6 @@ mod tests {
         );
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), writes_before);
-
         let e4 = DurableControlPlaneEntry {
             index: 4,
             term: 2,
@@ -1463,7 +1453,6 @@ mod tests {
         assert_eq!(state.commit_index, 3);
         assert_eq!(log.disk_read_count(), 1);
         assert_eq!(log.disk_write_count(), writes_before + 1);
-
         let reopened = FileControlPlaneLog::new(&path);
         assert_eq!(reopened.summary().expect("reopened summary"), (3, 4, 2));
         assert_eq!(
@@ -1480,7 +1469,6 @@ mod tests {
         let path = temp_path("cplog-persist-fail");
         let log = FileControlPlaneLog::new(&path);
         assert_eq!(log.last_index().expect("warm empty cache"), 0);
-
         fs::create_dir(&path).expect("create blocking dir");
         assert!(log
             .append(
@@ -1547,14 +1535,12 @@ mod tests {
             .expect("invariant: reload persisted identity")
             .expect("invariant: identity exists after bind");
         assert_eq!(reloaded, initial);
-
         let restart_candidate =
             sample_cluster_identity("cluster-prod", "node-1", 42, ClusterMemberKind::Data);
         let rebound = bind_or_verify_cluster_identity(dir.path(), &restart_candidate)
             .expect("invariant: idempotent bind succeeds");
         assert_eq!(rebound.entity_id_node_tag, 7);
         assert_eq!(rebound, initial);
-
         let witness_dir = tempfile::tempdir().expect("invariant: create witness temp dir");
         let witness =
             sample_cluster_identity("cluster-prod", "witness-1", 3, ClusterMemberKind::Witness);
@@ -1676,7 +1662,6 @@ mod tests {
                 }
             ))
         ));
-
         assert_eq!(
             load_cluster_identity(dir.path()).expect("invariant: reload after mismatch"),
             Some(initial)
@@ -1689,7 +1674,6 @@ mod tests {
         let initial = sample_cluster_identity("cluster-prod", "node-1", 5, ClusterMemberKind::Data);
         persist_cluster_identity(dir.path(), &initial)
             .expect("invariant: persist initial identity");
-
         let orphan_tmp = dir.path().join(format!(
             "cluster-identity.99999.0.{CLUSTER_IDENTITY_TEMP_EXTENSION}"
         ));
@@ -1707,7 +1691,6 @@ mod tests {
         )
         .expect("invariant: restart recovers stable identity despite orphan temp");
         assert_eq!(rebound.entity_id_node_tag, 5);
-
         let identity_path = cluster_identity_path(dir.path());
         let torn_bytes = b"{\"version\":1,\"cluster_id\":\"cluster-prod\",\"node_id\":\"no";
         fs::write(&identity_path, torn_bytes).expect("invariant: write torn identity file");
@@ -1726,7 +1709,6 @@ mod tests {
             fs::read(&identity_path).expect("invariant: read torn identity bytes back"),
             torn_bytes
         );
-
         let zero_tag_json = concat!(
             r#"{"version":1,"cluster_id":"cluster-prod","node_id":"node-1","#,
             r#""entity_id_node_tag":0,"member_kind":"data","failure_domains":{}}"#,

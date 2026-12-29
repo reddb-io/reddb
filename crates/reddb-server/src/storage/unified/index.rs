@@ -80,7 +80,6 @@ impl GraphAdjacencyIndex {
             };
             incoming.entry(target_id).or_default().push(in_entry);
         }
-
         {
             let mut by_label = self.by_label.write();
             by_label
@@ -88,7 +87,6 @@ impl GraphAdjacencyIndex {
                 .or_default()
                 .insert(edge_id);
         }
-
         {
             let mut count = self.edge_count.write();
             *count += 1;
@@ -106,21 +104,18 @@ impl GraphAdjacencyIndex {
                 entries.retain(|e| e.edge_id != edge_id);
             }
         }
-
         {
             let mut incoming = self.incoming.write();
             for entries in incoming.values_mut() {
                 entries.retain(|e| e.edge_id != edge_id);
             }
         }
-
         {
             let mut by_label = self.by_label.write();
             for edges in by_label.values_mut() {
                 edges.remove(&edge_id);
             }
         }
-
         {
             let mut count = self.edge_count.write();
             *count = count.saturating_sub(1);
@@ -251,7 +246,6 @@ impl InvertedIndex {
     ) {
         let tokens = self.tokenize(content);
         let term_count = tokens.len() as f32;
-
         let mut term_freqs: HashMap<String, Vec<u32>> = HashMap::new();
         for (position, token) in tokens.iter().enumerate() {
             term_freqs
@@ -259,7 +253,6 @@ impl InvertedIndex {
                 .or_default()
                 .push(position as u32);
         }
-
         {
             let mut index = self.index.write();
             for (term, positions) in term_freqs {
@@ -276,7 +269,6 @@ impl InvertedIndex {
                 index.entry(term).or_default().push(entry);
             }
         }
-
         *self.doc_count.write() += 1;
     }
 
@@ -296,7 +288,6 @@ impl InvertedIndex {
         let index = self.index.read();
 
         let doc_count = *self.doc_count.read();
-
         let mut term_postings: Vec<&Vec<PostingEntry>> = Vec::new();
         for term in &terms {
             if let Some(postings) = index.get(term) {
@@ -305,30 +296,24 @@ impl InvertedIndex {
                 return Vec::new();
             }
         }
-
         let mut scores: HashMap<EntityId, f32> = HashMap::new();
-
         if let Some(first_postings) = term_postings.first() {
             for posting in *first_postings {
                 let idf = ((doc_count as f32) / (first_postings.len() as f32 + 1.0)).ln();
                 scores.insert(posting.entity_id, posting.term_frequency * idf);
             }
         }
-
         for postings in term_postings.iter().skip(1) {
             let idf = ((doc_count as f32) / (postings.len() as f32 + 1.0)).ln();
             let entities_in_term: HashSet<EntityId> =
                 postings.iter().map(|p| p.entity_id).collect();
-
             scores.retain(|id, _| entities_in_term.contains(id));
-
             for posting in *postings {
                 if let Some(score) = scores.get_mut(&posting.entity_id) {
                     *score += posting.term_frequency * idf;
                 }
             }
         }
-
         let mut results: Vec<TextSearchResult> = scores
             .into_iter()
             .map(|(entity_id, score)| {
@@ -555,10 +540,8 @@ mod tests {
             "content",
             "python programming language",
         );
-
         let results = index.search("rust programming", 10);
         assert_eq!(results.len(), 2);
-
         let results = index.search("language programming", 10);
         assert_eq!(results.len(), 2);
     }
@@ -577,7 +560,6 @@ mod tests {
     #[test]
     fn test_vector_search() {
         let manager = IntegratedIndexManager::new();
-
         manager.index_vector("embeddings", EntityId(1), &[1.0, 0.0, 0.0]);
         manager.index_vector("embeddings", EntityId(2), &[0.9, 0.1, 0.0]);
         manager.index_vector("embeddings", EntityId(3), &[0.0, 1.0, 0.0]);
@@ -601,18 +583,14 @@ mod tests {
     #[test]
     fn test_graph_adjacency_basic() {
         let index = GraphAdjacencyIndex::new();
-
         index.index_edge(EntityId(100), EntityId(1), EntityId(2), "KNOWS", 1.0);
         index.index_edge(EntityId(101), EntityId(2), EntityId(3), "KNOWS", 1.0);
-
         let neighbors = index.get_neighbors(EntityId(1), EdgeDirection::Outgoing, None);
         assert_eq!(neighbors.len(), 1);
         assert_eq!(neighbors[0].neighbor_id, EntityId(2));
-
         let neighbors = index.get_neighbors(EntityId(2), EdgeDirection::Incoming, None);
         assert_eq!(neighbors.len(), 1);
         assert_eq!(neighbors[0].neighbor_id, EntityId(1));
-
         let neighbors = index.get_neighbors(EntityId(2), EdgeDirection::Both, None);
         assert_eq!(neighbors.len(), 2);
     }
@@ -620,14 +598,11 @@ mod tests {
     #[test]
     fn test_graph_adjacency_label_filter() {
         let index = GraphAdjacencyIndex::new();
-
         index.index_edge(EntityId(100), EntityId(1), EntityId(2), "KNOWS", 1.0);
         index.index_edge(EntityId(101), EntityId(1), EntityId(3), "WORKS_WITH", 1.0);
         index.index_edge(EntityId(102), EntityId(1), EntityId(4), "KNOWS", 1.0);
-
         let neighbors = index.get_neighbors(EntityId(1), EdgeDirection::Outgoing, Some("KNOWS"));
         assert_eq!(neighbors.len(), 2);
-
         let neighbors =
             index.get_neighbors(EntityId(1), EdgeDirection::Outgoing, Some("WORKS_WITH"));
         assert_eq!(neighbors.len(), 1);
@@ -637,7 +612,6 @@ mod tests {
     #[test]
     fn test_graph_adjacency_degree() {
         let index = GraphAdjacencyIndex::new();
-
         index.index_edge(EntityId(100), EntityId(1), EntityId(2), "LINK", 1.0);
         index.index_edge(EntityId(101), EntityId(1), EntityId(3), "LINK", 1.0);
         index.index_edge(EntityId(102), EntityId(1), EntityId(4), "LINK", 1.0);
@@ -646,7 +620,6 @@ mod tests {
         assert_eq!(index.out_degree(EntityId(1)), 4);
         assert_eq!(index.in_degree(EntityId(1)), 0);
         assert_eq!(index.degree(EntityId(1)), 4);
-
         assert_eq!(index.in_degree(EntityId(2)), 1);
         assert_eq!(index.out_degree(EntityId(2)), 0);
     }
@@ -654,7 +627,6 @@ mod tests {
     #[test]
     fn test_graph_adjacency_edge_by_label() {
         let index = GraphAdjacencyIndex::new();
-
         index.index_edge(EntityId(100), EntityId(1), EntityId(2), "A", 1.0);
         index.index_edge(EntityId(101), EntityId(2), EntityId(3), "B", 1.0);
         index.index_edge(EntityId(102), EntityId(3), EntityId(4), "A", 1.0);
@@ -672,12 +644,10 @@ mod tests {
     #[test]
     fn test_graph_adjacency_remove() {
         let index = GraphAdjacencyIndex::new();
-
         index.index_edge(EntityId(100), EntityId(1), EntityId(2), "LINK", 1.0);
         index.index_edge(EntityId(101), EntityId(1), EntityId(3), "LINK", 1.0);
 
         assert_eq!(index.edge_count(), 2);
-
         index.remove_edge(EntityId(100));
 
         assert_eq!(index.edge_count(), 1);
@@ -689,13 +659,10 @@ mod tests {
     #[test]
     fn test_index_lifecycle_create_drop() {
         let manager = IntegratedIndexManager::new();
-
         let result = manager.create_index(IndexType::Hnsw, Some("my_collection"));
         assert!(result.is_ok());
-
         let status = manager.index_status(IndexType::Hnsw, Some("my_collection"));
         assert!(matches!(status, IndexStatus::Ready));
-
         let result = manager.drop_index(IndexType::Hnsw, Some("my_collection"));
         assert!(result.is_ok());
     }
@@ -703,13 +670,10 @@ mod tests {
     #[test]
     fn test_index_lifecycle_rebuild() {
         let manager = IntegratedIndexManager::new();
-
         manager.index_vector("test", EntityId(1), &[1.0, 0.0, 0.0]);
         manager.index_vector("test", EntityId(2), &[0.0, 1.0, 0.0]);
-
         let result = manager.rebuild_index(IndexType::Hnsw, Some("test"));
         assert!(result.is_ok());
-
         let status = manager.index_status(IndexType::Hnsw, Some("test"));
         assert!(matches!(status, IndexStatus::Ready));
     }
@@ -717,7 +681,6 @@ mod tests {
     #[test]
     fn test_index_stats_with_graph() {
         let manager = IntegratedIndexManager::new();
-
         manager.index_edge(EntityId(100), EntityId(1), EntityId(2), "LINK", 1.0);
         manager.index_edge(EntityId(101), EntityId(2), EntityId(3), "LINK", 1.0);
 
@@ -729,15 +692,12 @@ mod tests {
     #[test]
     fn test_integrated_manager_graph_operations() {
         let manager = IntegratedIndexManager::new();
-
         manager.index_edge(EntityId(100), EntityId(1), EntityId(2), "KNOWS", 1.0);
         manager.index_edge(EntityId(101), EntityId(2), EntityId(3), "KNOWS", 0.5);
-
         let neighbors = manager.get_neighbors(EntityId(1), EdgeDirection::Outgoing, None);
         assert_eq!(neighbors.len(), 1);
         assert_eq!(neighbors[0].neighbor_id, EntityId(2));
         assert_eq!(neighbors[0].weight, 1.0);
-
         assert_eq!(manager.node_degree(EntityId(2), EdgeDirection::Both), 2);
     }
 }

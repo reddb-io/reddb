@@ -214,7 +214,6 @@ impl UnifiedRecord {
             vector_results: Vec::new(),
         }
     }
-
     #[inline]
     pub fn from_columnar(schema: Arc<Vec<Arc<str>>>, values: Vec<Value>) -> Self {
         Self::with_schema(schema, values)
@@ -223,17 +222,14 @@ impl UnifiedRecord {
     pub fn schemaless() -> Self {
         Self::default()
     }
-
     #[inline]
     pub fn columns(&self) -> &[Arc<str>] {
         self.schema.as_ref()
     }
-
     #[inline]
     pub fn schema_values(&self) -> &[Value] {
         &self.values
     }
-
     #[inline]
     pub fn overflow(&self) -> Option<&HashMap<Arc<str>, Value>> {
         self.overflow.as_ref().map(|extra| &extra.fields)
@@ -252,7 +248,6 @@ impl UnifiedRecord {
             .as_ref()
             .map_or(&[], |extra| &extra.document_numbers)
     }
-
     #[inline]
     fn schema_index(&self, column: &str) -> Option<usize> {
         self.schema.iter().rposition(|k| &**k == column)
@@ -267,7 +262,6 @@ impl UnifiedRecord {
         }
         self.overflow_mut().insert(Arc::from(column), value);
     }
-
     #[inline]
     pub fn set_owned(&mut self, column: String, value: Value) {
         if let Some(idx) = self.schema_index(&column) {
@@ -279,7 +273,6 @@ impl UnifiedRecord {
         self.overflow_mut()
             .insert(Arc::from(column.into_boxed_str()), value);
     }
-
     #[inline]
     pub fn set_arc(&mut self, column: Arc<str>, value: Value) {
         if let Some(idx) = self.schema_index(&column) {
@@ -290,7 +283,6 @@ impl UnifiedRecord {
         }
         self.overflow_mut().insert(column, value);
     }
-
     #[inline]
     pub fn set_arc_if_absent(&mut self, column: Arc<str>, value: Value) {
         if self.get(&column).is_none() {
@@ -387,7 +379,6 @@ impl UnifiedRecord {
         names.sort();
         names
     }
-
     #[inline]
     pub fn columnar(&self) -> Option<ColumnarRow<'_>> {
         if self.schema.is_empty() {
@@ -399,7 +390,6 @@ impl UnifiedRecord {
             })
         }
     }
-
     #[inline]
     pub fn columnar_schema(&self) -> Option<&Arc<Vec<Arc<str>>>> {
         if self.schema.is_empty() {
@@ -709,7 +699,6 @@ mod record_layout_tests {
             writes in arb_writes(),
         ) {
             let rec = record_with_schema(&schema, &writes);
-
             for col in &schema {
                 if let Some(over) = rec.overflow() {
                     prop_assert!(
@@ -719,7 +708,6 @@ mod record_layout_tests {
                     );
                 }
             }
-
             for (k, _) in &writes {
                 if !schema.iter().any(|c| c == k) {
                     let over = rec.overflow().expect("overflow allocated");
@@ -773,7 +761,6 @@ mod record_layout_tests {
                     r
                 })
                 .collect();
-
             let schemaless: Vec<UnifiedRecord> = rows
                 .iter()
                 .map(|row_writes| {
@@ -787,7 +774,6 @@ mod record_layout_tests {
                     r
                 })
                 .collect();
-
             for (s_row, h_row) in shared.iter().zip(schemaless.iter()) {
                 for col in &schema {
                     prop_assert_eq!(
@@ -798,7 +784,6 @@ mod record_layout_tests {
                     );
                 }
             }
-
             for s_row in &shared {
                 prop_assert!(s_row.columnar().is_some() || schema.is_empty());
             }
@@ -827,7 +812,6 @@ mod record_layout_tests {
 
             prop_assert!(rec.columns().is_empty());
             prop_assert!(rec.schema_values().is_empty());
-
             let mut reference: std::collections::HashMap<String, Value> =
                 std::collections::HashMap::new();
             for (k, v) in &writes {

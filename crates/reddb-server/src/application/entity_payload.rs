@@ -540,7 +540,6 @@ mod tests {
             .expect("flat row");
         assert_eq!(row.fields.len(), 4);
         assert!(row.metadata.is_empty());
-
         for json in [r#"{}"#, r#"{"ttl": 60}"#, r#"{"fields": 1}"#, r#"[1]"#] {
             let error = client_row(json).expect_err(json).to_string();
             assert!(error.contains("named 'fields'"), "{json}: {error}");

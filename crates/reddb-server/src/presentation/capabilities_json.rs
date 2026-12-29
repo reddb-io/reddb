@@ -74,7 +74,6 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
         "discovery_version".to_string(),
         JsonValue::Number(DISCOVERY_VERSION as f64),
     );
-
     let mut build = Map::new();
     for (name, enabled) in &inputs.build {
         build.insert(
@@ -83,7 +82,6 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
         );
     }
     object.insert("build".to_string(), JsonValue::Object(build));
-
     let mut vector = Map::new();
     let simd = match &inputs.simd_level {
         Some(level) => {
@@ -99,7 +97,6 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
     };
     vector.insert("simd".to_string(), simd);
     object.insert("vector".to_string(), JsonValue::Object(vector));
-
     let mut ai = Map::new();
     let mut models = Map::new();
     models.insert(
@@ -126,7 +123,6 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
     }
     ai.insert("providers".to_string(), JsonValue::Object(providers));
     object.insert("ai".to_string(), JsonValue::Object(ai));
-
     let mut auth = Map::new();
     auth.insert("enabled".to_string(), JsonValue::Bool(inputs.auth_enabled));
     let mut methods = Map::new();
@@ -135,7 +131,6 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
     }
     auth.insert("methods".to_string(), JsonValue::Object(methods));
     object.insert("auth".to_string(), JsonValue::Object(auth));
-
     let mut replication = Map::new();
     replication.insert(
         "role".to_string(),
@@ -147,7 +142,6 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
     );
     replication.insert("read_only".to_string(), JsonValue::Bool(inputs.read_only));
     object.insert("replication".to_string(), JsonValue::Object(replication));
-
     let mut contracts = Map::new();
     for transport in &inputs.transports_active {
         contracts.insert(
@@ -162,7 +156,6 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
         );
     }
     object.insert("api_contracts".to_string(), JsonValue::Object(contracts));
-
     let mut preview = Map::new();
     for (name, state) in &inputs.preview_features {
         preview.insert(name.clone(), state_json(*state, None));
@@ -329,18 +322,15 @@ mod tests {
                 .and_then(JsonValue::as_u64),
             Some(DISCOVERY_VERSION)
         );
-
         let build = obj(&json).get("build").expect("build");
         assert_eq!(state_of(build, "table"), "supported");
         assert_eq!(state_of(build, "graph"), "supported");
         assert_eq!(state_of(build, "security"), "disabled");
-
         let simd = obj(obj(&json).get("vector").expect("vector"))
             .get("simd")
             .expect("simd");
         assert_eq!(s(simd, "state"), "supported");
         assert_eq!(s(simd, "level"), "avx_fma");
-
         let repl = obj(&json).get("replication").expect("replication");
         assert_eq!(s(repl, "role"), "standalone");
         assert_eq!(s(repl, "commit_policy"), "local");
@@ -348,7 +338,6 @@ mod tests {
             obj(repl).get("read_only").and_then(JsonValue::as_bool),
             Some(false)
         );
-
         let auth = obj(&json).get("auth").expect("auth");
         assert_eq!(
             obj(auth).get("enabled").and_then(JsonValue::as_bool),
@@ -358,10 +347,8 @@ mod tests {
             state_of(obj(auth).get("methods").expect("methods"), "bearer"),
             "disabled"
         );
-
         let contracts = obj(&json).get("api_contracts").expect("api_contracts");
         assert_eq!(state_of(contracts, "http"), "supported");
-
         let ai = obj(&json).get("ai").expect("ai");
         assert_eq!(
             obj(obj(ai).get("models").expect("models"))
@@ -373,7 +360,6 @@ mod tests {
             state_of(obj(ai).get("providers").expect("providers"), "openai"),
             "supported"
         );
-
         assert!(matches!(
             obj(&json).get("preview_features"),
             Some(JsonValue::Object(_))

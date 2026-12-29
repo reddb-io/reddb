@@ -857,18 +857,15 @@ mod tests {
         assert_eq!(outcome.handoffs.len(), 1);
         assert!(outcome.handoffs[0].is_ok());
         assert_eq!(outcome.evacuations.len(), 1);
-
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-b"));
         assert!(r1.epoch().value() > 1, "epoch bumped to fence old owner");
         let r2 = catalog.range(&events, RangeId::new(1)).unwrap();
         assert!(!r2.replicas().contains(&ident("CN=node-a")));
-
         let removed = commit_drain_removal(&ident("CN=node-a"), &mut members, &catalog)
             .expect("drained member is removable");
         assert_eq!(removed.identity(), &ident("CN=node-a"));
         assert!(!members.is_authorized(&ident("CN=node-a")));
-
         let err = catalog
             .admit_public_write(
                 &ident("CN=node-a"),
@@ -899,11 +896,9 @@ mod tests {
             outcome.blocked[0].reason,
             DrainBlockReason::NoSafeHandoffTarget
         );
-
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-a"));
         assert_eq!(r1.epoch(), OwnershipEpoch::initial());
-
         let err = commit_drain_removal(&ident("CN=node-a"), &mut members, &catalog).unwrap_err();
         match err {
             RemovalRejection::StillOwnsRanges { ranges, .. } => {
@@ -998,12 +993,10 @@ mod tests {
         assert!(result.unrecoverable.is_empty());
         assert!(result.removed.is_some());
         assert!(!members.is_authorized(&ident("CN=node-a")));
-
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-b"));
         assert_eq!(r1.role_of(&ident("CN=node-b")), RangeRole::Owner);
         assert!(r1.epoch().value() > 1);
-
         assert!(!result.audit.has_potential_write_loss());
         let line = result.audit.to_string();
         assert!(line.contains("FORCE remove"));
@@ -1029,7 +1022,6 @@ mod tests {
         assert!(!result.audit.promotions[0].3, "does not cover watermark");
         assert!(result.audit.has_potential_write_loss());
         assert!(result.audit.to_string().contains("POTENTIAL WRITE LOSS"));
-
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-b"));
     }
@@ -1053,7 +1045,6 @@ mod tests {
         assert!(result.audit.has_potential_write_loss());
         assert!(result.removed.is_some());
         assert!(!members.is_authorized(&ident("CN=node-a")));
-
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(r1.owner(), &ident("CN=node-a"));
     }
@@ -1097,7 +1088,6 @@ mod tests {
         let signals = FakeSignals::new(CommitWatermark::new(1, 10))
             .with_catch_up("CN=node-b", 1, 10)
             .with_catch_up("CN=node-c", 1, 10);
-
         let status = drain_status(&ident("CN=node-a"), &members, &catalog, &signals);
         assert!(status.is_member);
         assert!(!status.is_draining);
@@ -1105,7 +1095,6 @@ mod tests {
         assert!(status.replicated_ranges.is_empty());
         assert_eq!(status.planned_steps, 1);
         assert!(!status.removable);
-
         members.begin_drain(&ident("CN=node-a")).unwrap();
         run_drain(&ident("CN=node-a"), &members, &mut catalog, &signals);
         let status = drain_status(&ident("CN=node-a"), &members, &catalog, &signals);
@@ -1119,10 +1108,8 @@ mod tests {
     fn removing_a_non_member_or_non_draining_member_is_refused() {
         let mut members = membership(&["CN=node-a"]);
         let catalog = ShardOwnershipCatalog::new();
-
         let err = commit_drain_removal(&ident("CN=ghost"), &mut members, &catalog).unwrap_err();
         assert!(matches!(err, RemovalRejection::NotAMember { .. }));
-
         let err = commit_drain_removal(&ident("CN=node-a"), &mut members, &catalog).unwrap_err();
         assert!(matches!(err, RemovalRejection::NotDraining { .. }));
     }

@@ -196,7 +196,6 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
     let mut s = tokio::net::TcpStream::connect(addr)
         .await
         .expect("pgwire connect");
-
     let mut payload: Vec<u8> = Vec::new();
     payload.extend_from_slice(&(196_608u32).to_be_bytes());
     payload.extend_from_slice(b"user\0reddb\0");
@@ -206,7 +205,6 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
         .await
         .expect("pg startup len");
     s.write_all(&payload).await.expect("pg startup payload");
-
     loop {
         let tag = s.read_u8().await.expect("pg startup tag");
         let body_len = (s.read_i32().await.expect("pg startup len") as usize).saturating_sub(4);
@@ -216,7 +214,6 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
             break;
         }
     }
-
     let sql = format!("{sql}\0");
     let qmsg_len = (sql.len() + 4) as u32;
     s.write_all(&[b'Q']).await.expect("pg Q tag");
@@ -224,7 +221,6 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
         .await
         .expect("pg Q len");
     s.write_all(sql.as_bytes()).await.expect("pg Q sql");
-
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut error: Option<String> = None;
@@ -284,7 +280,6 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
             _ => {}
         }
     }
-
     let _ = s.write_all(&[b'X', 0, 0, 0, 4]).await;
 
     if let Some(error) = error {
@@ -499,14 +494,11 @@ async fn cross_transport_select_results_are_equivalent() {
             "INSERT INTO {TABLE} (id, label) VALUES (3, 'gamma')"
         ))
         .expect("insert 3");
-
     let embedded = drive_embedded(&runtime);
-
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
     let http = drive_http(http_addr);
-
     let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
     let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_opts = GrpcServerOptions {
@@ -522,7 +514,6 @@ async fn cross_transport_select_results_are_equivalent() {
             .expect("gRPC server");
     });
     let grpc = drive_grpc(grpc_port).await;
-
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("redwire bind");
@@ -534,7 +525,6 @@ async fn cross_transport_select_results_are_equivalent() {
         }
     });
     let redwire = drive_redwire(wire_addr).await;
-
     let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind PG wire");
@@ -552,7 +542,6 @@ async fn cross_transport_select_results_are_equivalent() {
         }
     });
     let pgwire = drive_pgwire(pg_addr).await;
-
     let all: &[(&str, &NormResult)] = &[
         ("embedded", &embedded),
         ("http", &http),
@@ -581,7 +570,6 @@ async fn cross_transport_select_results_are_equivalent() {
             );
         }
     }
-
     assert_eq!(base_cols, &["id".to_string(), "label".to_string()]);
     assert_eq!(base_rows.len(), 3, "expected 3 rows from all transports");
     assert_eq!(
@@ -605,11 +593,9 @@ async fn cross_transport_select_results_are_equivalent() {
 async fn cross_transport_document_crud_results_are_equivalent() {
     let runtime =
         Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
-
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
-
     let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
     let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_opts = GrpcServerOptions {
@@ -625,7 +611,6 @@ async fn cross_transport_document_crud_results_are_equivalent() {
             .expect("gRPC server");
     });
     await_tcp(grpc_port).await;
-
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("redwire bind");
@@ -637,7 +622,6 @@ async fn cross_transport_document_crud_results_are_equivalent() {
         }
     });
     await_tcp(wire_addr.port()).await;
-
     let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind PG wire");
@@ -687,7 +671,6 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
-
     let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
     let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
     let grpc_opts = GrpcServerOptions {
@@ -703,7 +686,6 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
             .expect("gRPC server");
     });
     await_tcp(grpc_port).await;
-
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("redwire bind");
@@ -715,7 +697,6 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
         }
     });
     await_tcp(wire_addr.port()).await;
-
     let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind PG wire");
@@ -795,7 +776,6 @@ async fn cross_transport_bigint_results_are_equivalent() {
             "BIGINT cross-transport result diverged for {name}: embedded={embedded:?}, {name}={actual:?}"
         );
     }
-
     runtime
         .execute_query("CREATE TABLE xport_document (id INT, doc JSON)")
         .expect("create document table");

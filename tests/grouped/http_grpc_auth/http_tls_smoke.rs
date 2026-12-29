@@ -57,7 +57,6 @@ fn spawn_https_server(
     thread::spawn(move || {
         let _ = server.serve_tls_on(listener, cfg_arc);
     });
-
     thread::sleep(Duration::from_millis(100));
     (dir, format!("{}", addr), der)
 }
@@ -103,7 +102,6 @@ fn rustls_client_get(
 fn https_handshake_and_health_probe() {
     let (_db, rt) = support::persistent_runtime("http-tls-health");
     let (_dir, addr, server_cert_der) = spawn_https_server(rt, vec![]);
-
     let resp = rustls_client_get(&addr, &server_cert_der, "/health/live", None);
     assert!(
         resp.starts_with("HTTP/1.1 200"),
@@ -117,7 +115,6 @@ fn https_handshake_and_health_probe() {
 fn https_admin_token_over_tls() {
     let (_db, rt) = support::persistent_runtime("http-tls-admin");
     let (_dir, addr, server_cert_der) = spawn_https_server(rt, vec![]);
-
     let token = "test-admin-token-abcdef0123456789";
     unsafe {
         std::env::set_var("RED_ADMIN_TOKEN", token);

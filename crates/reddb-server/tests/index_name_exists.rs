@@ -59,7 +59,6 @@ fn an_index_name_can_be_used_once_in_a_table() {
         drop(runtime);
         let runtime = RedDBRuntime::with_options(options()).expect("restart");
         check(&runtime);
-
         run(&runtime, "CREATE TABLE others (email TEXT)");
         run(&runtime, "CREATE INDEX one ON others (email)");
         refused(

@@ -367,7 +367,6 @@ impl RedDBServer {
             "truncated_due_to_limit".to_string(),
             JsonValue::Bool(report.truncated_due_to_limit),
         );
-
         let mut details = Map::new();
         details.insert(
             "entries_evicted".to_string(),
@@ -448,7 +447,6 @@ impl RedDBServer {
             "elapsed_micros".to_string(),
             JsonValue::Number(report.elapsed_micros as f64),
         );
-
         let mut details = Map::new();
         details.insert(
             "namespace".to_string(),
@@ -517,19 +515,16 @@ impl RedDBServer {
             }
         }
         let ttl_ms = parsed.get("ttl_ms").and_then(|v| v.as_u64());
-
         if let Some(err) = reject_smuggling_bytes("namespace", &namespace) {
             return err;
         }
         if let Some(err) = reject_smuggling_bytes("key", &key) {
             return err;
         }
-
         let bytes = match b64_decode(&new_value_b64) {
             Ok(b) => b,
             Err(e) => return json_error(400, format!("invalid base64 in `new_value_b64`: {e}")),
         };
-
         let policy = if let Some(ttl) = ttl_ms {
             BlobCachePolicy::default().version(new_version).ttl_ms(ttl)
         } else {
@@ -545,7 +540,6 @@ impl RedDBServer {
                     "current_version".to_string(),
                     JsonValue::Number(new_version as f64),
                 );
-
                 let mut details = Map::new();
                 details.insert(
                     "namespace".to_string(),
@@ -710,7 +704,6 @@ impl RedDBServer {
         };
 
         let previous = self.runtime.write_gate().set_read_only(enabled);
-
         if let Some(data_path) = self.runtime.db().path() {
             let state_path = runtime_state_path(data_path);
             if let Err(err) = persist_runtime_readonly(&state_path, enabled) {
@@ -906,7 +899,6 @@ impl RedDBServer {
                 );
             }
         }
-
         let mut replica_halted_reason: Option<String> = None;
         if self.runtime.is_replica() {
             let store = self.runtime.db().store();
@@ -965,7 +957,6 @@ impl RedDBServer {
                 replica_halted_reason = Some(format!("replica_{state}"));
             }
         }
-
         let mut cluster_unready_reason: Option<&'static str> = None;
         if let Some(coord) = self.runtime.cluster_coordinator() {
             let snap = coord.readiness_snapshot();
@@ -1215,13 +1206,11 @@ mod tests {
         let resp = server.handle_capabilities();
         assert_eq!(resp.status, 200);
         let body = parse_body(&resp);
-
         assert!(body
             .get("discovery_version")
             .and_then(JsonValue::as_u64)
             .is_some());
         assert!(body.get("version").and_then(JsonValue::as_str).is_some());
-
         let repl = body.get("replication").expect("replication");
         assert_eq!(
             repl.get("role").and_then(JsonValue::as_str),
@@ -1231,7 +1220,6 @@ mod tests {
             .get("commit_policy")
             .and_then(JsonValue::as_str)
             .is_some());
-
         let simd = body
             .get("vector")
             .and_then(|v| v.get("simd"))
@@ -1241,7 +1229,6 @@ mod tests {
             Some("supported")
         );
         assert!(simd.get("level").and_then(JsonValue::as_str).is_some());
-
         let auth = body.get("auth").expect("auth");
         assert_eq!(
             auth.get("enabled").and_then(JsonValue::as_bool),
@@ -1251,7 +1238,6 @@ mod tests {
             cap_state(auth.get("methods").expect("methods"), "bearer"),
             "disabled"
         );
-
         for section in [
             "build",
             "vector",
@@ -1263,7 +1249,6 @@ mod tests {
         ] {
             assert!(body.get(section).is_some(), "missing section `{section}`");
         }
-
         let providers = body
             .get("ai")
             .and_then(|a| a.get("providers"))
@@ -1718,7 +1703,6 @@ mod tests {
     #[test]
     fn cas_concurrent_race_exactly_one_commits() {
         use std::sync::{Arc, Mutex};
-
         let server = Arc::new(Mutex::new(test_server()));
         let committed = Arc::new(Mutex::new(0u32));
         let conflicted = Arc::new(Mutex::new(0u32));
@@ -1766,7 +1750,6 @@ mod tests {
         }
 
         let server = test_server();
-
         let req = crate::server::transport::HttpRequest {
             method: "POST".to_string(),
             path: "/admin/blob_cache/sweep".to_string(),
@@ -1776,7 +1759,6 @@ mod tests {
         };
         let resp = server.route(req);
         assert_eq!(resp.status, 401, "sweep without admin token must be 401");
-
         let req = crate::server::transport::HttpRequest {
             method: "POST".to_string(),
             path: "/admin/blob_cache/flush_namespace".to_string(),
@@ -1786,7 +1768,6 @@ mod tests {
         };
         let resp = server.route(req);
         assert_eq!(resp.status, 401, "flush without admin token must be 401");
-
         let mut headers = std::collections::BTreeMap::new();
         headers.insert(
             "authorization".to_string(),
@@ -1801,7 +1782,6 @@ mod tests {
         };
         let resp = server.route(req);
         assert_eq!(resp.status, 200, "flush with admin token must be 200");
-
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("RED_ADMIN_TOKEN", v),
@@ -1821,7 +1801,6 @@ mod tests {
             });
         let server = crate::server::RedDBServer::new(runtime.clone());
         let store = runtime.db().store();
-
         store
             .publish_replica_control(
                 None,
@@ -1845,7 +1824,6 @@ mod tests {
             body["replication"]["consistent_reads_ready"],
             JsonValue::Bool(false)
         );
-
         store
             .publish_replica_control(
                 None,
@@ -1864,7 +1842,6 @@ mod tests {
             body["replication"]["consistent_reads_ready"],
             JsonValue::Bool(true)
         );
-
         store
             .publish_replica_control(
                 None,
@@ -1890,7 +1867,6 @@ mod tests {
             JsonValue::Bool(false)
         );
         assert_eq!(server.handle_health_startup().status, 200);
-
         store
             .publish_replica_control(
                 None,

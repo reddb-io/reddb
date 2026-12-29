@@ -465,7 +465,6 @@ fn a_fast_update_that_is_not_stored_ends() {
             runtime.try_reclaim_history_tick();
         }
         assert_eq!(manager.count(), 2, "old versions are left");
-
         let by_index = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&by_index);
         runtime
@@ -1813,7 +1812,6 @@ fn concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable() {
         issued_fsyncs > 0 && issued_fsyncs < total_rows as u64,
         "expected paged WAL group commit to coalesce fsyncs under 8 concurrent PK writers (issued {issued_fsyncs} fsyncs for {total_rows} commits)"
     );
-
     let dup_barrier = Arc::new(Barrier::new(4));
     let mut dup_ok = 0usize;
     let mut dup_err = 0usize;
@@ -1840,7 +1838,6 @@ fn concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable() {
     }
     assert_eq!(dup_ok, 1, "exactly one duplicate PK insert may succeed");
     assert_eq!(dup_err, 3, "all competing duplicate PK inserts must fail");
-
     drop(runtime);
     let reopened = RedDBRuntime::with_options(options).expect("reopen from WAL");
     let count = reopened

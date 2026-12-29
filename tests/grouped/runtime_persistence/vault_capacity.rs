@@ -79,7 +79,6 @@ fn assert_states_eq(a: &VaultState, b: &VaultState) {
         assert_eq!(l.created_at, r.created_at);
         assert_eq!(l.updated_at, r.updated_at);
     }
-
     let key_for = |id: &UserId, k: &ApiKey| {
         let tenant = id.tenant.clone().unwrap_or_default();
         format!("{}:{}:{}", tenant, id.username, k.key)
@@ -120,7 +119,6 @@ fn vault_round_trip_5000_users() {
         pages_before,
         pages_after_save
     );
-
     drop(vault);
     drop(pager);
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
@@ -144,11 +142,9 @@ fn vault_grows_and_shrinks_monotonically() {
     let (_dir, db_path) = scratch_path("growshrink");
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
-
     let small = synth_state(10);
     vault.save(&pager, &small).unwrap();
     let pc_small = pager.page_count().unwrap();
-
     let big = synth_state(2_000);
     vault.save(&pager, &big).unwrap();
     let pc_big = pager.page_count().unwrap();
@@ -159,12 +155,10 @@ fn vault_grows_and_shrinks_monotonically() {
 
     let loaded_big = vault.load(&pager).unwrap().expect("must load big state");
     assert_states_eq(&big, &loaded_big);
-
     vault.save(&pager, &small).unwrap();
     let pc_small_again = pager.page_count().unwrap();
     let loaded_small = vault.load(&pager).unwrap().expect("must load shrunk state");
     assert_states_eq(&small, &loaded_small);
-
     vault.save(&pager, &big).unwrap();
     let pc_big_again = pager.page_count().unwrap();
     assert!(

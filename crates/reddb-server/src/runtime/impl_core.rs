@@ -252,7 +252,6 @@ pub(super) fn intent_lock_modes_for(
         | QueryExpr::ApproxRankOf(_)
         | QueryExpr::RankRange(_)
         | QueryExpr::QueueSelect(_) => Some((IntentShared, IntentShared)),
-
         QueryExpr::Insert(_)
         | QueryExpr::Update(_)
         | QueryExpr::Delete(_)
@@ -262,7 +261,6 @@ pub(super) fn intent_lock_modes_for(
         QueryExpr::QueueCommand(_) => Some((IntentShared, IntentShared)),
 
         QueryExpr::CreateIndex(q) if q.concurrently => Some((IntentExclusive, IntentExclusive)),
-
         QueryExpr::CreateTable(_)
         | QueryExpr::CreateCollection(_)
         | QueryExpr::CreateVector(_)
@@ -299,7 +297,6 @@ pub(super) fn intent_lock_modes_for(
         | QueryExpr::DropServer(_)
         | QueryExpr::CreateForeignTable(_)
         | QueryExpr::DropForeignTable(_) => Some((IntentExclusive, Exclusive)),
-
         _ => None,
     }
 }
@@ -490,11 +487,9 @@ impl RedDBRuntime {
             .record_lazy(kind, elapsed.as_millis() as u64, || {
                 (redact_sql_for_slow_log(query), self.ai_scope())
             });
-
         self.inner
             .query_latency_telemetry
             .observe(kind, elapsed.as_secs_f64());
-
         if result.is_err() {
             self.inner.node_load_telemetry.record_query_failure();
         }
@@ -567,7 +562,6 @@ impl RedDBRuntime {
         query: &str,
     ) -> RedDBResult<(QueryExpr, reddb_rql::parser::VectorBindings)> {
         use crate::storage::query::planner::{CachedPlan, QueryPlan};
-
         let first_word = reddb_rql::modes::detect::split_command_word(query).0;
         let is_keyed_dsl =
             first_word.eq_ignore_ascii_case("KV") || first_word.eq_ignore_ascii_case("VAULT");
@@ -578,7 +572,6 @@ impl RedDBRuntime {
         if is_keyed_dsl || is_large_mutation {
             return parse_for_binding(query);
         }
-
         let key = format!("\0parameters\0{query}");
         if let Some(parsed) = self
             .inner
@@ -765,7 +758,6 @@ impl RedDBRuntime {
                 }));
             }
             let remaining = deadline.saturating_duration_since(now);
-
             let registration = registry.register(bookmark.commit_lsn());
             if self.is_rebootstrapping() {
                 return Err(RedDBError::InvalidOperation(
@@ -810,15 +802,12 @@ impl RedDBRuntime {
             Ok(None) => {}
             Err(msg) => return Err(RedDBError::Query(msg)),
         }
-
         if let Some(inner) = strip_explain_analyze_prefix(query) {
             return self.explain_analyze_as_rows(query, inner).map(Some);
         }
-
         if let Some(inner) = strip_explain_prefix(query) {
             return self.explain_as_rows(query, inner).map(Some);
         }
-
         if let Some(value) = parse_set_local_tenant(query)? {
             self.check_scope_tenant_privilege(value.as_deref())?;
             let conn_id = current_connection_id();
@@ -862,13 +851,11 @@ impl RedDBRuntime {
                 .execute_create_analytics_source(query, create_source)
                 .map(Some);
         }
-
         if let Some(path) = super::metric_descriptor_catalog::parse_read_metric_statement(query) {
             return Err(super::metric_descriptor_catalog::read_output_unsupported(
                 &path,
             ));
         }
-
         if let Some(parsed) = super::ranking_descriptor_catalog::parse_create_ranking(query) {
             self.check_transaction_write()?;
             return self.execute_create_ranking(query, parsed?).map(Some);
@@ -909,7 +896,6 @@ impl RedDBRuntime {
                 return result;
             }
         }
-
         let transaction = super::transaction_text::plain_transaction_command(query);
         let mut rewritten_query = None;
         if transaction.is_none() {
@@ -928,13 +914,10 @@ impl RedDBRuntime {
             super::statement_frame::StatementIdentity::Text(execution_query),
         )?;
         let _frame_guards = frame.install(self);
-
         let _log_span = crate::telemetry::span::query_span().entered();
-
         if let Some(rewritten) = frame.prepare_cte(execution_query)? {
             return self.execute_query_expr(rewritten);
         }
-
         if transaction.is_none()
             && !self.inner.query_audit.has_rules()
             && (rewritten_query.is_some()
@@ -947,7 +930,6 @@ impl RedDBRuntime {
                 return result;
             }
         }
-
         if !self.inner.query_audit.has_rules() {
             if let Some(result) = frame.read_result_cache(self) {
                 return Ok(result);
@@ -1103,7 +1085,6 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 }
-
                 if let Some(view_result) = self.try_resolve_analytics_view(
                     &table,
                     &frame as &dyn super::statement_frame::ReadFrame,
@@ -1134,7 +1115,6 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 }
-
                 if self.inner.foreign_tables.is_foreign_table(&table.table) {
                     let records = self
                         .inner
@@ -1154,7 +1134,6 @@ impl RedDBRuntime {
                         notice: None,
                     });
                 }
-
                 let Some(table_with_rls) = self.authorize_relational_table_select(
                     table,
                     &frame as &dyn super::statement_frame::ReadFrame,
@@ -1774,7 +1753,6 @@ impl RedDBRuntime {
             QueryExpr::TransactionControl(ref ctl) => {
                 use crate::storage::transaction::IsolationLevel;
                 use reddb_rql::ast::TxnControl;
-
                 let conn_id = current_connection_id();
 
                 let (kind, msg) = match ctl {
@@ -2215,7 +2193,6 @@ impl RedDBRuntime {
                         "create_view",
                     ));
                 };
-
                 if q.materialized {
                     use crate::storage::cache::result::{MaterializedViewDef, RefreshPolicy};
                     let refresh = match q.refresh_every_ms {
@@ -2230,7 +2207,6 @@ impl RedDBRuntime {
                         retention_duration_ms: q.retention_duration_ms,
                     };
                     self.inner.materialized_views.write().register(def);
-
                     self.ensure_materialized_view_backing(&q.name)?;
                     self.definition_changed(&q.name);
                 }
@@ -2348,7 +2324,6 @@ impl RedDBRuntime {
                                 )));
                             }
                         };
-
                         if self.primary_replication().is_some() {
                             let lsn = self.inner.cdc.emit(
                                 crate::replication::cdc::ChangeOperation::Refresh,
@@ -2775,7 +2750,6 @@ impl RedDBRuntime {
                 result,
             );
         }
-
         if let Ok(ref result) = query_result {
             frame.write_result_cache_for_query(
                 self,
@@ -3016,7 +2990,6 @@ impl RedDBRuntime {
                 ) {
                     return QueryExpr::Table(tq);
                 }
-
                 match self.view_body(views, &tq.table) {
                     Some(body) => super::view_select::select_from_view(tq, body, &|nested| {
                         self.names_from_around(nested)
@@ -3988,7 +3961,6 @@ impl RedDBRuntime {
                 args.len()
             )));
         }
-
         let (nodes, edges) = self.materialize_whole_graph_abstract()?;
         self.dispatch_graph_algorithm(name, nodes, edges, named_args)
     }
@@ -4058,7 +4030,6 @@ impl RedDBRuntime {
         ];
 
         let mut records: Vec<crate::storage::query::unified::UnifiedRecord> = Vec::new();
-
         for name in &explain.cte_materializations {
             use std::sync::Arc;
             let mut rec = crate::storage::query::unified::UnifiedRecord::default();
@@ -5345,7 +5316,6 @@ mod security_gate_tests {
         );
         let columns = "INSERT INTO accounts (id, password) VALUES (1, $1)";
         assert_eq!(redact_sql_for_slow_log(columns), columns);
-
         let huge = format!(
             "INSERT INTO bench_kv KV (key, value) VALUES ('k', '{}é{}')",
             "a".repeat(2000),
@@ -5358,7 +5328,6 @@ mod security_gate_tests {
             truncated.len()
         );
         assert!(truncated.ends_with(&format!("... [truncated, {} bytes]", huge.len())));
-
         let huge_secret = format!(
             "VAULT PUT secrets.k = '{}'",
             "x".repeat(SLOW_LOG_SQL_MAX_BYTES * 2)
@@ -5378,12 +5347,10 @@ mod security_gate_tests {
         runtime
             .execute_query("CREATE TABLE tbl_param_bypass (id INTEGER PRIMARY KEY, body TEXT)")
             .expect("create table");
-
         runtime
             .parameterized_query_ast("KV PUT kv_param_bypass.k1 = 'v1'")
             .expect("kv put ast");
         assert_eq!(runtime.inner.query_cache.read().stats().size, 0);
-
         let padding = "x".repeat(2100);
         let large_insert =
             format!("INSERT INTO tbl_param_bypass (id, body) VALUES ($1, '{padding}')");
@@ -5391,7 +5358,6 @@ mod security_gate_tests {
             .execute_query_with_params(&large_insert, &[Value::Integer(1)])
             .expect("large parameterized insert");
         assert_eq!(runtime.inner.query_cache.read().stats().size, 0);
-
         runtime
             .parameterized_query_ast("SELECT body FROM tbl_param_bypass WHERE id = $1")
             .expect("small parameterized select ast");

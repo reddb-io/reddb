@@ -38,14 +38,12 @@ pub(crate) fn apply(
         .order_col
         .clone()
         .or_else(|| contract.and_then(super::retention_filter::resolve_timestamp_column));
-
     if !records.is_empty() && records.iter().all(|r| r.get(&actor_col).is_none()) {
         return Err(RedDBError::Query(format!(
             "MissingSessionKey: column {actor_col:?} not present on any row produced by the \
              query — check the projection includes the SESSIONIZE BY column"
         )));
     }
-
     records.sort_by(|a, b| {
         let ka = a.get(&actor_col).map(value_actor_key).unwrap_or_default();
         let kb = b.get(&actor_col).map(value_actor_key).unwrap_or_default();
@@ -63,7 +61,6 @@ pub(crate) fn apply(
             ta.cmp(&tb)
         })
     });
-
     let mut last_actor: Option<String> = None;
     let mut last_ts: Option<i64> = None;
     let mut session_start_ts: i64 = 0;

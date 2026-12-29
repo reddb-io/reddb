@@ -55,7 +55,6 @@ impl CycleDetector {
                     limit_reached: true,
                 };
             }
-
             let mut stack: Vec<(String, Vec<String>)> = vec![(start.clone(), vec![start.clone()])];
             let mut visited_in_path: HashSet<String> = HashSet::new();
             visited_in_path.insert(start.clone());
@@ -69,7 +68,6 @@ impl CycleDetector {
                     if neighbor == *start && path.len() > 1 {
                         let mut cycle_nodes = path.clone();
                         cycle_nodes.push(start.clone());
-
                         if !Self::is_duplicate_cycle(&cycles, &cycle_nodes) {
                             cycles.push(Cycle {
                                 length: cycle_nodes.len() - 1,
@@ -107,7 +105,6 @@ impl CycleDetector {
         if new_cycle.len() < 2 {
             return true;
         }
-
         let cycle_core: Vec<&str> = new_cycle[..new_cycle.len() - 1]
             .iter()
             .map(|s| s.as_str())
@@ -122,7 +119,6 @@ impl CycleDetector {
                 .iter()
                 .map(|s| s.as_str())
                 .collect();
-
             if Self::is_rotation(&existing_core, &cycle_core) {
                 return true;
             }
@@ -135,7 +131,6 @@ impl CycleDetector {
         if a.len() != b.len() {
             return false;
         }
-
         let n = a.len();
         for i in 0..n {
             let mut matches = true;

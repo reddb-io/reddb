@@ -509,7 +509,6 @@ mod tests {
         .with_stream(5);
         round_trip(open_in.clone());
         assert_eq!(encode_frame(&open_in)[4], 0x29);
-
         let chunk_in = Frame::new(
             MessageKind::StreamChunk,
             20,
@@ -518,7 +517,6 @@ mod tests {
         .with_stream(5);
         round_trip(chunk_in.clone());
         assert_eq!(encode_frame(&chunk_in)[4], 0x2B);
-
         let chunk_terminal = Frame::new(
             MessageKind::StreamChunk,
             20,
@@ -527,7 +525,6 @@ mod tests {
         .with_stream(5);
         round_trip(chunk_terminal.clone());
         assert_eq!(encode_frame(&chunk_terminal)[4], 0x2B);
-
         let end = Frame::new(
             MessageKind::StreamEnd,
             20,
@@ -536,7 +533,6 @@ mod tests {
         .with_stream(5);
         round_trip(end.clone());
         assert_eq!(encode_frame(&end)[4], 0x25);
-
         let serr = Frame::new(
             MessageKind::StreamError,
             20,

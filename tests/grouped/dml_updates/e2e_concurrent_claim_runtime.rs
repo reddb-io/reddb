@@ -115,7 +115,6 @@ fn partial_claim_rollback_releases_locks_for_reclaim() {
     let first_ids = ids(&first);
     assert_eq!(first_ids, vec![1, 2]);
     exec(&rt, "ROLLBACK");
-
     let second = exec(
         &rt,
         "UPDATE partial_rollback SET status = 'claimed' WHERE status = 'ready' \
@@ -181,7 +180,6 @@ fn exact_claim_misses_and_writes_nothing_when_short() {
 fn exact_claim_in_explicit_transaction_commit_then_rollback() {
     let rt = runtime();
     seed_ready_pool(&rt, "exact_txn", 4);
-
     set_current_connection_id(160_802);
     exec(&rt, "BEGIN");
     let committed = exec(
@@ -196,7 +194,6 @@ fn exact_claim_in_explicit_transaction_commit_then_rollback() {
         vec![1, 2],
         "COMMIT publishes the claimed state"
     );
-
     exec(&rt, "BEGIN");
     let rolled = exec(
         &rt,
@@ -227,7 +224,6 @@ fn exact_claim_in_explicit_transaction_commit_then_rollback() {
 fn two_connections_claim_disjoint_sets_from_one_pool() {
     let rt = runtime();
     seed_ready_pool(&rt, "claim_pool", 4);
-
     set_current_connection_id(9001);
     exec(&rt, "BEGIN");
     let a = exec(
@@ -238,7 +234,6 @@ fn two_connections_claim_disjoint_sets_from_one_pool() {
     assert_eq!(a.affected_rows, 2);
     let a_ids = ids(&a);
     assert_eq!(a_ids, vec![1, 2]);
-
     set_current_connection_id(9002);
     exec(&rt, "BEGIN");
     let b = exec(
@@ -262,7 +257,6 @@ fn two_connections_claim_disjoint_sets_from_one_pool() {
     union.sort_unstable();
     union.dedup();
     assert_eq!(union, vec![1, 2, 3, 4], "no record was claimed twice");
-
     exec(&rt, "COMMIT");
     set_current_connection_id(9001);
     exec(&rt, "COMMIT");
@@ -297,7 +291,6 @@ fn claim_obeys_both_read_and_update_policy() {
         "CREATE POLICY rls_update ON claim_rls FOR UPDATE USING (status IN ('ready', 'claimed'))",
     );
     exec(&rt, "ALTER TABLE claim_rls ENABLE ROW LEVEL SECURITY");
-
     set_current_tenant("acme".to_string());
     let claimed = exec(
         &rt,
@@ -312,7 +305,6 @@ fn claim_obeys_both_read_and_update_policy() {
         "only rows admitted by both the read and the update policy are claimed"
     );
     assert_eq!(claimed.affected_rows, 2);
-
     set_current_tenant("globex".to_string());
     assert_eq!(
         ids_with_status(&rt, "claim_rls", "ready"),
@@ -350,7 +342,6 @@ fn cross_tenant_claim_is_denied() {
         "CREATE POLICY tenant_update ON claim_tenants FOR UPDATE USING (tenant_id = CURRENT_TENANT())",
     );
     exec(&rt, "ALTER TABLE claim_tenants ENABLE ROW LEVEL SECURITY");
-
     set_current_tenant("acme".to_string());
     let cross = exec(
         &rt,
@@ -363,7 +354,6 @@ fn cross_tenant_claim_is_denied() {
         "a cross-tenant claim selects nothing"
     );
     assert!(cross.result.records.is_empty());
-
     set_current_tenant("globex".to_string());
     let owned = exec(
         &rt,

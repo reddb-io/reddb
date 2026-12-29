@@ -376,7 +376,6 @@ mod tests {
 
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
         assert_eq!(decoded, original);
     }
 
@@ -418,7 +417,6 @@ mod tests {
 
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
         assert_eq!(decoded, original);
     }
 
@@ -429,7 +427,6 @@ mod tests {
 
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
         assert_eq!(decoded, original);
     }
 
@@ -440,7 +437,6 @@ mod tests {
 
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
         assert_eq!(decoded, original);
     }
 
@@ -455,7 +451,6 @@ mod tests {
 
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
         assert_eq!(decoded, original);
     }
 
@@ -469,7 +464,6 @@ mod tests {
 
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
         assert_eq!(decoded, original);
     }
 
@@ -484,7 +478,6 @@ mod tests {
 
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
         assert_eq!(decoded, original);
     }
 
@@ -500,7 +493,6 @@ mod tests {
 
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
-
         assert_eq!(decoded, original);
     }
 
@@ -576,7 +568,6 @@ mod tests {
     fn test_read_checksum_mismatch() {
         let record = WalRecord::Begin { tx_id: 42 };
         let mut encoded = record.encode();
-
         let len = encoded.len();
         encoded[len - 1] ^= 0xFF;
 
@@ -593,7 +584,6 @@ mod tests {
             data: vec![1, 2, 3, 4],
         };
         let mut encoded = record.encode();
-
         encoded[15] ^= 0xFF;
 
         let mut cursor = Cursor::new(encoded);
@@ -618,18 +608,15 @@ mod tests {
             WalRecord::Commit { tx_id: 1 },
             WalRecord::Checkpoint { lsn: 100 },
         ];
-
         let mut buf = Vec::new();
         for r in &records {
             buf.extend_from_slice(&r.encode());
         }
-
         let mut cursor = Cursor::new(buf);
         for expected in &records {
             let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
             assert_eq!(&decoded, expected);
         }
-
         assert!(WalRecord::read(&mut cursor).unwrap().is_none());
     }
 
@@ -691,14 +678,12 @@ mod tests {
         for r in &records {
             expected.extend_from_slice(&r.encode());
         }
-
         let mut scratch = Vec::new();
         for r in &records {
             r.encode_into(&mut scratch);
         }
 
         assert_eq!(scratch, expected);
-
         let mut cursor = Cursor::new(scratch);
         for expected in &records {
             let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
@@ -769,7 +754,6 @@ mod tests {
             let mut owned_bytes = Vec::new();
             encode_main_wal_record_frame_into(&record.to_file_frame(), 17, &mut owned_bytes)
                 .expect("owning encode");
-
             let mut borrowed_bytes = Vec::new();
             record.encode_with_term_into(&mut borrowed_bytes, 17);
 
@@ -777,7 +761,6 @@ mod tests {
                 borrowed_bytes, owned_bytes,
                 "borrowed encode diverged from the owning baseline for {record:?}"
             );
-
             let authority = WalRecordAuthority {
                 term: 17,
                 ownership_epoch: Some(5),
@@ -797,7 +780,6 @@ mod tests {
                 borrowed_auth, owned_auth,
                 "borrowed authority encode diverged from the owning baseline for {record:?}"
             );
-
             let mut cursor = Cursor::new(borrowed_bytes);
             let (term, decoded) = WalRecord::read_with_term(&mut cursor).unwrap().unwrap();
             assert_eq!(term, 17);
@@ -812,7 +794,6 @@ mod tests {
 
         let mut scratch = prefix.clone();
         record.encode_with_term_into(&mut scratch, 9);
-
         assert_eq!(&scratch[..prefix.len()], &prefix[..]);
         assert_eq!(&scratch[prefix.len()..], &record.encode_with_term(9)[..]);
     }

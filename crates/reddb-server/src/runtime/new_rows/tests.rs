@@ -116,7 +116,6 @@ fn a_statement_whose_write_fails_leaves_nothing() {
         assert!(!fail.load(Ordering::Acquire));
         drop(store);
         nothing(&runtime, "after the error");
-
         run(&runtime, statement);
         let rows = run(&runtime, "SELECT id FROM t");
         assert_eq!(rows, statement.matches("), (").count() + 1, "{statement}");

@@ -10,7 +10,6 @@ fn grant_creates_synthetic_iam_policy() {
     store.create_user("alice", "p", Role::Read).unwrap();
     let admin = UserId::platform("admin");
     let alice = UserId::platform("alice");
-
     store
         .grant(
             &admin,
@@ -25,7 +24,6 @@ fn grant_creates_synthetic_iam_policy() {
 
     let effective = store.effective_grants(&alice);
     assert_eq!(effective.len(), 1);
-
     let synthetic = Policy {
         id: "_grant_test_001".into(),
         version: 1,
@@ -50,7 +48,6 @@ fn grant_creates_synthetic_iam_policy() {
             "_grant_test_001",
         )
         .unwrap();
-
     let pols = store.effective_policies(&alice);
     assert!(pols.iter().any(|p| p.id == "_grant_test_001"));
     let listed: Vec<String> = store

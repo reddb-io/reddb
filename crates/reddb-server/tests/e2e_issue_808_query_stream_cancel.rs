@@ -190,7 +190,6 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
     let h = start_server();
     seed_users(h.addr);
     let token = open_cursor(h.addr);
-
     let (status, body) = post_cancel(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -201,7 +200,6 @@ fn explicit_cancel_tombstones_and_resume_is_refused_409() {
         body.contains("\"status\":\"cancelled\""),
         "cancel envelope: {body}"
     );
-
     let (status, body) = request_collect(
         h.addr,
         "POST",
@@ -234,7 +232,6 @@ fn cancel_from_a_different_tenant_is_masked_and_owner_unaffected() {
     let h = start_server();
     seed_users(h.addr);
     let token = open_cursor(h.addr);
-
     let (status, body) = post_cancel(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -245,7 +242,6 @@ fn cancel_from_a_different_tenant_is_masked_and_owner_unaffected() {
         body.contains("cursor_not_found"),
         "no existence leak: {body}"
     );
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),

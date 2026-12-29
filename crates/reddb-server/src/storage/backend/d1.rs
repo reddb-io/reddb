@@ -154,7 +154,6 @@ impl D1Backend {
         };
 
         let after_results = &response[results_start + results_key.len()..];
-
         let arr_start = match after_results.find('[') {
             Some(pos) => pos,
             None => {
@@ -165,11 +164,9 @@ impl D1Backend {
         };
 
         let arr_content = &after_results[arr_start + 1..].trim_start();
-
         if arr_content.starts_with(']') {
             return Ok(None);
         }
-
         let field_key = format!("\"{}\"", field);
         let field_start = match arr_content.find(&field_key) {
             Some(pos) => pos,
@@ -177,14 +174,12 @@ impl D1Backend {
         };
 
         let after_field = &arr_content[field_start + field_key.len()..];
-
         let after_colon = match after_field.find(':') {
             Some(pos) => &after_field[pos + 1..],
             None => return Ok(None),
         };
 
         let trimmed = after_colon.trim_start();
-
         if trimmed.starts_with('"') {
             let value_start = 1;
             let rest = &trimmed[value_start..];
@@ -296,7 +291,6 @@ impl RemoteBackend for D1Backend {
             .duration_since(UNIX_EPOCH)
             .map_err(|e| BackendError::Internal(format!("clock error: {e}")))?
             .as_secs();
-
         let sql = format!(
             "INSERT OR REPLACE INTO {} (key, data, size, updated_at) VALUES (?1, ?2, ?3, ?4)",
             self.config.table_name

@@ -50,7 +50,6 @@ pub struct TelemetryConfig {
     pub format: LogFormat,
     pub rotation_keep_days: u16,
     pub service_name: &'static str,
-
     pub level_explicit: bool,
     pub format_explicit: bool,
     pub rotation_keep_days_explicit: bool,
@@ -111,7 +110,6 @@ pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
         .buffered_lines_limit(log_buffer_lines)
         .lossy(true)
         .finish(std::io::stderr());
-
     let (file_writer_opt, file_worker) = match cfg.log_dir.as_ref() {
         Some(dir) => {
             if let Err(err) = std::fs::create_dir_all(dir) {
@@ -126,7 +124,6 @@ pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
                     .buffered_lines_limit(log_buffer_lines)
                     .lossy(true)
                     .finish(file_appender);
-
                 if cfg.rotation_keep_days > 0 {
                     janitor::spawn(dir.clone(), cfg.file_prefix.clone(), cfg.rotation_keep_days);
                 }
@@ -135,7 +132,6 @@ pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
         }
         None => (None, None),
     };
-
     let result = match cfg.format {
         LogFormat::Pretty => {
             let stderr_layer = fmt::layer()
@@ -181,7 +177,6 @@ pub fn init(cfg: TelemetryConfig) -> Option<TelemetryGuard> {
     if result.is_err() {
         return None;
     }
-
     tracing::info!(
         service = cfg.service_name,
         log_dir = cfg.log_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<none>".into()),

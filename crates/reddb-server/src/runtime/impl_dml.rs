@@ -878,9 +878,7 @@ impl RedDBRuntime {
                     .to_string(),
             ));
         }
-
         self.resolve_crypto_sentinels(effective_rows.iter_mut().flatten())?;
-
         let store = self.inner.db.snapshot().store();
         let _ = store.get_or_create_collection(&query.table);
         let contract = self.db().collection_contract_arc(&query.table);
@@ -907,7 +905,6 @@ impl RedDBRuntime {
                 "ON CONFLICT is not supported for time-series collections".to_string(),
             ));
         }
-
         let topology = self
             .index_store_ref()
             .collection_topology_lock(&query.table);
@@ -984,7 +981,6 @@ impl RedDBRuntime {
                 None
             };
             let _chain_guard = _chain_lock_arc.as_ref().map(|m| m.lock());
-
             if chain_mode && self.is_chain_integrity_broken(&query.table)? {
                 return Err(RedDBError::InvalidOperation(format!(
                     "ChainIntegrityBroken: collection '{}' is locked until \
@@ -992,7 +988,6 @@ impl RedDBRuntime {
                     query.table, query.table
                 )));
             }
-
             let mut chain_tip_full: Option<crate::runtime::blockchain_kind::ChainTipFull> =
                 if chain_mode {
                     let mut cache = self.inner.chain_tip_cache.lock();
@@ -1546,7 +1541,6 @@ impl RedDBRuntime {
                         auto_embed_ids.extend(outputs.iter().map(|output| output.id));
                     }
                 }
-
                 if chain_mode {
                     if let Some(new_tip) = chain_tip_full.as_ref() {
                         self.inner
@@ -1555,7 +1549,6 @@ impl RedDBRuntime {
                             .insert(query.table.clone(), new_tip.clone());
                     }
                 }
-
                 if let Some(spec) = self.inner.db.snapshot().hypertables().get(&query.table) {
                     let time_col = &spec.time_column;
                     if let Some(idx) = query.columns.iter().position(|c| c == time_col) {
@@ -2249,7 +2242,6 @@ impl RedDBRuntime {
                 returning_result = Some(result);
             }
         }
-
         if let Some((provider, model, connection, fields)) = resolved_auto_embed.as_ref() {
             let store = self.inner.db.snapshot().store();
             let is_local_provider = matches!(provider, crate::ai::AiProvider::Local);
@@ -2257,12 +2249,10 @@ impl RedDBRuntime {
                 .as_ref()
                 .map(|connection| (connection.api_key.as_str(), connection.api_base.as_str()))
                 .unwrap_or(("", ""));
-
             let recent: Vec<_> = auto_embed_ids
                 .iter()
                 .filter_map(|id| store.get(&query.table, *id))
                 .collect();
-
             let entity_combos: Vec<(usize, String)> = recent
                 .iter()
                 .enumerate()
@@ -2286,7 +2276,6 @@ impl RedDBRuntime {
             if !entity_combos.is_empty() {
                 let batch_texts: Vec<String> =
                     entity_combos.iter().map(|(_, t)| t.clone()).collect();
-
                 let embeddings = if is_local_provider {
                     let response = crate::runtime::ai::local_embedding::embed_local_with_db(
                         &self.inner.db.snapshot(),
@@ -2310,7 +2299,6 @@ impl RedDBRuntime {
                     })?
                     .map_err(|e| RedDBError::Query(e.to_string()))?
                 };
-
                 for ((_, combined), dense) in entity_combos.iter().zip(embeddings) {
                     if dense.is_empty() {
                         continue;
@@ -2694,7 +2682,6 @@ impl RedDBRuntime {
 
         let (columns, values) = pairwise_columns_values(&fields);
         validate_timeseries_insert_columns(&columns)?;
-
         let event_name_opt = find_column_value_opt_string(&columns, &values, "event_name");
         let payload_opt = find_column_value_opt_string(&columns, &values, "payload");
         if let Some(event_name) = event_name_opt.as_deref() {
@@ -2711,7 +2698,6 @@ impl RedDBRuntime {
                 .map_err(super::analytics_schema_registry::validation_error_to_reddb)?;
             }
         }
-
         let metric = match find_column_value_opt_string(&columns, &values, "metric") {
             Some(m) => m,
             None => event_name_opt.clone().ok_or_else(|| {
@@ -3047,7 +3033,6 @@ impl RedDBRuntime {
                 )));
             }
         }
-
         let rls_gated = crate::runtime::impl_core::rls_is_enabled(self, &query.table);
         let mut post_image_policy = None;
         let augmented_query: UpdateQuery;
@@ -3111,7 +3096,6 @@ impl RedDBRuntime {
             }
         }
         let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
-
         if let Some(items) = effective_query.returning.clone() {
             let mut inner_query = effective_query.clone();
             inner_query.returning = None;
@@ -3402,7 +3386,6 @@ impl RedDBRuntime {
         } else {
             None
         };
-
         let mut _table_rmw_guard: Option<super::OwnedRmwUpdateTableGuard> = None;
         let mut fast_single_pk_ids: Option<Vec<EntityId>> = None;
         if let Some((ref pocket, pk_val)) = single_pk_lookup_spec {
@@ -3573,7 +3556,6 @@ impl RedDBRuntime {
                 Vec::new(),
             ));
         }
-
         let _indexed_mutation = self.begin_row_mutation(&query.table);
         if needs_rmw_lock {
             let result = self.execute_update_inner_tracked_locked(
@@ -3596,7 +3578,6 @@ impl RedDBRuntime {
             );
             return Ok(result);
         }
-
         let topology_guard = topology_lock.read();
         let _row_reservations = if query.target == UpdateTarget::Rows {
             let rows = self.logical_ids(&query.table, &ids_to_update)?;
@@ -4114,7 +4095,6 @@ impl RedDBRuntime {
                     .any(|unique| unique.eq_ignore_ascii_case(column))
             })
         });
-
         let mut changed_columns = row_modified_columns.clone();
         if row_contract_plan
             .as_ref()
@@ -4458,7 +4438,6 @@ impl RedDBRuntime {
                     .to_string(),
             ));
         }
-
         let declared_returning = query.returning.as_ref().filter(|_| {
             self.db()
                 .collection_contract_arc(&query.table)
@@ -4494,7 +4473,6 @@ impl RedDBRuntime {
             }
             self.check_insert_conflict_select_columns(&query.table, columns)?;
         }
-
         if let Some(items) = query
             .returning
             .clone()
@@ -4629,7 +4607,6 @@ impl RedDBRuntime {
         } else {
             None
         };
-
         let scan = super::dml_target_scan::DmlTargetScan::new(
             self,
             &query.table,
@@ -5577,12 +5554,10 @@ mod tests {
         }
         rt.execute_query("CREATE INDEX idx_items_id ON items (id) USING HASH")
             .unwrap();
-
         let updated_one = rt
             .execute_query("UPDATE items SET score = 5 WHERE id = 2")
             .unwrap();
         assert_eq!(updated_one.affected_rows, 1);
-
         let updated_many = rt
             .execute_query("UPDATE items SET score = 7 WHERE score > 25")
             .unwrap();
@@ -5608,7 +5583,6 @@ mod tests {
             })
             .collect();
         assert_eq!(pairs, vec![(0, 0), (1, 10), (2, 5), (3, 7), (4, 7)]);
-
         let updated_all = rt.execute_query("UPDATE items SET score = 1").unwrap();
         assert_eq!(updated_all.affected_rows, 5);
         let after = rt
@@ -5640,10 +5614,8 @@ mod tests {
         }
         rt.execute_query("CREATE INDEX idx_items_id ON items (id) USING HASH")
             .unwrap();
-
         let deleted_one = rt.execute_query("DELETE FROM items WHERE id = 2").unwrap();
         assert_eq!(deleted_one.affected_rows, 1);
-
         let deleted_many = rt
             .execute_query("DELETE FROM items WHERE score > 25")
             .unwrap();
@@ -5662,7 +5634,6 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, vec![0, 1]);
-
         let deleted_rest = rt.execute_query("DELETE FROM items").unwrap();
         assert_eq!(deleted_rest.affected_rows, 2);
         let empty = rt.execute_query("SELECT id FROM items").unwrap();
@@ -5674,12 +5645,10 @@ mod tests {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
         rt.execute_query("CREATE TABLE events (id INT, payload TEXT) APPEND ONLY")
             .unwrap();
-
         let inserted = rt
             .execute_query("INSERT INTO events (id, payload) VALUES (1, 'hello')")
             .unwrap();
         assert_eq!(inserted.affected_rows, 1);
-
         let update_err = rt
             .execute_query("UPDATE events SET payload = 'mut' WHERE id = 1")
             .unwrap_err();
@@ -5688,7 +5657,6 @@ mod tests {
             msg.contains("APPEND ONLY") && msg.contains("UPDATE is rejected"),
             "expected UPDATE rejection message, got: {msg}"
         );
-
         let delete_err = rt
             .execute_query("DELETE FROM events WHERE id = 1")
             .unwrap_err();
@@ -5697,7 +5665,6 @@ mod tests {
             msg.contains("APPEND ONLY") && msg.contains("DELETE is rejected"),
             "expected DELETE rejection message, got: {msg}"
         );
-
         let surviving = rt.execute_query("SELECT id FROM events").unwrap();
         assert_eq!(surviving.result.records.len(), 1);
     }
@@ -5725,7 +5692,6 @@ mod tests {
             "CREATE TABLE users (id INT, email TEXT) WITH EVENTS (INSERT) TO audit_log",
         )
         .unwrap();
-
         let inserted = rt
             .execute_query("INSERT INTO users (id, email) VALUES (7, 'a@example.com')")
             .unwrap();
@@ -5892,17 +5858,14 @@ mod tests {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
         rt.execute_query("CREATE TABLE bench_users (id INT, score INT)")
             .unwrap();
-
         assert!(
             rt.index_store_ref()
                 .find_index_for_column("bench_users", "id")
                 .is_none(),
             "freshly created collection should not have an `id` index"
         );
-
         rt.execute_query("INSERT INTO bench_users (id, score) VALUES (1, 10)")
             .unwrap();
-
         let registered = rt
             .index_store_ref()
             .find_index_for_column("bench_users", "id")
@@ -5914,7 +5877,6 @@ mod tests {
             registered.method,
             super::super::index_store::IndexMethodKind::Hash
         ));
-
         for id in 2..=5 {
             rt.execute_query(&format!(
                 "INSERT INTO bench_users (id, score) VALUES ({id}, {})",
@@ -5932,7 +5894,6 @@ mod tests {
                 "id={id} should match one row"
             );
         }
-
         let deleted = rt
             .execute_query("DELETE FROM bench_users WHERE id = 3")
             .unwrap();
@@ -5947,13 +5908,11 @@ mod tests {
 
         rt.execute_query("INSERT INTO bench_bulk (id, score) VALUES (1, 10), (2, 20), (3, 30)")
             .unwrap();
-
         let registered = rt
             .index_store_ref()
             .find_index_for_column("bench_bulk", "id")
             .expect("auto-index hook should fire on first bulk insert");
         assert_eq!(registered.name, "idx_id");
-
         for id in 1..=3 {
             let result = rt
                 .execute_query(&format!("SELECT score FROM bench_bulk WHERE id = {id}"))
@@ -5989,7 +5948,6 @@ mod tests {
             .unwrap();
         rt.execute_query("INSERT INTO pre (id, score) VALUES (1, 10)")
             .unwrap();
-
         let registered = rt
             .index_store_ref()
             .find_index_for_column("pre", "id")
@@ -6031,7 +5989,6 @@ mod tests {
             .unwrap();
         rt.execute_query("INSERT INTO off (id, score) VALUES (1, 10)")
             .unwrap();
-
         assert!(
             rt.index_store_ref()
                 .find_index_for_column("off", "id")
@@ -6443,7 +6400,6 @@ mod tests {
                 "INSERT INTO b92_vec VECTOR (dense, content) VALUES ([1.0, 0.0, 0.0], 'alpha')",
             )
             .unwrap();
-
             for (idx, sql) in [
                 "HLL ADD b92_hll 'aborted_a' 'aborted_b' 'aborted_c'",
                 "FILTER ADD b92_cf 'aborted'",
@@ -6464,7 +6420,6 @@ mod tests {
             b629_one_row_in_a_transaction(&rt, 92_150, delete, "ROLLBACK");
             rt.checkpoint().expect("checkpoint");
         }
-
         let rt = open();
         assert_eq!(
             rt.execute_query("HLL COUNT b92_hll")
@@ -6531,7 +6486,6 @@ mod tests {
                 .len(),
             1
         );
-
         rt.execute_query("HLL ADD b92_hll 'live2'").unwrap();
         rt.execute_query("FILTER ADD b92_cf 'live_added'").unwrap();
         rt.execute_query("ROTATE CONFIG b92_cfg mode = 'rotated'")
@@ -6630,7 +6584,6 @@ mod tests {
                 .unwrap();
             b92_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
             let head_before = primary.primary_logical_head_lsn();
-
             for (idx, sql) in [
                 "HLL ADD r_hll 'leak1' 'leak2'",
                 "FILTER ADD r_cf 'leak_item'",
@@ -6667,7 +6620,6 @@ mod tests {
             primary.checkpoint().expect("primary checkpoint");
             replica.checkpoint().expect("replica checkpoint");
         }
-
         for (label, rt) in [("primary", open_primary()), ("replica", open_replica())] {
             assert_eq!(
                 rt.execute_query("HLL COUNT r_hll").unwrap().result.records[0].get("count"),
@@ -7168,7 +7120,6 @@ mod tests {
             Some(&Value::text("Ben"))
         );
     }
-
     thread_local! {
         static INSERT_PAUSE: std::cell::RefCell<Option<(u64, Box<dyn FnOnce()>)>> =
             const { std::cell::RefCell::new(None) };
@@ -7772,7 +7723,6 @@ mod tests {
             assert_eq!(del.affected_rows, 1);
             rt.checkpoint().unwrap();
         }
-
         let rt = open();
         let remaining = rt
             .execute_query("SELECT rid, content FROM v ORDER BY content")

@@ -43,7 +43,6 @@ impl UnionFind {
 
         let rank_x = *self.rank.get(&root_x).unwrap_or(&0);
         let rank_y = *self.rank.get(&root_y).unwrap_or(&0);
-
         if rank_x < rank_y {
             self.parent.insert(root_x, root_y);
         } else if rank_x > rank_y {
@@ -92,23 +91,19 @@ impl ComponentsResult {
 impl ConnectedComponents {
     pub fn find(graph: &GraphStore) -> ComponentsResult {
         let mut uf = UnionFind::new();
-
         for node in graph.iter_nodes() {
             uf.make_set(&node.id);
         }
-
         for node in graph.iter_nodes() {
             for (_, target, _) in graph.outgoing_edges(&node.id) {
                 uf.union(&node.id, &target);
             }
         }
-
         let mut groups: HashMap<String, Vec<String>> = HashMap::new();
         for node in graph.iter_nodes() {
             let root = uf.find(&node.id);
             groups.entry(root).or_default().push(node.id.clone());
         }
-
         let mut components: Vec<Component> = groups
             .into_iter()
             .map(|(id, nodes)| {
@@ -116,7 +111,6 @@ impl ConnectedComponents {
                 Component { id, nodes, size }
             })
             .collect();
-
         components.sort_by_key(|b| std::cmp::Reverse(b.size));
 
         let count = components.len();

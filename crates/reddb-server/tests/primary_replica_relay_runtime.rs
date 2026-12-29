@@ -334,7 +334,6 @@ fn replica_relay_records_and_validates_on_promoted_timeline_ge_2() {
     assert_eq!(manifest.timeline, reddb_file::TimelineId(2));
     assert_eq!(manifest.applied_lsn, 12);
     assert_eq!(manifest.segments.len(), 2);
-
     let history = runtime
         .record_failover_timeline_promotion("replica-tl2", 12)
         .expect("promote timeline 2 -> 3");

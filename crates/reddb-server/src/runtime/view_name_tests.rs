@@ -105,7 +105,6 @@ fn joins_and_conditions_work_up_to_the_limit() {
                 "at most 256 joins",
             );
         }
-
         let per_view = joins(MAX_CHAINED_JOINS / 16, " CROSS JOIN t j{n}");
         let mut previous = "t".to_string();
         for n in 1..=16 {
@@ -121,7 +120,6 @@ fn joins_and_conditions_work_up_to_the_limit() {
             "SELECT v16.id FROM v16 CROSS JOIN t",
             "chains more than 256 joins",
         );
-
         for (sql, rows) in [
             (
                 format!(
@@ -260,7 +258,6 @@ fn replacing_or_recreating_a_view_cannot_close_a_cycle() {
     refused(&runtime, "CREATE VIEW a AS SELECT * FROM b", cycle);
     ok(&runtime, "CREATE VIEW a AS SELECT * FROM t");
     assert_eq!(count(&runtime, "b"), 3);
-
     ok(&runtime, "CREATE MATERIALIZED VIEW m AS SELECT * FROM t");
     ok(&runtime, "REFRESH MATERIALIZED VIEW m");
     ok(&runtime, "CREATE VIEW over_m AS SELECT * FROM m");
@@ -286,7 +283,6 @@ fn a_view_and_a_collection_cannot_share_a_name() {
         refused(&runtime, "DROP MATERIALIZED VIEW t", "does not exist");
         ok(&runtime, "DROP MATERIALIZED VIEW IF EXISTS t");
         assert_eq!(count(&runtime, "t"), 3);
-
         ok(&runtime, "CREATE VIEW v AS SELECT * FROM t");
         for sql in [
             "CREATE TABLE v (id INTEGER)",
@@ -328,7 +324,6 @@ fn a_view_takes_no_writes() {
             ] {
                 refused(&runtime, &sql.replace("{v}", view), &reason);
             }
-
             let row = || CreateRowInput {
                 collection: view.to_string(),
                 fields: vec![("id".to_string(), reddb_types::Value::Integer(4))],
@@ -363,7 +358,6 @@ fn a_view_takes_no_writes() {
             assert!(delete.to_string().contains(&reason), "{delete}");
             assert_eq!(count(&runtime, view), 3, "{view}");
         }
-
         assert!(runtime.db().store().get_collection("v").is_none());
         ok(&runtime, "INSERT INTO t (id, note) VALUES (4, 'd')");
         ok(&runtime, "REFRESH MATERIALIZED VIEW m");

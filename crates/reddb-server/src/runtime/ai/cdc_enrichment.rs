@@ -119,7 +119,6 @@ impl CdcEnrichmentConsumer {
 
     pub fn tick(&mut self, rt: &RedDBRuntime, now_ms: u64) -> RedDBResult<TickStats> {
         let mut stats = TickStats::default();
-
         let events = rt.cdc_poll(self.cursor, self.config.poll_max);
         for event in &events {
             if event.lsn > self.cursor {
@@ -160,7 +159,6 @@ impl CdcEnrichmentConsumer {
                 }
             }
         }
-
         let drained: Vec<PendingWork> = std::mem::take(&mut self.pending);
         let mut still_pending = Vec::with_capacity(drained.len());
         for mut work in drained {
@@ -410,7 +408,6 @@ impl RedDBRuntime {
         else {
             return Ok(());
         };
-
         if !matches!(
             row_text_field(&entity.data, MODERATION_STATUS_FIELD).as_deref(),
             Some(MODERATION_STATUS_PENDING)
@@ -503,7 +500,6 @@ impl RedDBRuntime {
         if reference.is_empty() {
             return Ok(());
         }
-
         let want_detections = vision_wants_detections(policy)
             && !crate::runtime::blockchain_kind::try_is_chain_for_db(&db, collection)?;
         let want_embedding = vision_wants_embedding(policy);

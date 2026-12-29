@@ -369,7 +369,6 @@ mod tests {
             resolved.max_inflight_per_principal,
             default_max_inflight_per_principal(resolved.max_handlers)
         );
-
         let input = HttpLimitsCliInput {
             max_handlers_flag: Some(2),
             ..Default::default()
@@ -378,7 +377,6 @@ mod tests {
             resolve_http_limits(&input, no_config()).max_inflight_per_principal,
             1
         );
-
         let input = HttpLimitsCliInput {
             max_inflight_per_principal_env: Some(17),
             ..Default::default()
@@ -387,7 +385,6 @@ mod tests {
             resolve_http_limits(&input, no_config()).max_inflight_per_principal,
             17
         );
-
         let input = HttpLimitsCliInput {
             max_inflight_per_principal_env: Some(17),
             ..Default::default()
@@ -397,7 +394,6 @@ mod tests {
             resolve_http_limits(&input, lookup).max_inflight_per_principal,
             9
         );
-
         let input = HttpLimitsCliInput {
             max_inflight_per_principal_flag: Some(3),
             max_inflight_per_principal_env: Some(17),
@@ -454,7 +450,6 @@ mod tests {
             resolved.execution_workers
         );
         assert!(resolved.max_handlers > resolved.execution_workers);
-
         let overridden = resolve_http_limits_with_plan(
             &HttpLimitsCliInput {
                 max_handlers_flag: Some(24),

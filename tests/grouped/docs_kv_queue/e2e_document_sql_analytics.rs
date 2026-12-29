@@ -241,11 +241,9 @@ fn runtime_btree_document_path_range_order_and_limit() {
         ({"name":"eee","tier":"silver"})"#,
     );
     exec(&rt, "CREATE INDEX idx_range_tier ON range_docs (body.tier)");
-
     let eq = exec(&rt, "SELECT name FROM range_docs WHERE body.tier = 'gold'");
     assert_eq!(eq.result.records.len(), 1, "equality hit: {eq:?}");
     assert_eq!(text(&eq.result.records[0], "name"), "ccc");
-
     let gt = exec(
         &rt,
         "SELECT name FROM range_docs WHERE body.tier > 'copper' ORDER BY body.tier",
@@ -254,7 +252,6 @@ fn runtime_btree_document_path_range_order_and_limit() {
     assert_eq!(text(&gt.result.records[0], "name"), "ccc");
     assert_eq!(text(&gt.result.records[1], "name"), "ddd");
     assert_eq!(text(&gt.result.records[2], "name"), "eee");
-
     let lt = exec(
         &rt,
         "SELECT name FROM range_docs WHERE body.tier < 'gold' ORDER BY body.tier",
@@ -262,7 +259,6 @@ fn runtime_btree_document_path_range_order_and_limit() {
     assert_eq!(lt.result.records.len(), 2, "lt={lt:?}");
     assert_eq!(text(&lt.result.records[0], "name"), "aaa");
     assert_eq!(text(&lt.result.records[1], "name"), "bbb");
-
     let between = exec(
         &rt,
         "SELECT name FROM range_docs WHERE body.tier BETWEEN 'copper' AND 'platinum' ORDER BY body.tier",
@@ -271,12 +267,10 @@ fn runtime_btree_document_path_range_order_and_limit() {
     assert_eq!(text(&between.result.records[0], "name"), "bbb");
     assert_eq!(text(&between.result.records[1], "name"), "ccc");
     assert_eq!(text(&between.result.records[2], "name"), "ddd");
-
     let sorted = exec(&rt, "SELECT name FROM range_docs ORDER BY body.tier");
     assert_eq!(sorted.result.records.len(), 5, "sorted={sorted:?}");
     assert_eq!(text(&sorted.result.records[0], "name"), "aaa");
     assert_eq!(text(&sorted.result.records[4], "name"), "eee");
-
     let top2 = exec(
         &rt,
         "SELECT name FROM range_docs ORDER BY body.tier LIMIT 2",
@@ -316,10 +310,8 @@ fn runtime_btree_document_path_index_refresh_on_dml() {
         })
         .collect::<Vec<_>>()
     };
-
     let initial = above_bronze(&rt);
     assert_eq!(initial, vec!["svc1", "svc3"], "initial={initial:?}");
-
     exec(
         &rt,
         r#"INSERT INTO refresh_docs DOCUMENT VALUES ({"name":"svc4","tier":"platinum"})"#,
@@ -330,7 +322,6 @@ fn runtime_btree_document_path_index_refresh_on_dml() {
         vec!["svc1", "svc4", "svc3"],
         "after INSERT of platinum svc4: {after_insert:?}"
     );
-
     exec(
         &rt,
         "UPDATE refresh_docs SET tier = 'aaa' WHERE name = 'svc1'",
@@ -341,7 +332,6 @@ fn runtime_btree_document_path_index_refresh_on_dml() {
         vec!["svc4", "svc3"],
         "after UPDATE svc1 tier→aaa: {after_update:?}"
     );
-
     exec(&rt, "DELETE FROM refresh_docs WHERE name = 'svc3'");
     let after_delete = above_bronze(&rt);
     assert_eq!(

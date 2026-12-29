@@ -303,7 +303,6 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(2))
             .expect("sync waiter parked");
-
         let waiter = reg.async_waiter("t", "q");
         let (outcome, ()) = tokio::join!(
             biased;

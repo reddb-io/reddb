@@ -316,7 +316,6 @@ impl ColumnarProjection {
         self.next_segment_id += 1;
         let first_lsn = rows.first().map(|r| r.lsn).unwrap_or(0);
         let last_lsn = rows.last().map(|r| r.lsn).unwrap_or(0);
-
         let mut column_bytes: Vec<Vec<u8>> = vec![Vec::new(); self.schema.columns.len()];
         for lsn_row in rows {
             for (idx, value) in lsn_row.row.iter().enumerate() {
@@ -338,7 +337,6 @@ impl ColumnarProjection {
                 data,
             })
             .collect();
-
         let frame = write_column_block(
             segment_id,
             self.schema.columns.len() as u64,
@@ -348,7 +346,6 @@ impl ColumnarProjection {
             GRANULE_SIZE,
             &inputs,
         )?;
-
         let sealed = reddb_crypto::encrypt_page(&self.key, segment_id as u32, &frame)
             .map_err(|e| ProjectionError::Envelope(e.to_string()))?;
         let sealed_crc32 = crc32fast::hash(&sealed);
@@ -388,7 +385,6 @@ impl ColumnarProjection {
             self.verify_and_decode_segment(stored, &mut out)?;
             tail_start = tail_start.max(stored.entry.last_lsn);
         }
-
         for lsn_row in collection.rows_between(tail_start, pinned_lsn) {
             out.push(lsn_row.row.clone());
         }
@@ -533,7 +529,6 @@ impl ColumnarProjection {
                 .map_err(|e| ProjectionError::Envelope(e.to_string()))?;
         let block = read_column_block(&frame)?;
         let row_count = block.row_count as usize;
-
         let mut decoded_columns: Vec<Vec<Value>> = Vec::with_capacity(self.schema.columns.len());
         for col in &self.schema.columns {
             let decoded = block
@@ -543,7 +538,6 @@ impl ColumnarProjection {
                 .ok_or(ProjectionError::CorruptSegment("missing column"))?;
             decoded_columns.push(decode_column(col.data_type, &decoded.data, row_count)?);
         }
-
         let base = out.len();
         for _ in 0..row_count {
             out.push(Vec::with_capacity(self.schema.columns.len()));
@@ -970,7 +964,6 @@ mod tests {
             .emit_at_checkpoint(&collection, 100, TranscodeBudget::default())
             .expect("emit");
         assert_eq!(projection.manifest().last_materialized_lsn(), 100);
-
         collection.append(101, row(101)).expect("append fresh");
 
         let scan = projection.analytical_scan(&collection, 101).expect("scan");
@@ -1048,7 +1041,6 @@ mod tests {
             assert!(entry.derived);
             assert_ne!(entry.sealed_crc32, 0);
         }
-
         let seg = &projection.segments[0];
         let wrong = ColumnarProjection::new(schema(), [9u8; 32]);
         let err = wrong
@@ -1092,11 +1084,9 @@ mod tests {
         assert_eq!(first.rows_materialized, 400);
         assert_eq!(first.rows_deferred, 600);
         assert_eq!(projection.manifest().last_materialized_lsn(), 400);
-
         let mid = projection.analytical_scan(&collection, 1000).expect("scan");
         assert_eq!(mid, collection.row_scan(1000));
         assert_eq!(mid.len(), 1000);
-
         let mut rounds = 1;
         loop {
             let out = projection
@@ -1155,7 +1145,6 @@ mod tests {
             projection.analytical_scan(&collection, 300).expect("scan"),
             collection.row_scan(300)
         );
-
         projection
             .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
             .expect("rebuild");
@@ -1171,7 +1160,6 @@ mod tests {
             .emit_at_checkpoint(&collection, 300, TranscodeBudget::default())
             .expect("emit");
         assert!(!projection.segments.is_empty());
-
         projection.segments.clear();
 
         let scan = projection
@@ -1249,7 +1237,6 @@ mod tests {
             )
             .expect("morsel analytical scan");
         assert_eq!(par, oracle);
-
         let as_of = 4_500u64;
         let par_hist = projection
             .morsel_analytical_scan(

@@ -130,7 +130,6 @@ impl FrameBuilder {
         } else {
             flags = Flags::from_bits(flags.bits() & !Flags::COMPRESSED.bits());
         }
-
         if !kind.permits_flags(flags) {
             return Err(BuildError::FlagsNotAllowedForKind {
                 kind,

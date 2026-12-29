@@ -54,7 +54,6 @@ impl RouteTree {
     ) -> Self {
         let mut tree_domains: HashMap<String, DomainEntry> = HashMap::new();
         let mut tree_aliases: HashMap<String, String> = HashMap::new();
-
         for (name, aliases) in domains {
             for alias in aliases {
                 tree_aliases.insert(alias.clone(), name.clone());
@@ -66,7 +65,6 @@ impl RouteTree {
                     aliases: HashMap::new(),
                 });
         }
-
         for (domain, resource, aliases) in resources {
             let domain_entry = tree_domains
                 .entry(domain.clone())
@@ -85,7 +83,6 @@ impl RouteTree {
                     verb_aliases: HashMap::new(),
                 });
         }
-
         for (domain, resource, verb, aliases) in verbs {
             let domain_entry = tree_domains
                 .entry(domain.clone())
@@ -127,7 +124,6 @@ impl RouteTree {
                 }
             }
         }
-
         let build_remaining = |consumed: usize| -> Vec<Token> {
             let start = if consumed < positionals.len() {
                 consumed
@@ -142,7 +138,6 @@ impl RouteTree {
             remaining.extend_from_slice(&tokens[tail_start..]);
             remaining
         };
-
         if positionals.is_empty() {
             return RouteResolution::Unknown {
                 tokens: vec![],
@@ -151,14 +146,12 @@ impl RouteTree {
         }
 
         let first = positionals[0];
-
         if GLOBAL_COMMANDS.contains(&first) {
             return RouteResolution::GlobalCommand {
                 name: first.to_string(),
                 remaining_tokens: build_remaining(1),
             };
         }
-
         let domain = if self.domains.contains_key(first) {
             first.to_string()
         } else if let Some(canonical) = self.aliases.get(first) {
@@ -174,7 +167,6 @@ impl RouteTree {
         };
 
         let domain_entry = self.domains.get(&domain).expect("domain just resolved");
-
         if positionals.len() == 1 {
             return RouteResolution::PartialDomain {
                 domain,
@@ -183,7 +175,6 @@ impl RouteTree {
         }
 
         let second = positionals[1];
-
         let resource = if domain_entry.resources.contains_key(second) {
             second.to_string()
         } else if let Some(canonical) = domain_entry.aliases.get(second) {
@@ -205,7 +196,6 @@ impl RouteTree {
                 remaining_tokens: build_remaining(1),
             };
         };
-
         if positionals.len() == 2 {
             return RouteResolution::PartialResource {
                 domain,
@@ -219,7 +209,6 @@ impl RouteTree {
             .resources
             .get(&resource)
             .expect("resource just resolved");
-
         if resource_entry.verbs.contains(third) {
             return RouteResolution::Resolved {
                 path: CommandPath {
@@ -241,7 +230,6 @@ impl RouteTree {
                 remaining_tokens: build_remaining(3),
             };
         }
-
         if let Some(resolution) = self.try_compat_swap(
             &domain,
             domain_entry,
@@ -251,7 +239,6 @@ impl RouteTree {
         ) {
             return resolution;
         }
-
         RouteResolution::PartialResource {
             domain,
             resource,
@@ -553,7 +540,6 @@ mod tests {
         let verbs = tree.verbs("data", "collection");
         assert!(verbs.contains(&"list"));
         assert!(verbs.contains(&"create"));
-
         assert!(tree.resources("fake").is_empty());
         assert!(tree.verbs("fake", "foo").is_empty());
     }

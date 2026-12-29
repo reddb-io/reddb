@@ -247,7 +247,6 @@ impl OrderedEnd {
                 return Ok(Walk::Refused);
             }
         }
-
         let compared = self.range.families.first().map(|scope| scope.family);
         if compared.is_some_and(|compared| family.is_some_and(|family| family != compared)) {
             return Ok(Walk::Refused);

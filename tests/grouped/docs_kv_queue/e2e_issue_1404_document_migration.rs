@@ -140,7 +140,6 @@ fn build_fixture(store_dir: &Path) {
 fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
     let store_dir = fresh_store_dir("happy");
     build_fixture(&store_dir);
-
     let pre_users;
     let pre_orders;
     let pre_filtered;
@@ -166,9 +165,7 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
         drop(rt);
     }
     assert_eq!(pre_filtered, vec!["alice".to_string(), "carol".to_string()]);
-
     let report = migrate_store_to_binary_body(&store_dir).expect("migration");
-
     assert_eq!(report.total_documents, 6);
     let users_mig = report
         .collections
@@ -181,16 +178,13 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
         users_mig.auto_indexed_fields,
         vec!["city".to_string(), "name".to_string(), "score".to_string()]
     );
-
     assert!(
         report.backup_dir.is_dir(),
         "backup dir must exist: {}",
         report.backup_dir.display()
     );
     assert!(report.backup_dir.join(DATA_FILE).is_file());
-
     let rt = open(&store_dir);
-
     let cols = stored_columns(&rt, "users");
     assert!(cols.contains("body"), "body is always stored: {cols:?}");
     for promoted in ["name", "score", "city"] {
@@ -199,7 +193,6 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
             "promoted column `{promoted}` must be gone post-migration: {cols:?}"
         );
     }
-
     let index_store = rt.index_store_ref();
     for field in ["name", "score", "city"] {
         let index = index_store
@@ -211,7 +204,6 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
                 || index_store.sorted.has_index("users", field)
         );
     }
-
     assert_eq!(read_fingerprint(&rt, "users"), pre_users);
     assert_eq!(read_fingerprint(&rt, "orders"), pre_orders);
     let post_filtered = rt
@@ -224,7 +216,6 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
         .collect::<Vec<_>>();
     assert_eq!(post_filtered, pre_filtered);
     drop(rt);
-
     let backup_rt = open(&report.backup_dir);
     let backup_cols = stored_columns(&backup_rt, "users");
     for promoted in ["name", "score", "city"] {
@@ -256,7 +247,6 @@ fn aborts_when_a_sibling_migration_dir_already_exists() {
 
     let err = migrate_store_to_binary_body(&store_dir);
     assert!(err.is_err(), "must refuse when sibling dir exists");
-
     let rt = open(&store_dir);
     let cols = stored_columns(&rt, "users");
     assert!(

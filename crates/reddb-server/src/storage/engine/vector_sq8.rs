@@ -406,7 +406,6 @@ impl Sq8Index {
         let dim = self.dim;
         let codes = |row: usize| &self.codes[row * dim..(row + 1) * dim];
         out.reserve(rows.len());
-
         let mut row = rows.start;
         while row + 4 <= rows.end {
             let raw_dots = sq8_dot_tile4(
@@ -466,7 +465,6 @@ fn finalize_sq8_candidate(meta: Sq8Meta, raw_dot: f32, query: &Sq8Query<'_>) -> 
     let v_norm_sq = meta.norm_sq as f64;
     let v_norm = v_norm_sq.sqrt();
     let approx_dot = (meta.min as f64) * query.sum + (meta.scale as f64) * (raw_dot as f64);
-
     let fp_slack = (q_norm * v_norm + (meta.min.abs() as f64) * query.l1) * 1.5e-5 + 1.0e-5;
     let eps = q_norm * (meta.err_l2 as f64) + fp_slack;
     let upper_dot = approx_dot + eps;
@@ -892,7 +890,6 @@ impl VectorSq8Cache {
         if new_bytes > scaled {
             return;
         }
-
         if guard.entries.remove(collection).is_some() {
             VECTOR_SQ8_EVICTIONS_TOTAL.fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -1033,7 +1030,6 @@ mod tests {
                 dataset.iter().map(|(id, v)| (*id, v.as_slice())),
             )
             .expect("sq8 index");
-
             if dim >= 128 {
                 let raw_fp32_bytes = n * dim * std::mem::size_of::<f32>();
                 assert!(
@@ -1082,7 +1078,6 @@ mod tests {
                             cand.lower_bound
                         );
                     }
-
                     let k = 10usize;
                     candidates.sort_by(cmp_sq8_candidate);
                     let mut top: Vec<(EntityId, f32)> = Vec::new();
@@ -1263,7 +1258,6 @@ mod tests {
         let exact_sql = format!("VECTOR SEARCH embeddings SIMILAR TO [{query_lit}] LIMIT 5");
         let approx_sql =
             format!("VECTOR SEARCH embeddings SIMILAR TO [{query_lit}] MODE APPROXIMATE LIMIT 5");
-
         let baseline_ids: Vec<String> = {
             let _off = ScopedVectorSq8Override::force(false);
             let res = rt.execute_query(&exact_sql).expect("baseline exact");
@@ -1289,13 +1283,11 @@ mod tests {
         assert!(rt.db().vector_sq8_cache_bytes_in_use() > 0);
         assert_eq!(rt.db().vector_sq8_cache_entries(), 1);
         assert_eq!(rt.db().vector_sq8_cache_vectors(), N as u64);
-
         rt.refresh_memory_accounting();
         assert!(
             rt.memory_accounting().used_bytes(MemoryPool::IndexMemory)
                 >= rt.db().vector_sq8_cache_bytes_in_use()
         );
-
         let pre_hit = vector_sq8_stats_snapshot();
         let r2 = rt.execute_query(&exact_sql).expect("2nd exact hits sq8");
         let ids2: Vec<String> = r2
@@ -1309,14 +1301,12 @@ mod tests {
         assert!(post_hit.hits_total > pre_hit.hits_total);
         assert!(post_hit.candidates_pruned_total > pre_hit.candidates_pruned_total);
         assert!(post_hit.exact_reranks_total > pre_hit.exact_reranks_total);
-
         let r_approx = rt.execute_query(&approx_sql).expect("approx sq8 rerank");
         assert_eq!(r_approx.result.records.len(), 5);
         assert_eq!(
             format!("{:?}", r_approx.result.records[0].get("entity_id")),
             baseline_ids[0]
         );
-
         let pre_evict = vector_sq8_stats_snapshot().evictions_total;
         rt.execute_query(&format!(
             "INSERT INTO embeddings VECTOR (embedding, content) VALUES ([{query_lit}], 'exact_twin')"
@@ -1329,12 +1319,10 @@ mod tests {
         );
         assert_eq!(rt.db().vector_sq8_cache_vectors(), (N + 1) as u64);
         assert_eq!(r3.result.records.len(), 5);
-
         let freed = rt.db().shed_vector_sq8_cache_under_pressure(1);
         assert!(freed > 0);
         assert_eq!(rt.db().vector_sq8_cache_bytes_in_use(), 0);
         assert_eq!(rt.db().vector_sq8_cache_entries(), 0);
-
         rt.db().shed_vector_sq8_cache_under_pressure(4);
         {
             let _off = ScopedVectorSq8Override::force(false);

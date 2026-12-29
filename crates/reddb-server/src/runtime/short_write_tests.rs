@@ -214,7 +214,6 @@ const EVERYTHING: &str = r#""table:*","collection:*","column:*""#;
 #[test]
 fn every_caller_gets_the_answer_of_the_full_executor() {
     let one = [Value::Integer(1)];
-
     let pair = Pair::with_users(PolicyEnforcementMode::LegacyRbac);
     assert!(pair.takes_short_way(ANN, ADD, &one), "ann has the role");
     let new = [60, 1, 1].map(Value::Integer);
@@ -237,7 +236,6 @@ fn every_caller_gets_the_answer_of_the_full_executor() {
         "ann may not any more"
     );
     pair.compare_all("after REVOKE");
-
     let pair = Pair::with_users(PolicyEnforcementMode::PolicyOnly);
     pair.compare_all("without a policy");
     pair.setup(
@@ -440,7 +438,6 @@ fn a_caller_with_a_tenant_goes_to_the_full_executor() {
     for (sql, params) in writes(60) {
         assert!(pair.takes_short_way(ANN, sql, &params), "{sql}");
     }
-
     let of_tenant = SnapshotBundle {
         auth: Some(("eve".to_string(), Role::Write)),
         auth_principal: Some(UserId::scoped("acme", "eve")),
@@ -512,7 +509,6 @@ fn an_open_transaction_keeps_its_rows_beside_the_short_way() {
             set_current_connection_id(1);
             let what = format!("{level}, primary {primary}, saved {saved}");
             let old = pair.run(None, row, &[]).expect("row");
-
             as_connection(2, || {
                 pair.setup(None, &format!("BEGIN ISOLATION LEVEL {level}"));
                 assert_eq!(pair.run(None, row, &[]).expect("row"), old);
@@ -532,7 +528,6 @@ fn an_open_transaction_keeps_its_rows_beside_the_short_way() {
                 let _ = pair.run(None, "ROLLBACK", &[]);
             });
             pair.rows();
-
             as_connection(2, || {
                 pair.setup(None, &format!("BEGIN ISOLATION LEVEL {level}"));
                 pair.setup(None, "UPDATE t SET n = 500 WHERE id = 1");
@@ -655,7 +650,6 @@ fn a_row_that_was_replaced_since_the_read_is_not_overwritten() {
         assert_eq!(versions.len(), 1, "{what}");
         assert_eq!(versions[0].xmax, other, "{what}: the other mark stays");
         assert_eq!(runtime.primary_logical_head_lsn(), before, "{what}");
-
         mark(&manager, 0);
         runtime.snapshot_manager().rollback(other);
         let answer = update().expect("the short way").expect("update");

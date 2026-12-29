@@ -428,7 +428,6 @@ mod tests {
         drop(auth.admit_login(None, "bob", None).unwrap());
         drop(auth.admit_login(None, "bob", None).unwrap());
         assert!(auth.admit_login(None, "bob", None).is_err());
-
         runtime
             .execute_query("SET CONFIG auth.login.principal.burst = 100")
             .unwrap();

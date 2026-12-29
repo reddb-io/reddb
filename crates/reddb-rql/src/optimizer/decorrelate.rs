@@ -36,20 +36,16 @@ pub enum DecorrelationStrategy {
         group_by_cols: Vec<String>,
         join_condition: Vec<(String, String)>,
     },
-
     LeftJoinWithGroupBy {
         group_by_cols: Vec<String>,
         join_condition: Vec<(String, String)>,
     },
-
     SemiJoin {
         join_condition: Vec<(String, String)>,
     },
-
     AntiJoin {
         join_condition: Vec<(String, String)>,
     },
-
     DistinctJoin {
         join_condition: Vec<(String, String)>,
     },
@@ -87,7 +83,6 @@ impl Decorrelator {
                 strategy: None,
             };
         }
-
         let predicates: Vec<CorrelationPredicate> = correlation_predicates
             .iter()
             .map(|(outer, inner)| CorrelationPredicate {
@@ -96,7 +91,6 @@ impl Decorrelator {
                 op: CorrelationOp::Eq,
             })
             .collect();
-
         if has_limit {
             return SubqueryAnalysis {
                 is_correlated: true,
@@ -106,7 +100,6 @@ impl Decorrelator {
                 strategy: None,
             };
         }
-
         let strategy = match subquery_type {
             SubqueryKind::Scalar if has_aggregation => {
                 let group_by_cols: Vec<String> =
@@ -173,7 +166,6 @@ impl Decorrelator {
         strategy: &DecorrelationStrategy,
     ) -> f64 {
         let correlated_cost = (outer_cardinality * inner_cardinality) as f64;
-
         let decorrelated_cost = match strategy {
             DecorrelationStrategy::JoinWithGroupBy { group_by_cols, .. } => {
                 let group_by_cost = inner_cardinality as f64 * (group_by_cols.len() as f64).log2();
@@ -192,7 +184,6 @@ impl Decorrelator {
                 distinct_cost + join_cost
             }
         };
-
         if decorrelated_cost < 1.0 {
             return correlated_cost;
         }
@@ -423,7 +414,6 @@ mod tests {
     #[test]
     fn test_speedup_estimation() {
         let decorrelator = Decorrelator::new();
-
         let speedup = decorrelator.estimate_speedup(
             1000,
             1000,
@@ -431,7 +421,6 @@ mod tests {
                 join_condition: vec![("a".to_string(), "b".to_string())],
             },
         );
-
         assert!(speedup > 100.0);
     }
 
@@ -543,7 +532,6 @@ mod tests {
     fn test_speedup_covers_every_strategy() {
         let decorrelator = Decorrelator::new();
         let join_condition = vec![("a".to_string(), "b".to_string())];
-
         let strategies = [
             DecorrelationStrategy::JoinWithGroupBy {
                 group_by_cols: vec!["b".to_string()],
@@ -586,7 +574,6 @@ mod tests {
         let strategy = DecorrelationStrategy::SemiJoin {
             join_condition: vec![("a".to_string(), "b".to_string())],
         };
-
         assert!(decorrelator.should_decorrelate(1000, 1000, &strategy));
         assert!(!decorrelator.should_decorrelate(1, 1, &strategy));
     }

@@ -375,12 +375,10 @@ fn concurrent_attempts_after_completion_converge_idempotently() {
 #[test]
 fn restart_after_cluster_bootstrap_preserves_vault_admins_policies_and_marker() {
     let (pager, tmp_dir) = cluster_vault_pager("restart");
-
     let kp = KeyPair::generate();
     let owner_state = completed_owner_state(&kp.master_secret);
     let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
     vault.save(&pager, &owner_state).unwrap();
-
     let restart_plan = authorize_vault_bootstrap(
         cluster_topology_profile(),
         false,
@@ -394,7 +392,6 @@ fn restart_after_cluster_bootstrap_preserves_vault_admins_policies_and_marker() 
             consume_secret_inputs: false,
         }
     );
-
     let reopened = Vault::with_certificate(&pager, &kp.certificate_hex()).unwrap();
     let loaded = reopened.load(&pager).unwrap().unwrap();
 
@@ -442,12 +439,10 @@ fn restart_after_cluster_bootstrap_preserves_vault_admins_policies_and_marker() 
 #[test]
 fn duplicate_bootstrap_after_completion_rotates_no_credential_and_overwrites_no_config() {
     let (pager, tmp_dir) = cluster_vault_pager("duplicate");
-
     let kp = KeyPair::generate();
     let original = completed_owner_state(&kp.master_secret);
     let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
     vault.save(&pager, &original).unwrap();
-
     let dup_plan = authorize_vault_bootstrap(
         cluster_topology_profile(),
         false,
@@ -462,7 +457,6 @@ fn duplicate_bootstrap_after_completion_rotates_no_credential_and_overwrites_no_
         },
         "a duplicate boot must not consume secret inputs (no rotation)"
     );
-
     let reopened = Vault::with_certificate(&pager, &kp.certificate_hex()).unwrap();
     let after = reopened.load(&pager).unwrap().unwrap();
     assert_eq!(

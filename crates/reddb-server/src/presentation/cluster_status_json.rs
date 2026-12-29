@@ -25,9 +25,7 @@ pub(crate) struct ClusterStatusInputs {
     pub(crate) system: SystemSnapshot,
 
     pub(crate) replication: ReplicationSnapshot,
-
     pub(crate) latency: Option<LatencySample>,
-
     pub(crate) load: Option<NodeLoadSnapshot>,
 }
 
@@ -227,7 +225,6 @@ pub(crate) fn cluster_status_json(inputs: &ClusterStatusInputs) -> JsonValue {
     object.insert("storage".to_string(), storage_json(&inputs.storage));
     object.insert("wal".to_string(), wal_json(&inputs.wal));
     object.insert("system".to_string(), system_json(&inputs.system));
-
     object.insert(
         "throughput".to_string(),
         unavailable_json("throughput_not_sampled"),
@@ -541,7 +538,6 @@ fn replication_json(repl: &ReplicationSnapshot, current_lsn: u64) -> JsonValue {
         })
         .collect();
     object.insert("replicas".to_string(), JsonValue::Array(replicas));
-
     let (apply_health_json, degraded_json) = match repl.role {
         ProcessRoleView::Replica => match repl.apply_health.as_deref() {
             Some(label) => {
@@ -573,7 +569,6 @@ fn replication_json(repl: &ReplicationSnapshot, current_lsn: u64) -> JsonValue {
         errors_obj.insert(kind.clone(), JsonValue::Number(*count as f64));
     }
     object.insert("apply_errors".to_string(), JsonValue::Object(errors_obj));
-
     let reconnects_json = match repl.role {
         ProcessRoleView::Replica => JsonValue::Number(repl.reconnects_total as f64),
         ProcessRoleView::Standalone | ProcessRoleView::Primary => {
@@ -672,7 +667,6 @@ mod tests {
     fn cluster_status_standalone_classifies_server_and_marks_unmeasurable_fields() {
         let json = cluster_status_json(&base_inputs());
         let root = obj(&json);
-
         for key in [
             "snapshot_at_unix_ms",
             "version",
@@ -698,7 +692,6 @@ mod tests {
 
         assert_eq!(s(root.get("phase").unwrap()), "ready");
         assert_eq!(s(root.get("version").unwrap()), "0.0.0-test");
-
         let dep = obj(root.get("deployment").unwrap());
         assert_eq!(s(dep.get("shape").unwrap()), "server");
         assert_eq!(s(dep.get("process_role").unwrap()), "standalone");
@@ -706,18 +699,15 @@ mod tests {
             unavail_reason(dep.get("container").unwrap()),
             "container_metadata_not_probed"
         );
-
         let tr = obj(root.get("transports").unwrap());
         let active = tr.get("active").and_then(JsonValue::as_array).unwrap();
         assert_eq!(active.len(), 1);
         let listener = obj(&active[0]);
         assert_eq!(s(listener.get("transport").unwrap()), "http");
         assert_eq!(s(listener.get("bind_addr").unwrap()), "127.0.0.1:5000");
-
         let conn = obj(root.get("connections").unwrap());
         assert_eq!(n(conn.get("active").unwrap()), 1.0);
         assert_eq!(n(conn.get("max").unwrap()), 50.0);
-
         let st = obj(root.get("storage").unwrap());
         assert_eq!(n(st.get("db_size_bytes").unwrap()), 4096.0);
         assert_eq!(n(st.get("volume_total_bytes").unwrap()), 50_000_000_000.0);
@@ -732,7 +722,6 @@ mod tests {
                 .unwrap()),
             "off"
         );
-
         let wal = obj(root.get("wal").unwrap());
         assert_eq!(n(wal.get("current_lsn").unwrap()), 100.0);
         assert_eq!(n(wal.get("archive_lag_records").unwrap()), 0.0);
@@ -740,7 +729,6 @@ mod tests {
             unavail_reason(wal.get("bytes").unwrap()),
             "wal_bytes_not_tracked"
         );
-
         let sys = obj(root.get("system").unwrap());
         assert_eq!(n(sys.get("cpu_cores").unwrap()), 8.0);
         assert!(matches!(
@@ -755,7 +743,6 @@ mod tests {
             unavail_reason(sys.get("ram_usage").unwrap()),
             "ram_usage_not_sampled"
         );
-
         assert_eq!(
             unavail_reason(root.get("throughput").unwrap()),
             "throughput_not_sampled"
@@ -768,7 +755,6 @@ mod tests {
             unavail_reason(root.get("last_error").unwrap()),
             "last_error_not_tracked"
         );
-
         let repl = obj(root.get("replication").unwrap());
         assert_eq!(s(repl.get("role").unwrap()), "standalone");
         assert_eq!(s(repl.get("commit_policy").unwrap()), "local");
@@ -831,18 +817,14 @@ mod tests {
 
         let json = cluster_status_json(&inputs);
         let root = obj(&json);
-
         let dep = obj(root.get("deployment").unwrap());
         assert_eq!(s(dep.get("process_role").unwrap()), "replica");
-
         let tr = obj(root.get("transports").unwrap());
         let failed = tr.get("failed").and_then(JsonValue::as_array).unwrap();
         assert_eq!(failed.len(), 1);
         assert_eq!(s(obj(&failed[0]).get("reason").unwrap()), "port_in_use");
-
         let wal = obj(root.get("wal").unwrap());
         assert_eq!(n(wal.get("archive_lag_records").unwrap()), 50.0);
-
         let sys = obj(root.get("system").unwrap());
         assert_eq!(
             unavail_reason(sys.get("total_memory_bytes").unwrap()),
@@ -852,7 +834,6 @@ mod tests {
             unavail_reason(sys.get("available_memory_bytes").unwrap()),
             "memory_probe_not_supported"
         );
-
         let repl = obj(root.get("replication").unwrap());
         assert_eq!(s(repl.get("role").unwrap()), "replica");
         assert_eq!(s(repl.get("apply_health").unwrap()), "stalled_gap");
@@ -902,7 +883,6 @@ mod tests {
             unavail_reason(obj(&json).get("latency").unwrap()),
             "latency_not_sampled"
         );
-
         let mut inputs = base_inputs();
         inputs.latency = Some(LatencySample {
             p50_seconds: 0.01,
@@ -985,7 +965,6 @@ mod tests {
             unavail_reason(obj(&json).get("load").unwrap()),
             "load_not_sampled"
         );
-
         let mut inputs = base_inputs();
         inputs.load = Some(NodeLoadSnapshot {
             active_queries: 3,

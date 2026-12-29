@@ -130,7 +130,6 @@ pub fn resolve_operational_bootstrap(
     let topology = parse_optional_topology(input.topology.as_deref())?;
     let env_node_role = parse_optional_node_role(input.node_role.as_deref())?;
     let topology_node_role = topology.map(default_node_role_for_topology);
-
     let node_role = if let Some(forced) = parse_process_role(input.forced_role.as_deref())? {
         forced
     } else if let Some(role) = parse_process_role(input.role_flag.as_deref())? {
@@ -501,7 +500,6 @@ mod tests {
             resolve(None, None, None).unwrap().process_role,
             "standalone"
         );
-
         for (topology, node_role) in [("cluster", "cluster-member"), ("serverless", "serverless")] {
             for env in [Some(node_role), None] {
                 let plan = resolve(Some(topology), Some("standalone"), env).unwrap();

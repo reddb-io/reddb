@@ -6,7 +6,6 @@ use common::{jwks_server, jwt_mint};
 #[tokio::test]
 async fn jwks_server_serves_discovery_and_keys() {
     let server = jwks_server::spawn(jwt_mint::build_jwks()).await;
-
     let discovery_body = http_get(&server.discovery_url).await;
     let discovery: serde_json::Value =
         serde_json::from_slice(&discovery_body).expect("discovery body should be JSON");
@@ -15,7 +14,6 @@ async fn jwks_server_serves_discovery_and_keys() {
         discovery["jwks_uri"].as_str(),
         Some(server.jwks_url.as_str())
     );
-
     let jwks_body = http_get(&server.jwks_url).await;
     let jwks: serde_json::Value =
         serde_json::from_slice(&jwks_body).expect("jwks body should be JSON");
@@ -54,7 +52,6 @@ async fn http_get(url: &str) -> Vec<u8> {
 
 async fn http_get_status(url: &str) -> Vec<u8> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let stripped = url.strip_prefix("http://").expect("http:// scheme");
     let (host_port, path) = stripped.split_once('/').unwrap_or((stripped, ""));
     let mut stream = tokio::net::TcpStream::connect(host_port)

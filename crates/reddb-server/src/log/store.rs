@@ -52,7 +52,6 @@ pub struct LogCollection {
 impl LogCollection {
     pub fn new(store: Arc<UnifiedStore>, config: LogCollectionConfig) -> Self {
         let _ = store.get_or_create_collection(&config.name);
-
         let id_gen = LogIdGenerator::new();
         if let Some(manager) = store.get_collection(&config.name) {
             let mut max_id = 0u64;
@@ -193,7 +192,6 @@ impl LogCollection {
             Some(manager) if limit > 0 => manager,
             _ => return Ok(Vec::new()),
         };
-
         let mut kept: BTreeMap<(u64, u64), LogEntry> = BTreeMap::new();
         manager.try_for_each_entity(usize::MAX, |entity| {
             let Some(row) = entity.data.as_row() else {
@@ -286,7 +284,6 @@ impl LogCollection {
                     Some(m) => m,
                     None => return 0,
                 };
-
                 let mut entries: Vec<(u64, EntityId, u64)> = Vec::new();
                 manager.for_each_entity(|entity| {
                     if let Some(row) = entity.data.as_row() {
@@ -297,7 +294,6 @@ impl LogCollection {
                                 _ => None,
                             })
                             .unwrap_or(0);
-
                         let mut size = 8u64;
                         for (key, value) in row.iter_fields() {
                             size += key.len() as u64 + estimate_value_size(value);
@@ -313,7 +309,6 @@ impl LogCollection {
                 if total_size <= *max_bytes {
                     return 0;
                 }
-
                 let mut to_free = total_size - max_bytes;
                 let mut deleted = 0u64;
                 for (_, entity_id, size) in &entries {
@@ -454,7 +449,6 @@ mod tests {
         config.batch_size = 1;
 
         let log = LogCollection::new(store, config);
-
         for i in 0..10 {
             log.append_fields(vec![("msg", Value::text(format!("entry-{}", i)))]);
         }
@@ -477,11 +471,9 @@ mod tests {
         config.batch_size = 4;
 
         let log = LogCollection::new(store.clone(), config);
-
         for _ in 0..3 {
             log.append_fields(vec![("msg", Value::text("buffered"))]);
         }
-
         let entries = log.recent(10);
         assert_eq!(entries.len(), 3);
     }

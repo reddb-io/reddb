@@ -107,7 +107,6 @@ impl RedDBServer {
         );
         let _ = writeln!(body, "# TYPE reddb_replication_role gauge");
         let _ = writeln!(body, "reddb_replication_role{{role=\"{}\"}} 1", role);
-
         let lease_state = self.runtime.write_gate().lease_state();
         let _ = writeln!(
             body,
@@ -119,7 +118,6 @@ impl RedDBServer {
             "reddb_writer_lease_state{{state=\"{}\"}} 1",
             lease_state.label()
         );
-
         let backup_status = self.runtime.backup_status();
         if let Some(last) = backup_status.last_backup.as_ref() {
             let last_ts_secs = (last.timestamp as f64) / 1000.0;
@@ -174,7 +172,6 @@ impl RedDBServer {
             "reddb_backup_total_total {}",
             backup_status.total_backups
         );
-
         let (current_lsn, last_archived_lsn) = self.runtime.wal_archive_progress();
         let lag = current_lsn.saturating_sub(last_archived_lsn);
         let _ = writeln!(
@@ -313,7 +310,6 @@ impl RedDBServer {
             "reddb_primary_replica_wal_retention_error {}",
             primary_replica_retention_error
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_metrics_remote_write_samples_accepted_total Metrics remote-write samples accepted since process start."
@@ -394,7 +390,6 @@ impl RedDBServer {
                 activity.count
             );
         }
-
         let replicas = self.runtime.primary_replica_snapshots();
         let _ = writeln!(
             body,
@@ -500,7 +495,6 @@ impl RedDBServer {
                 );
             }
         }
-
         self.runtime.refresh_replication_flow_control();
         let flow = self.runtime.write_gate().flow_control();
         let _ = writeln!(
@@ -542,7 +536,6 @@ impl RedDBServer {
             "reddb_replication_flow_control_in_quorum_lag_lsn {}",
             flow.observed_lag_lsn()
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_replication_full_resync_total Pulls that forced a replica full re-bootstrap since process start."
@@ -566,7 +559,6 @@ impl RedDBServer {
             "reddb_replication_partial_resync_total {}",
             self.runtime.replication_partial_resync_count()
         );
-
         let replica_id = self.runtime.replication_replica_id();
         let _ = writeln!(
             body,
@@ -587,7 +579,6 @@ impl RedDBServer {
                 self.runtime.replication_reconnects_count()
             );
         }
-
         let _ = writeln!(
             body,
             "# HELP reddb_replica_apply_errors_total Replica WAL apply errors since process start, by replica or local error kind."
@@ -637,7 +628,6 @@ impl RedDBServer {
             body,
             "reddb_replication_apply_records_total {apply_records}"
         );
-
         self.runtime.quota_bucket().evict_idle();
         let rejections = self.runtime.quota_bucket().rejection_snapshot();
         if !rejections.is_empty() {
@@ -655,7 +645,6 @@ impl RedDBServer {
                 );
             }
         }
-
         if let Some(auth_store) = self.auth_store.as_ref() {
             use crate::auth::login_rate_limit::LoginRateScope;
             let limiter = auth_store.login_rate_limiter();
@@ -672,7 +661,6 @@ impl RedDBServer {
                     limiter.rejected_total(scope)
                 );
             }
-
             use crate::auth::login_guard::LoginGuardCounter as C;
             let guard = auth_store.login_guard();
             let _ = writeln!(
@@ -759,7 +747,6 @@ impl RedDBServer {
                 body,
                 "reddb_auth_login_guard_tracked_keys{{scope=\"account\"}} {tracked_accounts}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_auth_login_settings_invalid_env Login-protection environment variables with an invalid value (key locked at its default), by key."
@@ -775,7 +762,6 @@ impl RedDBServer {
                 }
             }
         }
-
         let _ = writeln!(
             body,
             "# HELP reddb_storage_retired_collection_present Physical collections under a retired name that this release no longer migrates (1 = present; upgrade through the last migrating release)."
@@ -793,7 +779,6 @@ impl RedDBServer {
                 u8::from(present.contains(&retired))
             );
         }
-
         let (reached, timed_out, not_required, last_micros) =
             self.runtime.commit_waiter_metrics_snapshot();
         let _ = writeln!(
@@ -836,7 +821,6 @@ impl RedDBServer {
             "reddb_commit_watermark_lsn {}",
             self.runtime.commit_watermark()
         );
-
         let policy = self.runtime.commit_policy();
         let _ = writeln!(
             body,
@@ -848,7 +832,6 @@ impl RedDBServer {
             "reddb_primary_commit_policy{{policy=\"{}\"}} 1",
             policy.label()
         );
-
         let blob_ns = "__all__";
         let _ = writeln!(
             body,
@@ -1031,7 +1014,6 @@ impl RedDBServer {
             blob_ns,
             result_blob_stats.version_mismatches()
         );
-
         let _ = writeln!(
             body,
             "# HELP reddb_kv_ops_total Normal-KV operations since process start."
@@ -1175,7 +1157,6 @@ impl RedDBServer {
             let _ = writeln!(body, "# TYPE reddb_cold_start_duration_seconds gauge");
             let _ = writeln!(body, "reddb_cold_start_duration_seconds {}", secs);
         }
-
         let phases = lifecycle.cold_start_phases().durations_ms();
         if !phases.is_empty() {
             let _ = writeln!(
@@ -1192,7 +1173,6 @@ impl RedDBServer {
                 );
             }
         }
-
         let limits = self.runtime.resource_limits();
         if let Some(v) = limits.max_db_size_bytes {
             let _ = writeln!(
@@ -1218,7 +1198,6 @@ impl RedDBServer {
             let _ = writeln!(body, "# TYPE reddb_limit_memory_bytes gauge");
             let _ = writeln!(body, "reddb_limit_memory_bytes {}", v);
         }
-
         {
             let queue_telemetry = self.runtime.queue_telemetry_snapshot();
             let _ = writeln!(
@@ -1282,7 +1261,6 @@ impl RedDBServer {
                     n
                 );
             }
-
             let render_wait_counter =
                 |body: &mut String, name: &str, help: &str, samples: &[((String, String), u64)]| {
                     let _ = writeln!(body, "# HELP {} {}", name, help);
@@ -1322,7 +1300,6 @@ impl RedDBServer {
                 "QUEUE READ ... WAIT lifecycles that resolved by registry cancellation.",
                 &queue_telemetry.wait_cancelled,
             );
-
             let _ = writeln!(
                 body,
                 "# HELP queue_wait_duration_ms Wall-clock duration of QUEUE READ ... WAIT park lifecycles, milliseconds."
@@ -1366,7 +1343,6 @@ impl RedDBServer {
                 );
             }
         }
-
         {
             let claim_telemetry = self.runtime.claim_telemetry_snapshot();
             let render_claim_counter =
@@ -1409,7 +1385,6 @@ impl RedDBServer {
                 &claim_telemetry.skipped_locked,
             );
         }
-
         {
             let latency = self.runtime.query_latency_snapshot();
             if !latency.is_empty() {
@@ -1454,7 +1429,6 @@ impl RedDBServer {
                 }
             }
         }
-
         {
             let load = self.runtime.node_load_snapshot();
             let node_id = &runtime_stats.system.hostname;
@@ -1497,7 +1471,6 @@ impl RedDBServer {
         self.runtime
             .node_load_telemetry()
             .render_ingress_metrics(&mut body);
-
         {
             use crate::runtime::impl_queue::{
                 EVENTS_DLQ_TOTAL, EVENTS_DRAIN_RETRIES_TOTAL, EVENTS_ENQUEUED_TOTAL,
@@ -1522,7 +1495,6 @@ impl RedDBServer {
                 body,
                 "reddb_events_drain_retries_total{{reason=\"queue_full\"}} {retries}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_events_dlq_total Total events routed to dead-letter queues."
@@ -1532,9 +1504,7 @@ impl RedDBServer {
         }
 
         crate::runtime::insert_table_lock::render(&mut body);
-
         crate::runtime::ai::metrics::render_ai_metrics(&mut body);
-
         {
             let (hits, misses, evicts) = self.runtime.result_cache_metrics();
             let _ = writeln!(
@@ -1556,17 +1526,13 @@ impl RedDBServer {
             let _ = writeln!(body, "# TYPE reddb_result_cache_evict_total counter");
             let _ = writeln!(body, "reddb_result_cache_evict_total {evicts}");
         }
-
         self.http_metrics().render_with_execution(
             &mut body,
             self.http_limiter(),
             self.execution_admission(),
         );
-
         self.http_request_metrics().render(&mut body);
-
         crate::server::resource_metrics::render_resource_metrics(&mut body, &self.runtime);
-
         {
             let (local_handled, forwarded_requests, doc_direct_partial_agg_legs) = self
                 .runtime
@@ -1599,7 +1565,6 @@ impl RedDBServer {
                 body,
                 "reddb_cluster_forwarded_requests_total {forwarded_requests}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_document_direct_partial_agg_legs_total Local/owner document partial-aggregation legs served via zero-copy borrowed RDOC fast path."
@@ -1628,7 +1593,6 @@ impl RedDBServer {
                 body,
                 "reddb_hypertable_zone_blocks_total {ht_zone_blocks_total}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_hypertable_zone_blocks_candidate_total Surviving candidate physical blocks scanned after hypertable zone-map pruning."
@@ -1641,7 +1605,6 @@ impl RedDBServer {
                 body,
                 "reddb_hypertable_zone_blocks_candidate_total {ht_zone_blocks_candidate_total}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_hypertable_projection_hits_total Hypertable SQL projection and block-fence cache hits."
@@ -1654,7 +1617,6 @@ impl RedDBServer {
                 body,
                 "reddb_hypertable_projection_hits_total {ht_projection_hits}"
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_hypertable_projection_rebuilds_total Hypertable SQL projection and block-fence builds/rebuilds."
@@ -1682,7 +1644,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_hits_total {}",
                 subtree.hits
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_grouped_hits_total Grouped covering B-Tree subtree summary hits."
@@ -1696,7 +1657,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_grouped_hits_total {}",
                 subtree.grouped_hits
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_prefix_range_hits_total Prefix-range covering B-Tree subtree summary hits."
@@ -1710,7 +1670,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_prefix_range_hits_total {}",
                 subtree.prefix_range_hits
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_interior_leaves_skipped_total Interior B-Tree leaves bypassed via subtree summaries."
@@ -1724,7 +1683,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_interior_leaves_skipped_total {}",
                 subtree.interior_leaves_skipped
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_boundary_leaves_visited_total Boundary B-Tree leaves scanned during subtree summary evaluation."
@@ -1738,7 +1696,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_boundary_leaves_visited_total {}",
                 subtree.boundary_leaves_visited
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_repaired_rows_total Overlay rows repaired on top of B-Tree subtree summaries."
@@ -1752,7 +1709,6 @@ impl RedDBServer {
                 "reddb_btree_subtree_summary_repaired_rows_total {}",
                 subtree.repaired_rows
             );
-
             let _ = writeln!(
                 body,
                 "# HELP reddb_btree_subtree_summary_fallbacks_total Total covering B-Tree subtree summary fallbacks across all reasons."

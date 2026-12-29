@@ -263,7 +263,6 @@ impl LeaseStore {
             }
             return Err(err);
         }
-
         match self.current(database_key)? {
             Some(observed)
                 if observed.holder_id == holder_id

@@ -39,7 +39,6 @@ impl ControlPlaneEntry {
             Self::OwnershipTransition(_) => ControlPlaneEntryKind::OwnershipTransition,
         }
     }
-
     #[must_use]
     pub fn payload(&self) -> &ControlPlanePayload {
         match self {

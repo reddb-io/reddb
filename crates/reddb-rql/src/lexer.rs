@@ -53,7 +53,6 @@ pub enum Token {
     Min,
     Max,
     Distinct,
-
     Vector,
     Search,
     Similar,
@@ -76,7 +75,6 @@ pub enum Token {
     Include,
     Metadata,
     Vectors,
-
     Insert,
     Into,
     Values,
@@ -106,12 +104,10 @@ pub enum Token {
     Cascade,
     Rename,
     Using,
-
     Node,
     Edge,
     Document,
     Kv,
-
     Timeseries,
     Retention,
     Queue,
@@ -123,7 +119,6 @@ pub enum Token {
     Ack,
     Nack,
     Priority,
-
     Neighborhood,
     ShortestPath,
     Centrality,
@@ -144,7 +139,6 @@ pub enum Token {
     Text,
     Fuzzy,
     MinScore,
-
     Begin,
     Commit,
     Rollback,
@@ -153,22 +147,17 @@ pub enum Token {
     Start,
     Transaction,
     Work,
-
     Vacuum,
     Analyze,
-
     Schema,
     Sequence,
     Increment,
-
     Copy,
     Header,
     Delimiter,
-
     View,
     Materialized,
     Refresh,
-
     Partition,
     Range,
     List,
@@ -176,38 +165,31 @@ pub enum Token {
     Attach,
     Detach,
     Of,
-
     Policy,
     Enable,
     Disable,
     Security,
     Row,
     Level,
-
     Foreign,
     Server,
     Wrapper,
     Options,
     Data,
-
     Sessionize,
     Gap,
-
     Over,
     Rows,
     Preceding,
     Following,
     Unbounded,
     Current,
-
     String(String),
     Integer(i64),
     Float(f64),
     JsonLiteral(String),
-
     Ident(String),
     QuotedIdent(String),
-
     Eq,
     Ne,
     Lt,
@@ -220,7 +202,6 @@ pub enum Token {
     Slash,
     Percent,
     Tilde,
-
     LParen,
     RParen,
     LBracket,
@@ -234,9 +215,7 @@ pub enum Token {
     Semi,
     Dollar,
     Question,
-
     FatArrow,
-
     Arrow,
     ArrowText,
     JsonContains,
@@ -248,7 +227,6 @@ pub enum Token {
     DotDot,
     Pipe,
     DoublePipe,
-
     Eof,
 }
 
@@ -641,7 +619,6 @@ impl<'a> Lexer<'a> {
             fold_identifiers: false,
         }
     }
-
     #[allow(dead_code)]
     pub(crate) fn max_identifier_chars(&self) -> usize {
         self.max_identifier_chars
@@ -680,7 +657,6 @@ impl<'a> Lexer<'a> {
         }
         self.chars.peek().copied()
     }
-
     #[allow(dead_code)]
     fn skip_whitespace(&mut self) {
         while let Some(ch) = self.peek() {
@@ -733,7 +709,6 @@ impl<'a> Lexer<'a> {
         }
         self.next_token_internal()
     }
-
     #[inline(always)]
     fn next_token_internal(&mut self) -> Result<SpannedRef<'a>, LexerError> {
         self.skip_whitespace_simple()?;
@@ -754,12 +729,10 @@ impl<'a> Lexer<'a> {
             end: self.position(),
         })
     }
-
     #[inline(always)]
     fn scan_symbol_or_number(&mut self, ch: char, start: Position) -> Result<Token, LexerError> {
         let token = match ch {
             '0'..='9' => self.scan_number()?,
-
             '=' => {
                 self.advance();
                 if self.peek() == Some('>') {
@@ -954,7 +927,6 @@ impl<'a> Lexer<'a> {
             if ch != quote && ch != '\\' {
                 continue;
             }
-
             let text = &self.input[segment..end];
             if ch == quote && self.peek() != Some(quote) {
                 if value.is_empty() {
@@ -1066,7 +1038,6 @@ impl<'a> Lexer<'a> {
             char_count += 1;
             self.advance();
         }
-
         let word = &self.input[start_pos.offset as usize..self.offset as usize];
         let mut upper_buf = [0u8; 32];
         if word.len() > upper_buf.len() || !word.is_ascii() {
@@ -1076,7 +1047,6 @@ impl<'a> Lexer<'a> {
         upper.copy_from_slice(word.as_bytes());
         upper.make_ascii_uppercase();
         let upper = std::str::from_utf8(upper).expect("invariant: upper_buf holds ASCII bytes");
-
         if let Some(token_ref) = lookup_upper_keyword_token(upper) {
             return Ok(token_ref);
         }
@@ -1195,7 +1165,6 @@ impl<'a> Lexer<'a> {
                     ));
                 }
             };
-
             let scanned_bytes = self.offset as usize - start_offset;
             if scanned_bytes > JSON_LITERAL_MAX_BYTES {
                 return Err(LexerError::new(

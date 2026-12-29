@@ -660,7 +660,6 @@ impl WalAppendQueue {
         references.relocate_on_lane(start_lsn, lane_id)?;
         Ok((tx_id, start_lsn, end_lsn, references))
     }
-
     #[allow(clippy::too_many_arguments)]
     fn enqueue_preframed_commit_batch(
         &self,
@@ -2033,7 +2032,6 @@ impl StoreCommitCoordinator {
         self.wait_until_durable_on_lane(0, commit_lsn, wal_bytes, false, None)?;
         Ok(())
     }
-
     #[allow(dead_code)]
     pub(super) fn append_durable_page_ownership(
         &self,
@@ -2041,7 +2039,6 @@ impl StoreCommitCoordinator {
     ) -> io::Result<()> {
         self.append_durable_page_ownership_batch(&[record])
     }
-
     #[allow(dead_code)]
     pub(super) fn append_durable_page_ownership_batch(
         &self,
@@ -2499,7 +2496,6 @@ impl StoreCommitCoordinator {
                 self.wal_format_version()?,
             );
         }
-
         primary.queue.reset(current);
         {
             let (state_lock, cond) = &*primary.state;
@@ -2513,7 +2509,6 @@ impl StoreCommitCoordinator {
             state.last_error = None;
             cond.notify_all();
         }
-
         let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         for (idx, lane) in self.lanes.iter().enumerate().skip(1) {
             let lane_boundary = if idx < boundary.lane_count {
@@ -3559,7 +3554,6 @@ impl StoreCommitCoordinator {
                     continue;
                 }
             }
-
             let mut chosen: Option<usize> = None;
             let mut min_tx_id = u64::MAX;
             for (idx, cursor) in cursors.iter().enumerate() {
@@ -3925,7 +3919,6 @@ impl StoreCommitCoordinator {
                         }
                         return Ok(());
                     }
-
                     if direct_leader_eligible && !state.flushing && !state.shutdown {
                         state.flushing = true;
                         if !ready && (!self.window.is_zero() || sync_coalesce_target >= 2) {
@@ -4109,7 +4102,6 @@ impl StoreCommitCoordinator {
             }
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     fn run_group_commit_loop(
         wal: Arc<WalMutex>,
@@ -4279,9 +4271,7 @@ impl StoreCommitCoordinator {
                 let drained_bytes = guard.pending_wal_bytes;
                 (guard.pending_target_lsn, drained_stmts, drained_bytes)
             };
-
             let _epoch = queue.epoch.read_recursive();
-
             let flush_started = Instant::now();
             let wave = queue.drain_ping_pong();
             let drained_count = wave.len().max(drained_stmts).max(1);
@@ -4304,7 +4294,6 @@ impl StoreCommitCoordinator {
                 super::commit_bench::probe(),
             );
             let flush_elapsed = flush_started.elapsed();
-
             let more_pending = queue.has_pending();
 
             let mut guard = state_lock.lock();
@@ -6111,7 +6100,6 @@ impl UnifiedStore {
     ) -> Result<Vec<Vec<u8>>, StoreError> {
         let name = Self::canonical_collection(name);
         let fv = self.format_version();
-
         let previous = self.get_collection(name);
         let new_manager = Arc::new(
             SegmentManager::with_config(name, self.config.manager_config.clone())
@@ -6405,7 +6393,6 @@ mod tests {
             coordinator.primary().queue.enqueue_bytes(&record, 0)
         };
         let wait = |end| coordinator.wait_until_durable_on_lane(0, end, 0, false, None);
-
         let first = append(1);
         let second = append(2);
         wait(first).expect("first sync");
@@ -6861,7 +6848,6 @@ mod tests {
         let first = delta(16);
         coordinator.append_single_record(first.clone()).unwrap();
         coordinator.truncate().expect("publish retained WAL");
-
         let large = delta(300 * 1024);
         let last = delta(32);
         coordinator.append_single_record(large.clone()).unwrap();
@@ -7066,7 +7052,6 @@ mod tests {
             begun + 2,
             "a retirement of a published generation was not awaited"
         );
-
         let records: Vec<_> = WalReader::open(&wal_path)
             .expect("read WAL")
             .iter()
@@ -7218,7 +7203,6 @@ mod tests {
                     "a reservation or a page image waited for its own sync"
                 );
             }
-
             pager.flush().expect("flush");
             assert!(
                 coordinator.deferred_ownership.lock().is_none(),
@@ -7774,7 +7758,6 @@ mod tests {
             let first = manifest();
             assert_eq!(first.wal_live_bytes, 0);
             assert_eq!(first.wal_region_bytes, 2 * 1024 * 1024);
-
             let mut previous = first;
             let mut id = 1;
             loop {
@@ -8015,7 +7998,6 @@ mod tests {
             None,
         );
         assert_eq!(capped, EMBEDDED_WAL_DYNAMIC_MAX_BYTES);
-
         assert_eq!(
             compute_embedded_wal_growth_capacity(
                 400 * 1024,
@@ -8088,7 +8070,6 @@ mod tests {
                 before_detach + 1,
                 "detaching 4x256 chunks must issue ONE durability sync ({mode:?})"
             );
-
             let records: Vec<_> = WalReader::open(&wal_path)
                 .expect("read WAL")
                 .iter()
@@ -9116,7 +9097,6 @@ mod tests {
         for h in handles {
             h.join().expect("writer thread");
         }
-
         let fsyncs = coord.fsync_count();
         assert!(fsyncs > 0, "expected at least one fsync, got {fsyncs}");
         assert!(
@@ -9163,7 +9143,6 @@ mod tests {
         for h in handles {
             h.join().expect("writer thread");
         }
-
         let fsyncs = coord.fsync_count();
         assert!(fsyncs >= 1, "expected at least one fsync, got {fsyncs}");
 
@@ -9181,7 +9160,6 @@ mod tests {
             StoreCommitCoordinator::resolve_window(&cfg),
             Duration::from_micros(DEFAULT_ADAPTIVE_WINDOW_US)
         );
-
         let cfg_ms = GroupCommitOptions {
             window_ms: 5,
             window_us_override: Some(0),
@@ -9191,7 +9169,6 @@ mod tests {
             StoreCommitCoordinator::resolve_window(&cfg_ms),
             Duration::from_millis(5)
         );
-
         let cfg_nvme = GroupCommitOptions {
             window_us_override: Some(0),
             ..GroupCommitOptions::default()
@@ -9200,7 +9177,6 @@ mod tests {
             StoreCommitCoordinator::resolve_window(&cfg_nvme),
             Duration::ZERO
         );
-
         std::env::set_var("REDDB_GROUP_COMMIT_WINDOW_US", "750");
         assert_eq!(
             StoreCommitCoordinator::resolve_window(&cfg),
@@ -9210,7 +9186,6 @@ mod tests {
             StoreCommitCoordinator::resolve_window(&cfg_ms),
             Duration::from_micros(750)
         );
-
         std::env::set_var("REDDB_GROUP_COMMIT_WINDOW_US", "0");
         assert_eq!(
             StoreCommitCoordinator::resolve_window(&cfg),
@@ -9299,7 +9274,6 @@ mod tests {
             wal_prealloc_bytes: Some(4 * 1024 * 1024),
             ..UnifiedStoreConfig::default()
         };
-
         let store = Arc::new(UnifiedStore::open_with_config(&path, config_4).expect("open 4-lane"));
         assert_eq!(
             store.commit.as_ref().expect("commit").wal_lane_count(),
@@ -9334,7 +9308,6 @@ mod tests {
         for h in handles {
             h.join().expect("writer thread");
         }
-
         let orders_mgr = store.get_collection("orders").expect("orders manager");
         for id in (1..=(THREADS as u64 * PER_THREAD)).step_by(2) {
             let mut entity = UnifiedEntity::table_row(EntityId::new(id), "orders", id, vec![]);
@@ -9355,7 +9328,6 @@ mod tests {
             active_lanes >= 2,
             "expected concurrent inserts to distribute across multiple WAL lanes, got {lane_fsyncs:?}"
         );
-
         let watermark = commit.durable_commit_seq();
         assert!(watermark > 0, "durable_commit_seq must advance");
         let batches = commit
@@ -9380,7 +9352,6 @@ mod tests {
             distinct_tail_lanes.len() >= 2,
             "tail stream must merge batches from multiple lanes, saw {distinct_tail_lanes:?}"
         );
-
         drop(store);
         let config_1 = UnifiedStoreConfig {
             durability_mode: DurabilityMode::WalDurableGrouped,
@@ -9402,7 +9373,6 @@ mod tests {
             };
             assert_eq!(row.columns[1], Value::text(expected_tag));
         }
-
         recovered.persist().expect("checkpoint after recovery");
         drop(recovered);
         let final_store =
@@ -9525,7 +9495,6 @@ mod bounded_wal_replay_tests {
             durability_mode: DurabilityMode::WalDurableGrouped,
             ..UnifiedStoreConfig::default()
         };
-
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open G0");
             store
@@ -9541,7 +9510,6 @@ mod bounded_wal_replay_tests {
             }
             store.persist().expect("persist G0");
         }
-
         let unbounded_resident_bytes: u64;
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open writer");
@@ -9549,7 +9517,6 @@ mod bounded_wal_replay_tests {
             store
                 .create_collection("documents")
                 .expect("create documents");
-
             for id in 1..=1200u64 {
                 let xmax = if id % 10 == 0 { 5000 + id } else { 0 };
                 store
@@ -9559,14 +9526,12 @@ mod bounded_wal_replay_tests {
                     )
                     .expect("insert event");
             }
-
             let bulk_docs: Vec<UnifiedEntity> = (1..=400u64)
                 .map(|id| make_named_row("documents", id, "bulk", 8 * 1024, 2000 + id, 0))
                 .collect();
             store
                 .bulk_insert("documents", bulk_docs)
                 .expect("bulk insert documents");
-
             let events_mgr = store.get_collection("events").expect("events manager");
             for id in 1..=50u64 {
                 let updated = make_named_row("events", id, "updated_v2", 8 * 1024, 3000 + id, 0);
@@ -9606,7 +9571,6 @@ mod bounded_wal_replay_tests {
                 "fixture must exceed 2x budget ({budget}); got {unbounded_resident_bytes}"
             );
         }
-
         let wal_path = reddb_file::layout::unified_wal_path(&path);
         let wal_size_before = std::fs::metadata(&wal_path).expect("wal exists").len();
         assert!(wal_size_before > budget, "WAL should be multi-MB");
@@ -9630,7 +9594,6 @@ mod bounded_wal_replay_tests {
                 15,
                 "{label}: seed_col count"
             );
-
             for id in [1u64, 25, 50] {
                 let e = store
                     .get("events", EntityId::new(id))
@@ -9700,7 +9663,6 @@ mod bounded_wal_replay_tests {
                 );
             }
         };
-
         let (pass1_flushes, pass1_peak) = {
             let reopened =
                 UnifiedStore::open_with_config(&path, config.clone()).expect("recovery pass 1");
@@ -9732,7 +9694,6 @@ mod bounded_wal_replay_tests {
             verify_all(&reopened, "pass1");
             (flushes, peak)
         };
-
         {
             let reopened2 =
                 UnifiedStore::open_with_config(&path, config.clone()).expect("recovery pass 2");
@@ -9746,10 +9707,8 @@ mod bounded_wal_replay_tests {
                 "re-replay peak resident bytes ({peak2}) must stay below budget ({budget})"
             );
             verify_all(&reopened2, "pass2");
-
             reopened2.persist().expect("final persist after recovery");
         }
-
         let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub_paged");
         assert!(
             scrub.trees.findings.is_empty(),
@@ -9760,7 +9719,6 @@ mod bounded_wal_replay_tests {
             scrub.unclassified_pages, 0,
             "scrub reported unclassified pages after bounded replay + idempotent re-replay"
         );
-
         {
             let clean =
                 UnifiedStore::open_with_config(&path, config).expect("clean reopen after persist");
@@ -9814,7 +9772,6 @@ mod bounded_wal_replay_tests {
             durability_mode: DurabilityMode::Strict,
             ..UnifiedStoreConfig::default()
         };
-
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
             store.create_collection("logs").expect("create logs");
@@ -9827,7 +9784,6 @@ mod bounded_wal_replay_tests {
                     .expect("insert log");
             }
         }
-
         let wal_path = reddb_file::layout::unified_wal_path(&path);
         let append_offset = WalReader::open(&wal_path)
             .expect("wal reader")
@@ -9849,7 +9805,6 @@ mod bounded_wal_replay_tests {
             .expect("write torn frame");
             file.sync_all().expect("sync torn tail");
         }
-
         {
             let reopened =
                 UnifiedStore::open_with_config(&path, config.clone()).expect("recover torn tail");
@@ -9871,7 +9826,6 @@ mod bounded_wal_replay_tests {
                 .persist()
                 .expect("persist after torn tail recovery");
         }
-
         let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub torn tail");
         assert!(
             scrub.trees.findings.is_empty(),
@@ -9898,7 +9852,6 @@ mod bounded_wal_replay_tests {
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
             store.create_collection("items").expect("create");
-
             let scope = store.begin_deferred_fsync_scope();
             let row1 = UnifiedEntity::new(
                 EntityId::new(1),
@@ -9914,7 +9867,6 @@ mod bounded_wal_replay_tests {
             store
                 .complete_deferred_fsyncs(pending)
                 .expect("complete deferred fsync");
-
             {
                 let _early_drop_scope = store.begin_deferred_fsync_scope();
                 let row2 = UnifiedEntity::new(
@@ -9929,7 +9881,6 @@ mod bounded_wal_replay_tests {
             }
             assert!(DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_none()));
         }
-
         let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
         assert_eq!(reopened.get_collection("items").expect("items").count(), 2);
         assert!(reopened.get("items", EntityId::new(1)).is_some());
@@ -9967,7 +9918,6 @@ mod bounded_wal_replay_tests {
                     .expect("flush seed");
             }
             let next_id_after_seed = store.next_entity_id_snapshot();
-
             for lsn in 2..=10u64 {
                 let _pub_lock = store.vault_publication_lock.lock();
                 let capture = StoreWalCaptureGuard::begin(None);
@@ -10007,7 +9957,6 @@ mod bounded_wal_replay_tests {
                 10
             );
         }
-
         let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
         assert_eq!(
             reopened
@@ -10076,7 +10025,6 @@ mod bounded_wal_replay_tests {
             group_commit: group,
             ..UnifiedStoreConfig::default()
         };
-
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open async");
             store.create_collection("telemetry").expect("create");
@@ -10093,7 +10041,6 @@ mod bounded_wal_replay_tests {
                 fsyncs_small < 50,
                 "async_window should coalesce 200 small writes into far fewer fsyncs, got {fsyncs_small}"
             );
-
             for id in 201..=240u64 {
                 store
                     .insert(
@@ -10114,7 +10061,6 @@ mod bounded_wal_replay_tests {
                 );
             }
         }
-
         let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen async");
         assert_eq!(
             reopened
@@ -10139,7 +10085,6 @@ mod bounded_wal_replay_tests {
                 rt.db().store().effective_durability_mode(),
                 DurabilityMode::WalDurableGrouped
             );
-
             assert!(rt
                 .execute_query(
                     "CREATE TABLE bad_dur (id INT PRIMARY KEY) WITH (durability = 'async_window(0)')"
@@ -10148,7 +10093,6 @@ mod bounded_wal_replay_tests {
             assert!(rt
                 .execute_query("SET CONFIG durability.mode = 'not_a_mode'")
                 .is_err());
-
             rt.execute_query(
                 "CREATE TABLE fast_events (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(50)')",
             )
@@ -10163,7 +10107,6 @@ mod bounded_wal_replay_tests {
                 rt.db().store().collection_async_window_ms("strict_orders"),
                 None
             );
-
             let commit = rt
                 .db()
                 .store()
@@ -10183,7 +10126,6 @@ mod bounded_wal_replay_tests {
                 fast_fsyncs < 20,
                 "per-collection async_window(50) should batch 40 inserts into far fewer fsyncs, got {fast_fsyncs}"
             );
-
             let before_strict = commit.fsync_count();
             for i in 1..=3 {
                 rt.execute_query(&format!(
@@ -10196,7 +10138,6 @@ mod bounded_wal_replay_tests {
                 strict_fsyncs >= 3,
                 "strict ACID table must remain synchronously durable alongside async_window table, got {strict_fsyncs}"
             );
-
             rt.execute_query("SET CONFIG durability.mode = 'async_window(100)'")
                 .expect("switch to live async_window");
             assert_eq!(
@@ -10212,7 +10153,6 @@ mod bounded_wal_replay_tests {
                 DurabilityMode::WalDurableGrouped
             );
         }
-
         {
             let rt = crate::runtime::RedDBRuntime::with_options(options).expect("reopen");
             assert_eq!(
@@ -10255,7 +10195,6 @@ mod bounded_wal_replay_tests {
             )
             .expect("open commit coordinator"),
         );
-
         for i in 0..4 {
             let action = StoreWalAction::CreateCollection {
                 name: format!("solo_{i}"),
@@ -10266,7 +10205,6 @@ mod bounded_wal_replay_tests {
         }
         assert_eq!(coord.primary().predictor.predicted_writers(), 1);
         assert!(coord.primary().predictor.ewma_fsync_us() > 0);
-
         let before_burst = coord.fsync_count();
         const WRITERS: usize = 8;
         const ROUNDS: usize = 16;
@@ -10373,7 +10311,6 @@ mod bounded_wal_replay_tests {
             .expect("create strict_tbl");
         let store = rt.db().store();
         let baseline = store.wal_fsync_count();
-
         for seq in 1u64..=24 {
             let entity = UnifiedEntity::new(
                 EntityId::new(10_000 + seq),
@@ -10422,7 +10359,6 @@ mod bounded_wal_replay_tests {
             "async-window hot-mirror batches with range cursor must not fsync per batch (got {} fsyncs for 24 batches)",
             after_fast.saturating_sub(baseline)
         );
-
         let before_reset = store.wal_fsync_count();
         {
             let pending = {
@@ -10446,7 +10382,6 @@ mod bounded_wal_replay_tests {
             store.wal_fsync_count() > before_reset,
             "standalone range cursor reset must remain synchronously durable"
         );
-
         let before_strict = store.wal_fsync_count();
         for seq in 1u64..=3 {
             let entity = UnifiedEntity::new(
@@ -10565,7 +10500,6 @@ mod bounded_wal_replay_tests {
         let opts = crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options");
         let rt = crate::RedDBRuntime::with_options(opts.clone()).expect("open embedded runtime");
         rt.execute_query("CREATE KV bench_kv").expect("create kv");
-
         let vals_plain: String = (0..50)
             .map(|i| format!("('k_{i:03}', 'val_{i:03}')"))
             .collect::<Vec<_>>()
@@ -10586,7 +10520,6 @@ mod bounded_wal_replay_tests {
             delta_plain <= 2,
             "50-row KV INSERT must commit in 1 WAL flush (or 1 overflow snapshot), got {delta_plain}"
         );
-
         let vals_ttl: String = (0..50)
             .map(|i| format!("('ttl_{i:03}', 'tval_{i:03}')"))
             .collect::<Vec<_>>()
@@ -10604,7 +10537,6 @@ mod bounded_wal_replay_tests {
             delta_ttl <= 2,
             "50-row KV INSERT WITH TTL must commit in 1 WAL flush, got {delta_ttl}"
         );
-
         drop(rt);
         let reopened = crate::RedDBRuntime::with_options(
             crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
@@ -10636,14 +10568,12 @@ mod bounded_wal_replay_tests {
         rt.execute_query("CREATE KV bench_kv").expect("create kv");
         rt.execute_query("CREATE TABLE bench_tbl (id INT PRIMARY KEY, body TEXT)")
             .expect("create table");
-
         rt.execute_query("SET CONFIG durability.mode = 'async_window(1000)'")
             .expect("set async_window");
         assert_eq!(
             rt.db().store().effective_durability_mode(),
             DurabilityMode::Async
         );
-
         let before = rt.db().store().wal_fsync_count();
         for i in 0..100 {
             rt.execute_query(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"))
@@ -10658,7 +10588,6 @@ mod bounded_wal_replay_tests {
             during_window <= 2,
             "200 embedded async_window(1000) writes must not fsync per op (got {during_window})"
         );
-
         rt.execute_query("SET CONFIG durability.mode = 'sync'")
             .expect("set sync");
         assert_eq!(
@@ -10669,7 +10598,6 @@ mod bounded_wal_replay_tests {
             rt.db().store().wal_fsync_count() > before,
             "tightening from async_window to sync must flush buffered writes durably"
         );
-
         rt.execute_query("SET CONFIG durability.mode = 'async_window(40)'")
             .expect("set short async_window");
         let before_timer = rt.db().store().wal_fsync_count();
@@ -10685,7 +10613,6 @@ mod bounded_wal_replay_tests {
             rt.db().store().wal_fsync_count() > before_timer,
             "embedded async_window(40) timer must flush idle buffered writes"
         );
-
         drop(rt);
         let reopened = crate::RedDBRuntime::with_options(
             crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
@@ -10716,7 +10643,6 @@ mod bounded_wal_replay_tests {
         config.wal_lanes = Some(4);
         let store =
             Arc::new(UnifiedStore::open_with_config(&db_path, config.clone()).expect("open"));
-
         let mut cols = Vec::new();
         let mut stripes = std::collections::HashSet::new();
         for idx in 0..10_000 {
@@ -10731,7 +10657,6 @@ mod bounded_wal_replay_tests {
             }
         }
         assert_eq!(cols.len(), 4);
-
         assert!(store.can_use_collection_publication_fence(&cols[0]));
         assert!(!store.can_use_collection_publication_fence("red.system.config"));
         {
@@ -10749,7 +10674,6 @@ mod bounded_wal_replay_tests {
                 .vault_publication_lock
                 .is_exclusively_owned_by_current_thread());
         }
-
         store
             .set_live_durability(DurabilityMode::Strict, None)
             .expect("switch to strict");
@@ -10758,7 +10682,6 @@ mod bounded_wal_replay_tests {
             .set_live_durability(DurabilityMode::WalDurableGrouped, None)
             .expect("switch back to grouped");
         assert!(store.can_use_collection_publication_fence(&cols[0]));
-
         const THREADS_PER_COL: usize = 2;
         const SINGLE_ROWS: usize = 25;
         const BULK_ROWS: usize = 20;
@@ -10821,7 +10744,6 @@ mod bounded_wal_replay_tests {
                 "live row count mismatch before reopen for {col}"
             );
         }
-
         assert_eq!(
             store.ensure_result_cache_epoch().expect("activate epoch"),
             1
@@ -10946,7 +10868,6 @@ mod bounded_wal_replay_tests {
             .stop_background_tasks_for_test();
         rt.flush().expect("final checkpoint");
         drop(rt);
-
         let report = crate::storage::compact::scrub_paged(&db_path).expect("scrub_paged");
         assert!(
             report.trees.findings.is_empty(),

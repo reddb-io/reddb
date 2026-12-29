@@ -162,7 +162,6 @@ impl RollbackCoordinator {
             primary_addr: req.new_primary_addr.clone(),
             term: req.new_term,
         };
-
         if !plan.has_divergent_tail() {
             tx.rejoin_as_replica(&req.new_primary_addr, req.new_term);
             return Ok(RollbackOutcome {
@@ -173,7 +172,6 @@ impl RollbackCoordinator {
                 role,
             });
         }
-
         let records = tx.read_divergent_tail(plan.recover_to_lsn, plan.local_frontier);
         let tail = DivergentTail {
             common_point_lsn: plan.recover_to_lsn,
@@ -183,13 +181,11 @@ impl RollbackCoordinator {
         let rollback_file = tx
             .persist_rollback_file(&tail)
             .map_err(|reason| RollbackError::TailPersistFailed { reason })?;
-
         tx.recover_to_lsn(plan.recover_to_lsn)
             .map_err(|reason| RollbackError::RecoverFailed {
                 target_lsn: plan.recover_to_lsn,
                 reason,
             })?;
-
         tx.emit_rollback_event(RollbackEvent {
             common_point_lsn: plan.recover_to_lsn,
             tail_to_lsn: plan.local_frontier,
@@ -199,7 +195,6 @@ impl RollbackCoordinator {
             new_primary_addr: req.new_primary_addr.clone(),
             new_term: req.new_term,
         });
-
         tx.rejoin_as_replica(&req.new_primary_addr, req.new_term);
 
         Ok(RollbackOutcome {
@@ -346,11 +341,9 @@ mod tests {
         let mut tx = FakeTransport::new(tail(&[201, 210, 230], 7));
         let outcome =
             RollbackCoordinator::run(&request(230, 200, 200), &mut tx).expect("rollback succeeds");
-
         assert_eq!(outcome.recovered_to_lsn, 200);
         assert_eq!(outcome.tail_lsns, 30);
         assert!(outcome.rolled_back_tail());
-
         let persisted = tx.persisted.as_ref().expect("tail persisted");
         assert_eq!(persisted.common_point_lsn, 200);
         assert_eq!(persisted.to_lsn, 230);
@@ -359,9 +352,7 @@ mod tests {
             outcome.rollback_file.as_deref(),
             Some("/data/rollback/lsn-200-230.rbk")
         );
-
         assert_eq!(tx.recovered_to, Some(200));
-
         assert!(outcome.event_fired);
         let ev = tx.emitted.as_ref().expect("event emitted");
         assert_eq!(ev.common_point_lsn, 200);
@@ -370,7 +361,6 @@ mod tests {
         assert_eq!(ev.commit_watermark, 200);
         assert_eq!(ev.rollback_file, "/data/rollback/lsn-200-230.rbk");
         assert_eq!(ev.new_term, 8);
-
         assert_eq!(tx.rejoined, Some(("http://node-b:55055".to_string(), 8)));
         assert_eq!(
             outcome.role,
@@ -379,7 +369,6 @@ mod tests {
                 term: 8,
             }
         );
-
         assert_eq!(
             tx.order,
             vec!["read", "persist", "recover", "emit", "rejoin"]
@@ -420,7 +409,6 @@ mod tests {
         let err = RollbackCoordinator::run(&request(300, 150, 200), &mut tx)
             .expect_err("must refuse to cross the watermark");
         assert!(matches!(err, RollbackError::WatermarkViolation { .. }));
-
         assert!(tx.persisted.is_none());
         assert!(tx.recovered_to.is_none());
         assert!(tx.emitted.is_none());
@@ -435,7 +423,6 @@ mod tests {
         let err = RollbackCoordinator::run(&request(230, 200, 200), &mut tx)
             .expect_err("must abort when persist fails");
         assert!(matches!(err, RollbackError::TailPersistFailed { .. }));
-
         assert!(tx.recovered_to.is_none(), "must not roll back the timeline");
         assert!(tx.emitted.is_none());
         assert!(tx.rejoined.is_none());
@@ -452,7 +439,6 @@ mod tests {
             RollbackError::RecoverFailed { target_lsn, .. } => assert_eq!(target_lsn, 200),
             other => panic!("expected RecoverFailed, got {other:?}"),
         }
-
         assert!(tx.persisted.is_some(), "tail preserved before recover");
         assert!(
             tx.emitted.is_none(),

@@ -3292,7 +3292,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
                 .contains_key("record_id"));
         }
     }
-
     let manifest = source
         .with_file_name("source.rdb.ops")
         .join("manifest.json");
@@ -3315,7 +3314,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     assert!(salvage_paged_indexes(&source, &rejected).is_err());
     assert!(!rejected.exists());
     std::fs::write(&manifest, manifest_bytes).unwrap();
-
     let pager = Pager::open(
         &source,
         PagerConfig {
@@ -3347,7 +3345,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     pager.update_physical_header(physical).unwrap();
     pager.sync().unwrap();
     drop(pager);
-
     let pager = Pager::open(
         &source,
         PagerConfig {
@@ -3404,7 +3401,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     assert_eq!(rows, expected);
     runtime.graceful_shutdown(false).expect("close");
     drop(runtime);
-
     let intact = std::fs::read(&source).unwrap();
     damage_page(&source, rows_root);
     let damaged_rows = std::fs::read(&source).unwrap();
@@ -3414,7 +3410,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     assert!(!rejected.exists());
     assert_eq!(std::fs::read(&source).unwrap(), damaged_rows);
     std::fs::write(&source, &intact).unwrap();
-
     let pager = Pager::open(
         &source,
         PagerConfig {
@@ -3433,7 +3428,6 @@ fn salvage_rebuilds_corrupt_secondary_index_from_verified_rows() {
     assert!(err.to_string().contains("unclassified"), "{err}");
     assert!(!rejected.join("source.rdb").exists());
     assert_eq!(std::fs::read(&source).unwrap(), unclassified);
-
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -3558,7 +3552,6 @@ fn salvage_rebuilds_valid_crc_indexes_only_with_intact_generation_authority() {
                 .graceful_shutdown(false)
                 .expect("checkpoint rebuilt indexes");
         }
-
         let proof_root = proofs[&root].reference.page_id;
         let mut proof_page = pager.read_page(proof_root).expect("proof node");
         proof_page.as_bytes_mut()[100] ^= 1;

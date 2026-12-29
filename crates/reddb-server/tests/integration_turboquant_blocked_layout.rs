@@ -118,7 +118,6 @@ fn scalar_scorer_produces_deterministic_golden_scores() {
     let scores = codec.score_many(&[1.0, 0.0, 0.0, 0.0], &storage, DistanceMetric::Cosine);
     let scores_again = codec.score_many(&[1.0, 0.0, 0.0, 0.0], &storage, DistanceMetric::Cosine);
     assert_eq!(scores, scores_again, "scalar scorer must be deterministic");
-
     let valid_lanes: Vec<f32> = (0..dataset.len())
         .map(|lane| scores[0 * BLOCK_LANES + lane])
         .collect();

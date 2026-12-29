@@ -170,7 +170,6 @@ impl RedDBRuntime {
         }
         drop(publication);
         self.send_logged_records(last_lsn)?;
-
         if config.mode == EcMode::Sync {
             let result = self.consolidate_counter(&config, Some(target_id))?;
             if let Some(error) = result.error {

@@ -115,7 +115,6 @@ pub fn push_json_tokens(tokens: &mut BTreeSet<String>, bytes: &[u8]) {
             }
         }
     }
-
     if let Some(value) = reddb_types::document_body_codec::decode_container_to_json(bytes) {
         let mut budget = MAX_JSON_TOKEN_BUDGET;
         collect(&value, tokens, &mut budget);

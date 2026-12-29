@@ -139,7 +139,6 @@ fn compute_window_column<H: WindowHost>(
 ) -> Result<(), H::Error> {
     let upper = func_name.to_uppercase();
     let row_count = records.len();
-
     let partition_keys: Vec<Vec<CanonicalKey>> = records
         .iter()
         .map(|rec| {
@@ -175,7 +174,6 @@ fn compute_window_column<H: WindowHost>(
                 .collect::<Result<Vec<_>, H::Error>>()
         })
         .collect::<Result<Vec<_>, H::Error>>()?;
-
     let mut groups: HashMap<Vec<CanonicalKey>, Vec<usize>> = HashMap::new();
     let mut group_order: Vec<Vec<CanonicalKey>> = Vec::new();
     for (i, key) in partition_keys.iter().enumerate() {
@@ -207,7 +205,6 @@ fn compute_window_column<H: WindowHost>(
     }
 
     let mut results: Vec<Value> = vec![Value::Null; row_count];
-
     let agg_src_values: Vec<Value> =
         if matches!(upper.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT") {
             match args.first() {

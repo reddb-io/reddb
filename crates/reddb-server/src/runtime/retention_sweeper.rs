@@ -1008,7 +1008,6 @@ mod tests {
                         ))
                         .expect("create table");
                     }
-
                     for chunk in 0..16i64 {
                         let base = chunk * 256;
                         let vals: Vec<String> = (0..256i64)
@@ -1024,16 +1023,13 @@ mod tests {
                         ))
                         .expect("insert live batch");
                     }
-
                     if matches!(layout, StorageLayout::PagedOverlay) {
                         rt.checkpoint().expect("checkpoint base before overlay");
                     }
-
                     rt.execute_query(&format!(
                         "INSERT INTO {coll} (id, ts, grp, val) VALUES (999999, 1700000099999000000, 0, 999999) WITH EXPIRES AT 1000"
                     ))
                     .expect("insert expired sentinel");
-
                     if matches!(layout, StorageLayout::Paged) {
                         rt.checkpoint().expect("checkpoint paged with sentinel");
                     }
@@ -1066,7 +1062,6 @@ mod tests {
                             global_mx, 4_095,
                             "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` GROUP BY max resurrected 999999"
                         );
-
                         let top10 = rt
                             .execute_query(&format!(
                                 "SELECT val FROM {coll} ORDER BY val DESC LIMIT 10"
@@ -1078,7 +1073,6 @@ mod tests {
                             Some(&Value::Integer(4_095)),
                             "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` Top-10 resurrected sentinel"
                         );
-
                         let sent = rt
                             .execute_query(&format!("SELECT id, val FROM {coll} WHERE id = 999999"))
                             .expect("sentinel select");
@@ -1086,18 +1080,15 @@ mod tests {
                             sent.result.records.is_empty(),
                             "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` sentinel SELECT resurrected row"
                         );
-
                         assert_eq!(
                             single_int(&rt, &format!("SELECT COUNT(*) AS n FROM {coll}"), "n"),
                             4_096,
                             "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` COUNT(*) resurrected sentinel"
                         );
                     };
-
                     set_current_connection_id(101);
                     rt.execute_query(begin_sql).expect("begin session A");
                     check_snapshot_reads("pre-sweep");
-
                     set_current_connection_id(202);
                     let swept1 = rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000);
                     assert_eq!(swept1, 1, "first sweep must sweep the 1 expired sentinel");
@@ -1120,7 +1111,6 @@ mod tests {
                         swept2, 0,
                         "sweeper must NOT re-sweep already-swept row twice"
                     );
-
                     set_current_connection_id(101);
                     check_snapshot_reads("post-sweep-same-snapshot");
                     rt.execute_query("COMMIT").expect("commit session A");
@@ -1149,12 +1139,10 @@ mod tests {
             rt.execute_query("KV PUT b95_kv.expired = 'ghost' EXPIRE 1ms")
                 .expect("put expired");
             std::thread::sleep(std::time::Duration::from_millis(15));
-
             set_current_connection_id(301);
             rt.execute_query("BEGIN").expect("begin kv session A");
             let pre = rt.execute_query("KV LIST b95_kv").expect("kv list pre");
             assert_eq!(pre.result.records.len(), 1);
-
             set_current_connection_id(302);
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1168,7 +1156,6 @@ mod tests {
                 0,
                 "sweeper must not re-sweep kv row"
             );
-
             set_current_connection_id(301);
             let post = rt.execute_query("KV LIST b95_kv").expect("kv list post");
             assert_eq!(
@@ -1178,7 +1165,6 @@ mod tests {
             );
             rt.execute_query("COMMIT").expect("commit kv session A");
             clear_current_connection_id();
-
             rt.execute_query("CREATE TABLE b95_reopen_tbl (id INTEGER PRIMARY KEY, val INTEGER)")
                 .expect("create reopen tbl");
             let mut batch = String::from("INSERT INTO b95_reopen_tbl (id, val) VALUES ");
@@ -1248,7 +1234,6 @@ mod tests {
             .expect("commit post-reopen");
         clear_current_connection_id();
         drop(reopened);
-
         let resident_path = dir.path().join("b95_reopen_resident.rdb");
         let resident_opts =
             crate::api::RedDBOptions::persistent(&resident_path).with_bounded_disk_residency(false);

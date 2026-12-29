@@ -149,7 +149,6 @@ async fn injected_auth_opens_session_without_ui_sending_token() {
         .await
         .expect("ws connects");
     let mut buf = Vec::new();
-
     let auth_reply = ui_handshake_without_token(&mut ws, &mut buf).await;
     assert_eq!(
         auth_reply.kind,
@@ -163,7 +162,6 @@ async fn injected_auth_opens_session_without_ui_sending_token() {
         body.contains("alice"),
         "session must be the token's principal (alice), got: {body}"
     );
-
     send_frame(
         &mut ws,
         &build_query_frame(10, "CREATE TABLE widgets (id INTEGER, name TEXT)")
@@ -199,7 +197,6 @@ async fn auth_enabled_db_rejects_anonymous_without_injection() {
         .await
         .expect("ws connects");
     let mut buf = Vec::new();
-
     ws.send(Message::Binary(Bytes::from(vec![
         REDWIRE_MAGIC,
         MAX_KNOWN_MINOR_VERSION,
@@ -314,7 +311,6 @@ async fn handoff_server_yields_token_once_via_nonce_url() {
         url.contains("/handoff/"),
         "handoff URL is the nonce-keyed path: {url}"
     );
-
     let path = url.split(&handoff.local_addr().to_string()).nth(1).unwrap();
     let first = http_get(handoff.local_addr(), path).await;
     assert!(
@@ -326,14 +322,12 @@ async fn handoff_server_yields_token_once_via_nonce_url() {
         handoff.is_consumed(),
         "the secret is consumed after one fetch"
     );
-
     let second = http_get(handoff.local_addr(), path).await;
     assert!(
         second.starts_with("HTTP/1.1 404"),
         "second fetch must be 404 (single-use): {second}"
     );
     assert!(!second.contains(&token), "a replay must not leak the token");
-
     let wrong = http_get(handoff.local_addr(), "/handoff/deadbeef").await;
     assert!(wrong.starts_with("HTTP/1.1 404"), "wrong nonce is 404");
 

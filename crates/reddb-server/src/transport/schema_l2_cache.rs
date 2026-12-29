@@ -90,10 +90,8 @@ where
         if let Some(hit) = self.get(&key) {
             return Ok(hit);
         }
-
         let key_lock = self.acquire_key_lock(&key);
         let _singleflight_guard = key_lock.lock();
-
         let snapshot_gen = {
             let guard = self.map.read();
             if let Some(entry) = guard.entries.get(&key) {
@@ -117,7 +115,6 @@ where
                 return Err(err);
             }
         };
-
         {
             let mut guard = self.map.write();
             if guard.global_generation == snapshot_gen {

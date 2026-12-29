@@ -58,7 +58,6 @@ fn persistent_reopen_restores_indexed_query_results() {
         "after restart, BTREE range must still return correct rows: got {}",
         range.result.records.len()
     );
-
     let explain = rt
         .execute_query("EXPLAIN SELECT * FROM users WHERE city = 'NYC'")
         .unwrap();

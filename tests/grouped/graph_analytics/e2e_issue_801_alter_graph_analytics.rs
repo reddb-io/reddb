@@ -9,11 +9,9 @@ use support::PersistentDbPath;
 fn add_then_drop_analytics_round_trips_the_view() {
     let db = PersistentDbPath::new("issue_801_add_drop_matrix");
     let rt = db.open_runtime();
-
     rt.execute_query("CREATE GRAPH g")
         .expect("create graph without analytics");
     build_two_clusters(&rt);
-
     let err = rt
         .execute_query("SELECT * FROM g.communities")
         .expect_err("communities not enabled yet");
@@ -21,7 +19,6 @@ fn add_then_drop_analytics_round_trips_the_view() {
         format!("{err:?}").contains("not enabled"),
         "expected not-enabled error before ADD, got: {err:?}"
     );
-
     rt.execute_query("ALTER GRAPH g ADD ANALYTICS (communities)")
         .expect("add communities analytics");
     assert_eq!(enabled_outputs(&rt), vec![AnalyticsOutput::Communities]);
@@ -29,7 +26,6 @@ fn add_then_drop_analytics_round_trips_the_view() {
     let view = run_view(&rt, "SELECT * FROM g.communities");
     assert_eq!(view.columns, vec!["node_id", "community_id"]);
     assert_eq!(view.records.len(), 6, "all six nodes assigned a community");
-
     rt.execute_query("ALTER GRAPH g DROP ANALYTICS communities")
         .expect("drop communities analytics");
     assert!(enabled_outputs(&rt).is_empty(), "config emptied after drop");
@@ -52,7 +48,6 @@ fn add_analytics_is_idempotent() {
         "ALTER GRAPH g ADD ANALYTICS (communities (using = louvain, resolution = 1.5))",
     )
     .expect("add communities");
-
     rt.execute_query("ALTER GRAPH g ADD ANALYTICS (communities (using = label_propagation))")
         .expect("re-add communities is a no-op");
 
@@ -82,7 +77,6 @@ fn drop_absent_analytics_is_a_clear_error() {
         message.contains("not enabled"),
         "expected not-enabled error, got: {message}"
     );
-
     assert_eq!(enabled_outputs(&rt), vec![AnalyticsOutput::Components]);
 }
 

@@ -558,7 +558,6 @@ pub fn execute_group_by(
     aggregations: &[AggregationDef],
 ) -> Vec<Binding> {
     let mut groups: HashMap<String, (Binding, Vec<Box<dyn Aggregator>>)> = HashMap::new();
-
     let mut scratch = String::with_capacity(64);
 
     for binding in &bindings {
@@ -581,7 +580,6 @@ pub fn execute_group_by(
         let entry = groups
             .get_mut(scratch.as_str())
             .expect("group inserted above when absent");
-
         for (i, agg_def) in aggregations.iter().enumerate() {
             entry.1[i].accumulate(binding.get(&agg_def.source_var));
         }
@@ -602,7 +600,6 @@ pub fn execute_group_by(
             }
         }
     }
-
     let mut results = Vec::with_capacity(groups.len());
     for (_, (key_binding, agg_instances)) in groups {
         let mut result = key_binding;
@@ -747,7 +744,6 @@ mod tests {
         sum.accumulate(Some(&Value::Integer(4)));
 
         assert_eq!(sum.finalize(), Value::Float(19.5));
-
         let mut sum = SumAggregator::new();
         sum.accumulate(Some(&Value::Integer(i64::MAX)));
         sum.accumulate(Some(&Value::Integer(i64::MAX)));
@@ -826,7 +822,6 @@ mod tests {
         let results = execute_group_by(bindings, &[Var::new("dept")], &aggs);
 
         assert_eq!(results.len(), 2);
-
         let sales = results
             .iter()
             .find(|b| b.get(&Var::new("dept")) == Some(&Value::String("Sales".to_string())))

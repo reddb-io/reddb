@@ -350,7 +350,6 @@ mod tests {
             row.artifact.last_error.as_deref(),
             Some("codec error: subspace=3 page=12")
         );
-
         assert!(reg.update_artifact(ready_artifact("k")));
         let row = reg.get("k").unwrap();
         assert_eq!(row.artifact.state, ArtifactState::Ready);

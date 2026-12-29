@@ -445,7 +445,6 @@ pub(crate) fn vector_access_path_hint(
                 && status.enabled
         })
         .collect::<Vec<_>>();
-
     let turbo_available = crate::runtime::vector_turbo_kind::is_turbo_for_db(db, collection)
         && db
             .collection_contract(collection)
@@ -726,11 +725,9 @@ mod tests {
     fn test_planner_caches_plans() {
         let mut planner = QueryPlanner::new();
         let query = make_simple_query();
-
         let _ = planner.plan(query.clone());
         assert_eq!(planner.cache_stats().misses, 1);
         assert_eq!(planner.cache_stats().hits, 0);
-
         let _ = planner.plan(query);
         assert_eq!(planner.cache_stats().hits, 1);
     }
@@ -739,14 +736,12 @@ mod tests {
     fn test_cache_invalidation() {
         let mut planner = QueryPlanner::new();
         let query = make_simple_query();
-
         let _ = planner.plan(query.clone());
         assert_eq!(planner.cache_stats().size, 1);
 
         planner.clear_cache();
         assert_eq!(planner.cache_stats().size, 0);
     }
-
     use super::{expr_uses_document_path, filter_uses_document_path};
     use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter, Span};
 

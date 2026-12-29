@@ -286,7 +286,6 @@ mod tests {
         .expect_err("the key belongs to an open transaction");
         assert!(started.elapsed() < limit / 2);
         assert!(error.to_string().contains("serialization conflict"));
-
         runtime.execute_query("SAVEPOINT s").expect("savepoint");
         runtime
             .execute_query(&insert(&["bob"], 1, ""))

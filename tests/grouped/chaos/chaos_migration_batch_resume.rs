@@ -28,7 +28,6 @@ fn batched_migration_idempotent_where_clause_protects_against_replay() {
         ))
         .expect("seed");
     }
-
     let r1 = affected_rows(
         &rt,
         "UPDATE replay_targets SET status = 'done' WHERE status = 'pending'",

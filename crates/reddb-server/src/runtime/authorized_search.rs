@@ -42,7 +42,6 @@ impl AuthorizedSearch {
             runtime.search_similar(collection, vector, k, min_score)
         })
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_text(
         runtime: &RedDBRuntime,
@@ -96,7 +95,6 @@ impl AuthorizedSearch {
         let _enter = span.enter();
 
         let visible = require_visible(scope, "SEARCH CONTEXT")?;
-
         input.collections = constrain_collections(input.collections, visible);
         if let Some(ref c) = input.collections {
             if c.is_empty() {
@@ -144,7 +142,6 @@ fn post_filter_context_result(
     retain(&mut result.vectors);
     retain(&mut result.documents);
     retain(&mut result.key_values);
-
     let visible_ids: HashSet<u64> = std::iter::empty()
         .chain(result.tables.iter().map(|e| e.entity.id.raw()))
         .chain(result.graph.nodes.iter().map(|e| e.entity.id.raw()))
@@ -274,7 +271,6 @@ mod tests {
         );
         let _ = Role::Read;
     }
-
     use crate::runtime::{
         ContextConnection, ContextConnectionType, ContextEntity, ContextGraphResult,
         ContextSearchResult, ContextSummary, DiscoveryMethod,
@@ -354,7 +350,6 @@ mod tests {
                 .collect();
             let mut result = build_result(&rows);
             post_filter_context_result(&mut result, &visible);
-
             for e in result.tables.iter()
                 .chain(result.graph.nodes.iter())
                 .chain(result.graph.edges.iter())

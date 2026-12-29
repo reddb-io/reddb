@@ -21,7 +21,6 @@ impl CuckooFilter {
         let fp = Self::fingerprint(key);
         let i1 = self.index1(key);
         let i2 = self.index2(i1, fp);
-
         if self.bucket_insert(i1, fp) {
             self.count += 1;
             return true;
@@ -30,7 +29,6 @@ impl CuckooFilter {
             self.count += 1;
             return true;
         }
-
         let mut idx = if Self::simple_hash(key) & 1 == 0 {
             i1
         } else {
@@ -43,7 +41,6 @@ impl CuckooFilter {
             let slot = (evicted_fp as usize) % BUCKET_SIZE;
             std::mem::swap(&mut self.buckets[idx][slot], &mut evicted_fp);
             moves.push((idx, slot));
-
             idx = self.index2(idx, evicted_fp);
 
             if self.bucket_insert(idx, evicted_fp) {
@@ -51,7 +48,6 @@ impl CuckooFilter {
                 return true;
             }
         }
-
         for (idx, slot) in moves.into_iter().rev() {
             std::mem::swap(&mut self.buckets[idx][slot], &mut evicted_fp);
         }
@@ -258,9 +254,7 @@ mod tests {
                 inserted += 1;
             }
         }
-
         assert!(inserted > n * 9 / 10, "Only inserted {inserted}/{n}");
-
         let mut found = 0;
         for i in 0..n {
             let key = format!("item_{}", i);
@@ -295,11 +289,9 @@ mod tests {
     #[test]
     fn test_cuckoo_false_positive_rate() {
         let mut cf = CuckooFilter::new(10_000);
-
         for i in 0..5000 {
             cf.insert(format!("in_{}", i).as_bytes());
         }
-
         let mut fps = 0;
         for i in 0..5000 {
             if cf.contains(format!("out_{}", i).as_bytes()) {

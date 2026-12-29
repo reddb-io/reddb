@@ -77,7 +77,6 @@ impl<T> ProofRwLock<T> {
             data: UnsafeCell::new(value),
         }
     }
-
     #[inline]
     fn read(&self) -> ProofRwLockReadGuard<'_, T> {
         let guard = self.slots[proof_lock_thread_slot()].0.read();
@@ -86,7 +85,6 @@ impl<T> ProofRwLock<T> {
             data: unsafe { &*self.data.get() },
         }
     }
-
     #[inline]
     fn write(&self) -> ProofRwLockWriteGuard<'_, T> {
         let guards = std::array::from_fn(|i| self.slots[i].0.write());
@@ -232,17 +230,14 @@ impl ShardedKnownDigests {
             }),
         }
     }
-
     #[inline]
     fn shard(&self, page_id: u32) -> &parking_lot::RwLock<KnownDigests> {
         &self.shards[known_digest_shard_index(page_id)].0
     }
-
     #[inline]
     fn shard_mut(&mut self, page_id: u32) -> &mut KnownDigests {
         self.shards[known_digest_shard_index(page_id)].0.get_mut()
     }
-
     #[inline]
     fn get(&self, page_id: u32) -> Option<[u8; 32]> {
         let shard = self.shard(page_id);
@@ -257,17 +252,14 @@ impl ShardedKnownDigests {
         }
         shard.write().get(page_id)
     }
-
     #[inline]
     fn insert(&self, page_id: u32, digest: [u8; 32]) {
         self.shard(page_id).write().insert(page_id, digest);
     }
-
     #[inline]
     fn insert_mut(&mut self, page_id: u32, digest: [u8; 32]) {
         self.shard_mut(page_id).insert(page_id, digest);
     }
-
     #[inline]
     fn remove_mut(&mut self, page_id: u32) {
         self.shard_mut(page_id).remove(page_id);
@@ -482,7 +474,6 @@ fn update_paths_batched<P: PageStore>(
             parent_prefix = child_prefix;
         }
     }
-
     let mut child_updates: Vec<(u32, [u8; page_proof::PROOF_REFERENCE_BYTES])> = Vec::new();
     for leaf_group in entries.chunk_by(|left, right| (left.0 >> 8) == (right.0 >> 8)) {
         let prefix = leaf_group[0].0 & 0xFFFF_FF00;
@@ -498,7 +489,6 @@ fn update_paths_batched<P: PageStore>(
         page_proof::encode_reference(&mut encoded, new_ref);
         child_updates.push((prefix, encoded));
     }
-
     for level in 1..=PROOF_LEVEL_MAX {
         let shift = u32::from(level) * 8;
         let parent_mask = if level == PROOF_LEVEL_MAX {
@@ -1359,10 +1349,8 @@ mod tests {
         assert_eq!(node_writes(&pages), 0, "an entry reached a node early");
         let root = live.seal().expect("seal").expect("proof");
         assert_eq!(node_writes(&pages), 4, "one node per proof level");
-
         let cold = store(&pages, root);
         assert_eq!(cold.read_page(id).expect("cold proof").content()[0], 50);
-
         for byte in 51..=60 {
             rewrite(&live, id, byte);
         }
@@ -1462,7 +1450,6 @@ mod tests {
         let id = leaf(&live);
         rewrite(&live, id, 0x33);
         let root = live.seal().expect("seal").expect("proof");
-
         let sealed = store(&pages, root);
         for _ in 0..4 {
             let b = sealed
@@ -1470,7 +1457,6 @@ mod tests {
                 .expect("warm verified borrowed read");
             assert_eq!(b, 0x33);
         }
-
         {
             let mut map = pages.pages.lock().expect("pages");
             map.get_mut(&id).expect("stored page").as_bytes_mut()[256] ^= 0x01;
@@ -1479,7 +1465,6 @@ mod tests {
             sealed.with_read_page(id, |p| p.content()[0]).is_err(),
             "single-bit tampered page must fail borrowed proof verification"
         );
-
         let sealed_disk = store(&pages, root);
         {
             let mut map = pages.pages.lock().expect("pages");
@@ -1492,7 +1477,6 @@ mod tests {
             sealed_disk.read_page(id).is_err(),
             "tampered disk bytes must fail proof verification"
         );
-
         {
             let mut map = pages.pages.lock().expect("pages");
             map.get_mut(&id).expect("stored page").as_bytes_mut()[512] ^= 0x04;
@@ -1526,7 +1510,6 @@ mod tests {
         let target_shard = known_digest_shard_index(target_id);
         let hot_digest = [0xCC; 32];
         cache.insert(target_id, hot_digest);
-
         let mut same_shard_ids = Vec::new();
         let mut candidate = 100u32;
         while same_shard_ids.len() < SHARD_KNOWN_DIGESTS_GEN_MAX * 2 + 20 {
@@ -1565,7 +1548,6 @@ mod tests {
             .collect();
         let root = live.seal().expect("seal").expect("proof");
         let sealed = Arc::new(store(&pages, root));
-
         let handles: Vec<_> = (0..8)
             .map(|tid| {
                 let s = Arc::clone(&sealed);
@@ -1588,7 +1570,6 @@ mod tests {
         for h in handles {
             h.join().expect("reader thread");
         }
-
         let mutable = Arc::new(live);
         let stop = Arc::new(AtomicBool::new(false));
         let reader_handles: Vec<_> = (0..4)
@@ -1669,7 +1650,6 @@ mod tests {
             "batched allocate_initialized_pages + bottom-up proof seal must match serial root digest bit-for-bit"
         );
         assert_eq!(root_batched.generation, root_serial.generation);
-
         let reopened = TreePageStore::verified(Arc::clone(&backing_batched), root_batched)
             .expect("reopen sealed batched store");
         for (i, &pid) in ids_batched.iter().enumerate() {
@@ -1680,7 +1660,6 @@ mod tests {
                 .expect("verified read");
             assert_eq!(got, i as u32);
         }
-
         let prewritten = backing_batched
             .allocate_initialized_pages_with_digests(
                 PageType::Overflow,

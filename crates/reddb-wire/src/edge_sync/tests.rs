@@ -89,7 +89,6 @@ fn canonical_signing_bytes_matches_golden_layout_and_domain() {
     expected.extend_from_slice(&1_735_000_005_000u64.to_le_bytes());
 
     assert_eq!(signing_bytes, expected);
-
     let mut altered = payload.clone();
     altered.contiguous_seq = 103;
     assert_ne!(
@@ -139,7 +138,6 @@ fn rejects_mismatched_payload_hash_and_conflicting_payload() {
         encode_sync_batch(&batch),
         Err(EdgeSyncError::PayloadHashMismatch { sequence: 101 })
     );
-
     let mut wire = encode_sync_batch(&sample_batch()).expect("valid encode");
     let last_idx = wire.len() - 1;
     wire[last_idx] ^= 0x01;
@@ -314,7 +312,6 @@ fn rejects_truncated_trailing_bad_magic_and_bad_version_wire_inputs() {
             actual: 99,
         })
     );
-
     let mut receipt_wire = encode_custody_receipt(&sample_receipt()).expect("valid receipt encode");
     assert_eq!(
         decode_custody_receipt(&receipt_wire[..10]),

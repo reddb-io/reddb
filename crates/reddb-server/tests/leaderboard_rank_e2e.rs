@@ -156,12 +156,10 @@ fn ranking_is_declared_as_a_catalog_capability() {
         rec.get("top_k"),
         Some(Value::UnsignedInteger(100))
     ));
-
     assert!(
         rt.execute_query("SELECT * FROM top_players").is_err(),
         "ranking must not materialize a collection named after itself"
     );
-
     assert!(
         rt.execute_query("CREATE RANKING top_players ON players (score)")
             .is_err(),
@@ -183,7 +181,6 @@ fn rank_of_row_agrees_with_order_by_and_window_rank() {
         ],
     );
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
-
     let id = |name| rid_of(&rt, "players", name);
     assert_eq!(
         rank_of(&rt, &format!("RANK OF {} IN r", id("alice"))),
@@ -205,7 +202,6 @@ fn rank_of_row_agrees_with_order_by_and_window_rank() {
         rank_of(&rt, &format!("RANK OF {} IN r", id("dave"))),
         Some(5)
     );
-
     let windowed = rt
         .execute_query("SELECT name, RANK() OVER (ORDER BY score DESC) AS rnk FROM players")
         .expect("window rank");
@@ -238,7 +234,6 @@ fn rank_of_row_agrees_with_order_by_and_window_rank() {
         ],
         "window RANK() must agree with the rank-of-row read"
     );
-
     assert_eq!(rank_of(&rt, "RANK OF 999999 IN r"), None);
 }
 
@@ -247,7 +242,6 @@ fn rows_beyond_the_top_k_head_return_no_exact_rank() {
     let rt = runtime();
     seed_players(&rt, &[("a", 100), ("b", 90), ("c", 80), ("d", 70)]);
     exec(&rt, "CREATE RANKING r ON players (score DESC) TOP 2");
-
     let id = |name| rid_of(&rt, "players", name);
     assert_eq!(rank_of(&rt, &format!("RANK OF {} IN r", id("a"))), Some(1));
     assert_eq!(rank_of(&rt, &format!("RANK OF {} IN r", id("b"))), Some(2));
@@ -261,9 +255,7 @@ fn uncommitted_row_in_another_transaction_does_not_shift_rank() {
     seed_players(&rt, &[("alice", 100), ("carol", 60)]);
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
     let carol = rid_of(&rt, "players", "carol");
-
     assert_eq!(rank_of(&rt, &format!("RANK OF {carol} IN r")), Some(2));
-
     let (inserted_tx, inserted_rx) = mpsc::channel::<()>();
     let (commit_tx, commit_rx) = mpsc::channel::<()>();
     let writer = rt.clone();
@@ -278,14 +270,12 @@ fn uncommitted_row_in_another_transaction_does_not_shift_rank() {
         writer.execute_query("COMMIT").expect("commit");
         clear_current_connection_id();
     });
-
     inserted_rx.recv().expect("await insert");
     assert_eq!(
         rank_of(&rt, &format!("RANK OF {carol} IN r")),
         Some(2),
         "an uncommitted row in another transaction must not shift the rank"
     );
-
     commit_tx.send(()).expect("signal commit");
     writer_thread.join().expect("writer thread");
     assert_eq!(
@@ -318,13 +308,11 @@ fn rank_reads_honor_tenant_rls() {
     );
     exec(&rt, "ALTER TABLE players ENABLE ROW LEVEL SECURITY");
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
-
     assert_eq!(
         rank_of(&rt, &format!("WITHIN TENANT 'acme' RANK OF {alice} IN r")),
         Some(1),
         "RLS must hide the other tenant's higher-scoring row from the rank"
     );
-
     assert_eq!(
         rank_of(&rt, &format!("WITHIN TENANT 'globex' RANK OF {alice} IN r")),
         None,
@@ -466,7 +454,6 @@ fn zrange_withscores_returns_the_same_rows_as_rank_range_for_ties_and_empty_page
         ],
     );
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
-
     assert_eq!(
         query_snapshot(&rt, "ZRANGE r 1 3 WITHSCORES"),
         query_snapshot(&rt, "RANK RANGE 2 TO 4 IN r"),
@@ -494,14 +481,12 @@ fn tail_entry_below_head_gets_a_labeled_approximate_rank() {
     let rt = runtime();
     seed_uniform(&rt, 100);
     exec(&rt, "CREATE RANKING r ON players (score DESC) TOP 5");
-
     let p50 = rid_of(&rt, "players", "p50");
     assert_eq!(
         rank_of(&rt, &format!("RANK OF {p50} IN r")),
         None,
         "an entry below the top-K head has no exact rank"
     );
-
     let approx = approx_rank_of(&rt, &format!("APPROX RANK OF {p50} IN r"))
         .expect("approximate tail rank is served");
     assert!(
@@ -518,7 +503,6 @@ fn tail_entry_below_head_gets_a_labeled_approximate_rank() {
         "percentile {} should sit near the middle",
         approx.percentile
     );
-
     assert!(approx_rank_of(&rt, "APPROX RANK OF 999999 IN r").is_none());
 }
 
@@ -528,7 +512,6 @@ fn approx_rank_stays_within_documented_error_band() {
     let n = 500u64;
     seed_uniform(&rt, n);
     exec(&rt, "CREATE RANKING r ON players (score DESC) TOP 10");
-
     let band = (n / 256) + 3;
     for v in (20..=n).step_by(37) {
         let exact = n - v + 1;
@@ -549,7 +532,6 @@ fn approx_rank_tracks_score_changes() {
     let rt = runtime();
     seed_uniform(&rt, 100);
     exec(&rt, "CREATE RANKING r ON players (score DESC) TOP 5");
-
     let p50 = rid_of(&rt, "players", "p50");
     let before = approx_rank_of(&rt, &format!("APPROX RANK OF {p50} IN r"))
         .expect("approx rank before")
@@ -558,7 +540,6 @@ fn approx_rank_tracks_score_changes() {
         (49..=53).contains(&before),
         "baseline approx rank {before} near 51"
     );
-
     for k in 1..=100 {
         exec(
             &rt,

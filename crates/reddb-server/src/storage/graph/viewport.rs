@@ -284,7 +284,6 @@ mod tests {
             direction: ViewportDirection::Both,
             node_limit: u32::try_from(N).unwrap(),
         };
-
         assert_eq!(req.selector.seed_count(), N);
         if let ViewportSelector::Rids(ref kept) = req.selector {
             assert_eq!(kept.len(), N);
@@ -293,7 +292,6 @@ mod tests {
         } else {
             panic!("selector lost variant identity");
         }
-
         let visits: Vec<ViewportVisitInput> =
             ids.iter().map(|id| visit(id.as_str(), 0, false)).collect();
         let v = Viewport::from_visits(&req, visits, vec![]);

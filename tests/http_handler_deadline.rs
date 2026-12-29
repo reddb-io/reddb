@@ -77,13 +77,11 @@ fn handler_deadline_emits_503_then_recovers() {
     let slack = Duration::from_millis(1_500);
 
     let (_db, addr, server) = boot(handler_timeout);
-
     server.set_test_slow_inject_ms(inject_ms);
 
     let start = Instant::now();
     let (resp, done) = send_health(&addr, Duration::from_secs(5));
     let elapsed = done.duration_since(start);
-
     assert!(
         resp.starts_with("HTTP/1.1 503"),
         "expected 503 status line, got: {resp:?}"
@@ -97,12 +95,10 @@ fn handler_deadline_emits_503_then_recovers() {
         !resp_lower.contains("retry-after:"),
         "deadline-503 should not carry Retry-After, got: {resp:?}"
     );
-
     assert!(
         elapsed <= Duration::from_millis(inject_ms) + slack,
         "handler exit too slow: {elapsed:?}"
     );
-
     for _ in 0..100 {
         if server.http_limiter().current() == 0 {
             break;
@@ -114,7 +110,6 @@ fn handler_deadline_emits_503_then_recovers() {
         0,
         "permit should drop when handler exits"
     );
-
     server.set_test_slow_inject_ms(0);
     let (resp2, _) = send_health(&addr, Duration::from_secs(5));
     assert!(
@@ -139,7 +134,6 @@ fn one_late_statement_leaves_the_server_ready() {
     server.set_test_slow_inject_ms(u64::MAX);
     let (timed_out, _) = send_query(&addr, Duration::from_secs(5));
     assert!(timed_out.contains("handler_deadline_exceeded"));
-
     for path in ["/health/ready", "/health/startup"] {
         let (ready, _) = send_get(&addr, path, Duration::from_secs(5));
         assert!(ready.starts_with("HTTP/1.1 200"), "{path}: {ready:?}");
@@ -154,7 +148,6 @@ fn one_late_statement_leaves_the_server_ready() {
 #[test]
 fn late_statements_in_every_place_make_readiness_fail_until_one_finishes() {
     let (_db, addr, server) = boot_with_workers(Duration::from_millis(200), Some(1));
-
     server.set_test_slow_inject_ms(u64::MAX);
     let (timed_out, _) = send_query(&addr, Duration::from_secs(5));
     assert!(
@@ -162,7 +155,6 @@ fn late_statements_in_every_place_make_readiness_fail_until_one_finishes() {
         "query should exceed the handler deadline: {timed_out:?}"
     );
     assert!(timed_out.contains("handler_deadline_exceeded"));
-
     let unready = (0..20)
         .map(|_| send_health_ready(&addr, Duration::from_secs(5)).0)
         .find(|answer| !answer.contains("deadline expired during engine execution"))
@@ -173,7 +165,6 @@ fn late_statements_in_every_place_make_readiness_fail_until_one_finishes() {
     );
     assert!(unready.contains("handler_deadline_exceeded"));
     assert!(unready.contains(r#""status":"unready""#), "{unready:?}");
-
     server.set_test_slow_inject_ms(0);
     for _ in 0..100 {
         let (ready, _) = send_health_ready(&addr, Duration::from_secs(5));

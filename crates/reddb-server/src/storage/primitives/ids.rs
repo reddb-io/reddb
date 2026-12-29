@@ -80,7 +80,6 @@ impl TxnId {
     pub const fn new(id: u64) -> Self {
         Self(id)
     }
-
     pub const ZERO: TxnId = TxnId(0);
 
     pub const fn get(self) -> u64 {
@@ -208,7 +207,6 @@ impl PageId {
     pub const fn new(id: u64) -> Self {
         Self(id)
     }
-
     pub const NULL: PageId = PageId(0);
 
     pub const fn get(self) -> u64 {
@@ -278,9 +276,7 @@ impl Timestamp {
     pub const fn new(ts: u64) -> Self {
         Self(ts)
     }
-
     pub const EPOCH: Timestamp = Timestamp(0);
-
     pub const MAX: Timestamp = Timestamp(u64::MAX);
 
     pub const fn get(self) -> u64 {
@@ -444,10 +440,8 @@ mod tests {
         let btree_id = BTreeNodeId::new(1);
         let hnsw_id = HnswNodeId::new(1);
         let txn_id = TxnId::new(1);
-
         assert_eq!(btree_id.get(), hnsw_id.get());
         assert_eq!(btree_id.get(), txn_id.get());
-
         assert_ne!(format!("{}", btree_id), format!("{}", hnsw_id));
         assert_ne!(format!("{}", btree_id), format!("{}", txn_id));
     }

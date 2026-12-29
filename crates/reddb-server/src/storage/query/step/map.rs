@@ -203,7 +203,6 @@ impl Step for ProjectStep {
 impl MapStep for ProjectStep {
     fn map(&self, traverser: &Traverser) -> TraverserValue {
         let mut result = HashMap::new();
-
         if let TraverserValue::Map(current) = traverser.value() {
             for key in &self.keys {
                 if let Some(value) = current.get(key) {

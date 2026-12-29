@@ -5,7 +5,6 @@ impl KShortestPaths {
         if k == 0 {
             return Vec::new();
         }
-
         let first = Dijkstra::shortest_path(graph, source, target);
         let mut result: Vec<Path> = Vec::new();
 
@@ -14,16 +13,13 @@ impl KShortestPaths {
         } else {
             return result;
         }
-
         let mut candidates: BinaryHeap<PathCandidate> = BinaryHeap::new();
 
         for i in 1..k {
             let prev_path = &result[i - 1];
-
             for spur_idx in 0..prev_path.nodes.len() - 1 {
                 let spur_node = &prev_path.nodes[spur_idx];
                 let root_path: Vec<String> = prev_path.nodes[..=spur_idx].to_vec();
-
                 let mut excluded_edges: HashSet<(String, String)> = HashSet::new();
                 for existing_path in &result {
                     if existing_path.nodes.len() > spur_idx
@@ -34,10 +30,8 @@ impl KShortestPaths {
                         }
                     }
                 }
-
                 let excluded_nodes: HashSet<String> =
                     root_path[..spur_idx].iter().cloned().collect();
-
                 if let Some(spur_path) = Self::dijkstra_with_exclusions(
                     graph,
                     spur_node,
@@ -50,7 +44,6 @@ impl KShortestPaths {
                         total_weight: Self::path_weight_up_to(prev_path, spur_idx),
                         edge_types: prev_path.edge_types[..spur_idx].to_vec(),
                     };
-
                     for (j, node) in spur_path.nodes.iter().enumerate().skip(1) {
                         total_path.nodes.push(node.clone());
                         total_path.total_weight +=
@@ -65,7 +58,6 @@ impl KShortestPaths {
                     candidates.push(PathCandidate { path: total_path });
                 }
             }
-
             while let Some(candidate) = candidates.pop() {
                 let is_duplicate = result.iter().any(|p| p.nodes == candidate.path.nodes);
                 if !is_duplicate {

@@ -856,7 +856,6 @@ fn writer_loop(
                     }
                     FsyncMode::Off => {}
                 }
-
                 if bytes_written >= max_bytes {
                     let _ = writer.flush();
                     let _ = writer.get_ref().sync_data();

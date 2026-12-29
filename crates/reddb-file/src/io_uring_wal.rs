@@ -24,27 +24,21 @@ mod linux_impl {
     use std::os::unix::io::RawFd;
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
-
     const SYS_IO_URING_SETUP: libc::c_long = 425;
     const SYS_IO_URING_ENTER: libc::c_long = 426;
-
     const IORING_OFF_SQ_RING: libc::off_t = 0;
     const IORING_OFF_CQ_RING: libc::off_t = 0x8000_0000;
     const IORING_OFF_SQES: libc::off_t = 0x1000_0000;
-
     const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
     const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
     const IOSQE_IO_LINK: u8 = 1 << 2;
     const IORING_FSYNC_DATASYNC: u32 = 1 << 0;
-
     const IORING_OP_NOP: u8 = 0;
     const IORING_OP_FSYNC: u8 = 3;
     const IORING_OP_WRITE: u8 = 23;
-
     const TAG_WRITE: u64 = 1;
     const TAG_FSYNC: u64 = 2;
     const TAG_NOP: u64 = 3;
-
     const MAX_SQE_WRITE_LEN: usize = 1024 * 1024 * 1024;
 
     #[repr(C)]
@@ -134,7 +128,6 @@ mod linux_impl {
         cq_mask: u32,
         cq_cqes_off: usize,
     }
-
     unsafe impl Send for IoUringWalHandle {}
 
     impl Drop for IoUringWalHandle {
@@ -263,7 +256,6 @@ mod linux_impl {
                 }
                 return None;
             }
-
             let sq_mask = unsafe {
                 ptr::read_volatile(
                     sq_ring_ptr
@@ -297,7 +289,6 @@ mod linux_impl {
                 cq_mask,
                 cq_cqes_off: params.cq_off.cqes as usize,
             };
-
             if handle.probe_nop().is_err() {
                 return None;
             }

@@ -76,7 +76,6 @@ fn red_queue_pending_lists_active_delivery_row() {
         .execute_query("SELECT * FROM red.queue_pending")
         .expect("red.queue_pending select")
         .result;
-
     let cols: Vec<&str> = result.columns.iter().map(String::as_str).collect();
     assert_eq!(cols, QUEUE_PENDING_COLUMNS);
 
@@ -131,7 +130,6 @@ fn red_queue_pending_tenant_filtering() {
         &rt,
         "QUEUE READ acme_jobs GROUP workers CONSUMER worker1 COUNT 1",
     );
-
     set_current_connection_id(53601);
     set_current_auth_identity("alice".to_string(), Role::Read);
     let err = rt
@@ -139,14 +137,12 @@ fn red_queue_pending_tenant_filtering() {
         .expect_err("tenant-less non-admin should be rejected")
         .to_string();
     assert!(err.contains("active tenant"), "error was: {err}");
-
     set_current_tenant("acme".to_string());
     let result = rt
         .execute_query("SELECT * FROM red.queue_pending")
         .expect("scoped pending select")
         .result;
     assert_eq!(result.records.len(), 1);
-
     cleanup_scope();
     set_current_connection_id(53602);
     set_current_auth_identity("root".to_string(), Role::Admin);
@@ -155,7 +151,6 @@ fn red_queue_pending_tenant_filtering() {
         .expect("admin pending select")
         .result;
     assert_eq!(result.records.len(), 1);
-
     cleanup_scope();
 }
 

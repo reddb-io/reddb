@@ -423,12 +423,10 @@ fn zstd_compact_snapshot_roundtrips_and_rejects_tampered_length() {
     assert_eq!(ver, COMPACT_SNAPSHOT_VERSION);
     let decoded = native_store_payload_decoded(&framed, ver).unwrap();
     assert_eq!(decoded.as_ref(), expected.as_slice());
-
     let mut bad = framed[..framed.len() - 4].to_vec();
     bad[16..20].copy_from_slice(&999_999u32.to_le_bytes());
     append_native_store_crc32_footer(&mut bad);
     assert!(native_store_payload_decoded(&bad, ver).is_err());
-
     let mut small = encode_native_store_header(COMPACT_SNAPSHOT_VERSION);
     small.extend_from_slice(b"tiny payload");
     let small_expected = small.clone();
@@ -440,7 +438,6 @@ fn zstd_compact_snapshot_roundtrips_and_rejects_tampered_length() {
         native_store_payload_decoded(&small_framed, COMPACT_SNAPSHOT_VERSION).unwrap();
     assert!(matches!(small_decoded, std::borrow::Cow::Borrowed(_)));
     assert_eq!(small_decoded.as_ref(), small_expected.as_slice());
-
     let samples = [
         0i64,
         1,

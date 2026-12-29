@@ -27,7 +27,6 @@ fn acceptance_matrix_create_graph_with_analytics_and_select_each_view() {
     rt.execute_query(CREATE_FULL)
         .expect("create graph with analytics");
     build_two_clusters(&rt);
-
     let communities = run_view(&rt, "SELECT * FROM g.communities");
     assert_eq!(communities.columns, vec!["node_id", "community_id"]);
     assert_eq!(communities.records.len(), 6, "all six nodes assigned");
@@ -41,7 +40,6 @@ fn acceptance_matrix_create_graph_with_analytics_and_select_each_view() {
         2,
         "two disconnected cliques → two communities"
     );
-
     let components = run_view(&rt, "SELECT * FROM g.components");
     assert_eq!(components.columns, vec!["node_id", "island_id"]);
     assert_eq!(components.records.len(), 6);
@@ -51,7 +49,6 @@ fn acceptance_matrix_create_graph_with_analytics_and_select_each_view() {
         .map(|r| integer(r, "island_id"))
         .collect();
     assert_eq!(islands.len(), 2, "two disconnected cliques → two islands");
-
     let centrality = run_view(&rt, "SELECT * FROM g.centrality");
     assert_eq!(centrality.columns, vec!["node_id", "score"]);
     assert_eq!(centrality.records.len(), 6);
@@ -85,7 +82,6 @@ fn views_recompute_on_demand_when_graph_changes() {
         .map(|r| integer(r, "island_id"))
         .collect();
     assert_eq!(islands_before.len(), 1);
-
     let b: Vec<String> = (1..=2)
         .map(|n| make_node(&rt, "g", &format!("b{n}")))
         .collect();
@@ -148,7 +144,6 @@ fn analytics_config_survives_restart() {
         .expect("centrality survives");
     assert_eq!(centrality.algorithm.as_deref(), Some("pagerank"));
     assert_eq!(centrality.max_iterations, Some(100));
-
     build_two_clusters(&rt);
     let components = run_view(&rt, "SELECT * FROM g.components");
     assert_eq!(components.columns, vec!["node_id", "island_id"]);

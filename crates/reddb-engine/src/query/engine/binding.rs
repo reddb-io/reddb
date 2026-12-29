@@ -430,10 +430,8 @@ mod tests {
     fn test_binding_parent() {
         let parent = Arc::new(Binding::one(Var::new("x"), Value::Integer(1)));
         let child = Binding::one(Var::new("y"), Value::Integer(2)).with_parent(parent);
-
         assert!(child.contains(&Var::new("x")));
         assert!(child.contains(&Var::new("y")));
-
         assert_eq!(child.size(), 1);
     }
 

@@ -346,7 +346,6 @@ impl ResidentStore {
             before_footer,
         )
     }
-
     #[allow(clippy::cast_possible_truncation)]
     pub fn snapshot_bytes_with_compression(
         &self,
@@ -363,7 +362,6 @@ impl ResidentStore {
         )
         .expect("resident snapshots have no fallible page reads")
     }
-
     #[allow(clippy::cast_possible_truncation)]
     pub fn try_snapshot_bytes_with_compression(
         &self,
@@ -380,7 +378,6 @@ impl ResidentStore {
             before_footer,
         )
     }
-
     #[allow(clippy::cast_possible_truncation)]
     pub fn try_snapshot_bytes_with_aux(
         &self,
@@ -393,11 +390,9 @@ impl ResidentStore {
         let mut buf = Vec::new();
         let hidden_graph_ids =
             self.try_excluded_graph_ids(pending_versions, excluded_xids, true)?;
-
         buf.extend_from_slice(&reddb_file::encode_native_store_header(
             reddb_file::STORE_VERSION_CURRENT,
         ));
-
         let collections = self.collections.read();
         reddb_file::encode_native_dump_count(&mut buf, collections.len() as u32);
 
@@ -469,7 +464,6 @@ impl ResidentStore {
                 }
             }
         }
-
         let cross_refs = self.cross_refs.read();
         let total_refs: usize = cross_refs
             .iter()
@@ -504,7 +498,6 @@ impl ResidentStore {
                 );
             }
         }
-
         {
             let aux = self.aux_metadata.read();
             reddb_file::encode_native_dump_entity_record(&mut buf, auxiliary.unwrap_or(&aux));
@@ -666,7 +659,6 @@ mod tests {
 
         let store = ResidentStore::new();
         let config = ManagerConfig::default();
-
         let declared = Arc::new(vec![
             "z_id".to_owned(),
             "a_grp".to_owned(),
@@ -675,7 +667,6 @@ mod tests {
         ]);
         let bench = store.get_or_create_collection("bench", &config);
         bench.set_column_schema_if_empty((*declared).clone());
-
         let ids: Vec<u64> = (1..=30).chain(60..=90).collect();
         for &id in &ids {
             let mut entity = UnifiedEntity::table_row(EntityId::new(id), "bench", id, vec![]);
@@ -701,7 +692,6 @@ mod tests {
         bench
             .set_metadata(EntityId::new(10), ttl_meta)
             .expect("ttl meta");
-
         let sys = store.get_or_create_collection("red.config", &config);
         let mut cfg_named = HashMap::new();
         cfg_named.insert("key".to_owned(), Value::text("k1"));
@@ -837,7 +827,6 @@ mod tests {
             ResidentStore::from_snapshot(&corrupt, &config, true, 16).is_err(),
             "corrupted snapshot must fail validation"
         );
-
         let dup_mgr = SegmentManager::with_config("dups", config);
         let e1 = UnifiedEntity::table_row(EntityId::new(42), "dups", 1, vec![Value::Integer(1)]);
         let e2 = UnifiedEntity::table_row(EntityId::new(42), "dups", 2, vec![Value::Integer(2)]);

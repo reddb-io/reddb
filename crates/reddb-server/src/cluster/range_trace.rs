@@ -201,7 +201,6 @@ mod tests {
     fn records_deduplicates_and_orders_deterministically() {
         let mut trace = QueryRangeTrace::new();
         assert!(trace.is_empty());
-
         trace.record(touch(
             Some("us:3600"),
             20,
@@ -258,7 +257,6 @@ mod tests {
         assert!(pruned.touches_exact_ranges(&[12, 11]));
         assert!(pruned.unexpected_range_ids(&[11, 12]).is_empty());
         assert!(!pruned.has_scatter());
-
         let mut leaked = QueryRangeTrace::new();
         leaked.record(touch(
             Some("us:0"),

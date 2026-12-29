@@ -84,7 +84,6 @@ async fn ac1_open_ack_then_chunks_then_stream_end() {
     let addr = start_server().await;
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
-
     sock.write_all(&encode_frame(&open_stream_frame(10, 7, "SELECT * FROM t")))
         .await
         .unwrap();
@@ -126,7 +125,6 @@ async fn ac2_two_concurrent_streams_interleave_per_stream_id() {
     let addr = start_server().await;
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
-
     sock.write_all(&encode_frame(&open_stream_frame(10, 7, "SELECT * FROM t")))
         .await
         .unwrap();
@@ -165,7 +163,6 @@ async fn ac3_stream_cancel_terminates_one_stream_only() {
     let addr = start_server().await;
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
-
     sock.write_all(&encode_frame(&cancel_frame(42, 99)))
         .await
         .unwrap();
@@ -178,7 +175,6 @@ async fn ac3_stream_cancel_terminates_one_stream_only() {
         Some("unknown_stream"),
         "unknown stream_id cancel must surface as code=unknown_stream"
     );
-
     sock.write_all(&encode_frame(&open_stream_frame(10, 7, "SELECT * FROM t")))
         .await
         .unwrap();
@@ -197,7 +193,6 @@ async fn ac6_open_stream_with_bad_payload_emits_stream_error() {
     let addr = start_server().await;
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
-
     let bad = Frame::new(MessageKind::OpenStream, 5, br#"{}"#.to_vec()).with_stream(3);
     sock.write_all(&encode_frame(&bad)).await.unwrap();
     let err = read_frame(&mut sock).await;
@@ -205,7 +200,6 @@ async fn ac6_open_stream_with_bad_payload_emits_stream_error() {
     assert_eq!(err.stream_id, 3);
     let v: serde_json::Value = serde_json::from_slice(&err.payload).unwrap();
     assert_eq!(v["code"].as_str(), Some("open_stream_missing_sql"));
-
     let ping = Frame::new(MessageKind::Ping, 6, vec![]);
     sock.write_all(&encode_frame(&ping)).await.unwrap();
     let pong = read_frame(&mut sock).await;
@@ -231,13 +225,11 @@ async fn duplicate_open_stream_for_active_stream_id_is_rejected() {
     let addr = start_server().await;
     let mut sock = TcpStream::connect(addr).await.unwrap();
     handshake_anonymous(&mut sock).await;
-
     sock.write_all(&encode_frame(&open_stream_frame(10, 7, "SELECT * FROM t")))
         .await
         .unwrap();
     let ack = read_frame(&mut sock).await;
     assert_eq!(ack.kind, MessageKind::OpenAck);
-
     sock.write_all(&encode_frame(&open_stream_frame(11, 7, "SELECT * FROM t")))
         .await
         .unwrap();

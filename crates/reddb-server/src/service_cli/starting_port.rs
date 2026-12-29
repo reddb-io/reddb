@@ -205,7 +205,6 @@ mod tests {
             .collect();
         openings.sort();
         assert_eq!(openings, ["POST ", "later"]);
-
         listener.set_nonblocking(false).expect("blocking");
         let _late = TcpStream::connect(address).expect("connect");
         listener.accept().expect("accept");

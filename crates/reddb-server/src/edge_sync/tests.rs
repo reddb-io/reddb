@@ -261,7 +261,6 @@ fn seed_full_64k_journal(disk: &CrashableMemoryFile) -> EdgeJournal<CrashableMem
     let layout = journal.layout();
     assert_eq!(layout.data_start_offset, 16 * 1024);
     assert_eq!(layout.segment_count, 12);
-
     for seq in 1..=24u64 {
         let mut payload = vec![u8::try_from(seq).expect("small seq"); 1900];
         payload[0..8].copy_from_slice(&seq.to_le_bytes());
@@ -313,7 +312,6 @@ fn edge_sync_step8_offline_buffer_full_resumable_upload_reclaim_and_cloud_retent
     let transport = DirectReceiverTransport::new(Arc::clone(&cloud_receiver), "tenant-a", 10_000);
     let mut uploader = EdgeUploader::new(journal, stream.clone(), trust, transport, 4, 64 * 1024)
         .expect("construct uploader");
-
     let round1 = uploader.sync_once().expect("round 1 sync succeeds");
     assert_eq!(round1.uploaded_records, 4);
     assert!(!round1.caught_up);
@@ -325,7 +323,6 @@ fn edge_sync_step8_offline_buffer_full_resumable_upload_reclaim_and_cloud_retent
         2
     );
     assert_eq!(uploader.journal().stats().active_segments, 10);
-
     assert_eq!(
         uploader
             .journal_mut()
@@ -349,7 +346,6 @@ fn edge_sync_step8_offline_buffer_full_resumable_upload_reclaim_and_cloud_retent
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 26);
     assert_eq!(uploader.journal().stats().active_segments, 0);
     assert_eq!(uploader.journal().stats().dropped_samples_total, 3);
-
     let cloud_samples = cloud_store.committed_samples(&stream);
     assert_eq!(cloud_samples.len(), 26);
     assert_eq!(cloud_samples[0].payload[0..8], 1u64.to_le_bytes());
@@ -395,7 +391,6 @@ fn assert_trust_policy_rejections(
         trust_cloud_only.verify_for_eviction(&tampered, stream),
         Err(EdgeCustodyError::InvalidSignature { .. })
     ));
-
     let forged_cloud =
         CustodyAuthority::from_seed("fake-cloud", gateway_key_id, CustodyTier::Cloud, [22; 32])
             .expect("forged cloud authority")
@@ -432,7 +427,6 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
         .expect("ingest 1..=100");
     assert_eq!(out_100.commit.contiguous_seq, 100);
     assert!(out_100.commit.known_gaps.is_empty());
-
     let batch_gap = SyncBatch::new(
         stream.clone(),
         vec![make_record(101, b"rec-101"), make_record(103, b"rec-103")],
@@ -451,7 +445,6 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
         .expect("status with gap");
     assert!(status_gap.read_only);
     assert_eq!(status_gap.known_gaps, out_gap.commit.known_gaps);
-
     let out_fill = receiver
         .ingest_batch(
             "tenant-a",
@@ -461,7 +454,6 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
         .expect("ingest [102]");
     assert_eq!(out_fill.receipt.payload.contiguous_seq, 103);
     assert!(out_fill.commit.known_gaps.is_empty());
-
     let replay = SyncBatch::new(
         stream.clone(),
         vec![
@@ -488,7 +480,6 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
         Err(EdgeReceiverError::ConflictingPayload { sequence: 102, .. })
     ));
     assert_eq!(store.committed_samples(&stream).len(), 103);
-
     let far_seq = 103 + EDGE_OUT_OF_ORDER_WINDOW_MAX + 1;
     let far_batch = SyncBatch::new(stream.clone(), vec![make_record(far_seq, b"far")]).expect("b");
     assert!(matches!(
@@ -563,7 +554,6 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
             .expect("create uploader")
     };
     let mut uploader = make_uploader(journal);
-
     cloud_store.arm_fail_after_commit_before_reply();
     assert!(matches!(
         uploader.sync_once(),
@@ -579,7 +569,6 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
     assert_eq!(cloud_store.committed_samples(&stream).len(), 2);
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 2);
     assert_eq!(uploader.journal().stats().active_segments, 0);
-
     append_numbered_durable(uploader.journal_mut(), 3..=4);
     disk.fail_after_next_syncs(0);
     assert!(matches!(
@@ -599,7 +588,6 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
     assert!(recovered_b.caught_up);
     assert_eq!(cloud_store.committed_samples(&stream).len(), 4);
     assert_eq!(uploader.journal().stats().active_segments, 0);
-
     append_numbered_durable(uploader.journal_mut(), 5..=8);
     assert_eq!(uploader.journal().stats().active_segments, 2);
     disk.fail_after_next_syncs(1);
@@ -620,7 +608,6 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
     assert_eq!(unacked.len(), 2);
     assert_eq!(unacked[0].sequence, 7);
     assert_eq!(unacked[1].sequence, 8);
-
     let mut uploader = make_uploader(reopened_c);
     let final_catchup = uploader
         .sync_until_caught_up(8)
@@ -678,7 +665,6 @@ fn assert_gateway_quorum_loss_and_cloud_drain(
         })
     ));
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 4);
-
     let rogue_cloud =
         EdgeReceiver::new(InMemoryEdgeStore::new(), make_cloud_authority(99), 1).expect("rogue");
     assert!(matches!(
@@ -696,7 +682,6 @@ fn assert_gateway_quorum_loss_and_cloud_drain(
             .len(),
         4
     );
-
     let drain_1 = gateway
         .drain_to_cloud("tenant-a", stream, cloud_receiver, 2, 41_000)
         .expect("surviving replica drains 1..=4 to cloud");
@@ -723,7 +708,6 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
     let stream = fixture_stream(1);
     let cloud_auth = make_cloud_authority(41);
     let gateway_auth = make_gateway_authority(42);
-
     assert!(matches!(
         gateway_auth.sign_receipt(stream.clone(), 1, 1, 1_000),
         Err(EdgeCustodyError::Wire(EdgeSyncError::InvalidReplicaCount {
@@ -750,7 +734,6 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
         )
         .expect("3-replica redundant gateway"),
     );
-
     let gw_batch_1 = SyncBatch::new(
         stream.clone(),
         vec![make_record(1, b"gw-1"), make_record(3, b"gw-3")],
@@ -771,7 +754,6 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
             custody_tier: CustodyTier::RedundantGateway,
         })
     ));
-
     gateway
         .set_replica_offline(2, true)
         .expect("kill replica 2");
@@ -809,7 +791,6 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
     assert_eq!(uploader.journal().stats().active_segments, 0);
 
     assert_gateway_quorum_loss_and_cloud_drain(&gateway, &mut uploader, &cloud_receiver, &stream);
-
     gateway
         .set_replica_offline(1, false)
         .expect("restore replica 1");
@@ -892,7 +873,6 @@ fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
     let cloud_receiver = EdgeReceiver::new(cloud_store.clone(), cloud_auth, 3).expect("cloud");
     let relay = MeshPeerRelay::new("mesh-peer-09", 1, 16).expect("create mesh peer relay");
     assert_eq!(relay.relay_peer_id(), "mesh-peer-09");
-
     let ack_1 = relay
         .accept_batch(read_journal_batch(&journal, &stream, 0, 2))
         .expect("relay buffers batch 1");
@@ -904,7 +884,6 @@ fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
     assert!(!ack_1.authorizes_eviction());
     assert!(!ack_2.authorizes_eviction());
     assert_eq!(relay.buffered_count(), 2);
-
     assert!(matches!(
         journal.apply_custody_receipt(1, 4, ack_2.authorizes_eviction()),
         Err(EdgeJournalError::ReceiptNotEvictionAuthorized)
@@ -912,7 +891,6 @@ fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
     assert_rogue_peer_receipts_rejected(&trust, &cloud_key_id, &stream);
     assert_eq!(journal.stats().durable_receipt_seq, 0);
     assert_eq!(journal.stats().active_segments, 2);
-
     cloud_store.set_offline(true);
     assert!(matches!(
         relay.forward_to_cloud("tenant-a", &cloud_receiver, 51_000),
@@ -940,7 +918,6 @@ fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
     assert_eq!(reclaim.reclaimed_segments, 2);
     assert_eq!(journal.stats().active_segments, 0);
     assert_eq!(cloud_store.committed_samples(&stream).len(), 4);
-
     let gw_auth = make_gateway_authority(55);
     let gw_trust = gateway_enabled_trust(cloud_receiver.authority(), &gw_auth);
     let gateway = RedundantGatewayCluster::new(

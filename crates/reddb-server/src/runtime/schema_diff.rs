@@ -69,7 +69,6 @@ pub fn compute_column_diff(
     let mut operations: Vec<DiffOp> = Vec::new();
     let mut unpaired_drops: Vec<&DeclaredColumnContract> = Vec::new();
     let mut unpaired_adds: Vec<&CreateColumnDef> = Vec::new();
-
     for (name, t) in &target_by_name {
         match current_by_name.get(name) {
             None => {
@@ -86,15 +85,12 @@ pub fn compute_column_diff(
             }
         }
     }
-
     for (name, c) in &current_by_name {
         if !target_by_name.contains_key(name) {
             unpaired_drops.push(*c);
         }
     }
-
     let rename_candidates = detect_rename_candidates(&unpaired_drops, &unpaired_adds);
-
     for c in unpaired_drops {
         operations.push(DiffOp::DropColumn(c.name.clone()));
     }
@@ -136,7 +132,6 @@ pub fn column_equivalent(c: &DeclaredColumnContract, t: &CreateColumnDef) -> boo
     if !type_match {
         return false;
     }
-
     if c.generated.as_ref().map(|expression| expression.source())
         != t.generated.as_ref().map(|expression| expression.source())
         || c.generated
@@ -157,19 +152,15 @@ pub fn column_equivalent(c: &DeclaredColumnContract, t: &CreateColumnDef) -> boo
     {
         return false;
     }
-
     if normalize_default(&c.default) != normalize_default(&t.default) {
         return false;
     }
-
     if c.enum_variants != t.enum_variants {
         return false;
     }
-
     if c.array_element != t.array_element {
         return false;
     }
-
     if c.decimal_precision != t.decimal_precision {
         return false;
     }
@@ -251,7 +242,6 @@ fn score_rename_pair(
     if !type_match {
         return None;
     }
-
     let constraints_match = drop_col.not_null == add_col.not_null
         && drop_col.unique == add_col.unique
         && drop_col.primary_key == add_col.primary_key
@@ -262,11 +252,9 @@ fn score_rename_pair(
     {
         return Some((RenameConfidence::High, "type_match+constraints+default"));
     }
-
     if constraints_match {
         return Some((RenameConfidence::Medium, "type_match+constraints"));
     }
-
     Some((RenameConfidence::Low, "type_match"))
 }
 

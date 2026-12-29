@@ -6,17 +6,11 @@ use super::value_compare::{partial_compare_values, values_equal};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubqueryType {
     Scalar,
-
     Exists,
-
     NotExists,
-
     In,
-
     NotIn,
-
     Any(CompareOp),
-
     All(CompareOp),
 }
 
@@ -33,15 +27,10 @@ pub enum CompareOp {
 #[derive(Debug, Clone)]
 pub struct SubqueryDef {
     pub id: usize,
-
     pub subquery_type: SubqueryType,
-
     pub compare_var: Option<Var>,
-
     pub result_var: Option<Var>,
-
     pub outer_refs: Vec<Var>,
-
     pub is_correlated: bool,
 }
 
@@ -97,13 +86,9 @@ impl SubqueryDef {
 #[derive(Debug, Clone)]
 pub enum SubqueryCache {
     Unevaluated,
-
     Scalar(Option<Value>),
-
     Boolean(bool),
-
     ValueSet(HashSet<ValueHash>),
-
     ValueList(Vec<Value>),
 }
 
@@ -150,16 +135,13 @@ impl SubqueryExecutor {
         F: FnOnce(&Binding) -> Vec<Binding>,
     {
         let negated = matches!(def.subquery_type, SubqueryType::NotExists);
-
         if !def.is_correlated {
             if let SubqueryCache::Boolean(result) = &self.cache[def.id] {
                 return if negated { !*result } else { *result };
             }
         }
-
         let results = execute_subquery(outer_binding);
         let exists = !results.is_empty();
-
         if !def.is_correlated {
             self.cache[def.id] = SubqueryCache::Boolean(exists);
         }
@@ -186,11 +168,8 @@ impl SubqueryExecutor {
                 return result.clone();
             }
         }
-
         let results = execute_subquery(outer_binding);
-
         let value = results.first().and_then(|b| b.get(result_var)).cloned();
-
         if !def.is_correlated {
             self.cache[def.id] = SubqueryCache::Scalar(value.clone());
         }
@@ -210,7 +189,6 @@ impl SubqueryExecutor {
         F: FnOnce(&Binding) -> Vec<Binding>,
     {
         let negated = matches!(def.subquery_type, SubqueryType::NotIn);
-
         if !def.is_correlated {
             if let SubqueryCache::ValueSet(set) = &self.cache[def.id] {
                 let hash = ValueHash::from(check_value);
@@ -218,7 +196,6 @@ impl SubqueryExecutor {
                 return if negated { !in_set } else { in_set };
             }
         }
-
         let results = execute_subquery(outer_binding);
         let set: HashSet<ValueHash> = results
             .iter()
@@ -228,7 +205,6 @@ impl SubqueryExecutor {
 
         let hash = ValueHash::from(check_value);
         let in_set = set.contains(&hash);
-
         if !def.is_correlated {
             self.cache[def.id] = SubqueryCache::ValueSet(set);
         }
@@ -257,7 +233,6 @@ impl SubqueryExecutor {
                 return list.iter().any(|v| compare_with_op(check_value, v, op));
             }
         }
-
         let results = execute_subquery(outer_binding);
         let list: Vec<Value> = results
             .iter()
@@ -265,7 +240,6 @@ impl SubqueryExecutor {
             .collect();
 
         let result = list.iter().any(|v| compare_with_op(check_value, v, op));
-
         if !def.is_correlated {
             self.cache[def.id] = SubqueryCache::ValueList(list);
         }
@@ -293,19 +267,16 @@ impl SubqueryExecutor {
                 return list.iter().all(|v| compare_with_op(check_value, v, op));
             }
         }
-
         let results = execute_subquery(outer_binding);
         let list: Vec<Value> = results
             .iter()
             .filter_map(|b| b.get(result_var).cloned())
             .collect();
-
         let result = if list.is_empty() {
             true
         } else {
             list.iter().all(|v| compare_with_op(check_value, v, op))
         };
-
         if !def.is_correlated {
             self.cache[def.id] = SubqueryCache::ValueList(list);
         }
@@ -384,12 +355,10 @@ mod tests {
         let mut executor = SubqueryExecutor::new(1);
         let def = SubqueryDef::exists(0, false);
         let outer = Binding::empty();
-
         let result = executor.eval_exists(&def, &outer, |_| {
             vec![make_binding(&[("x", Value::Integer(1))])]
         });
         assert!(result);
-
         let result2 = executor.eval_exists(&def, &outer, |_| {
             panic!("Should use cache!");
         });
@@ -421,7 +390,6 @@ mod tests {
             ]
         });
         assert!(in_set);
-
         let check2 = Value::Integer(5);
         let not_in = executor.eval_in(&def, &Binding::empty(), &check2, &result_var, |_| {
             panic!("Should use cache!");
@@ -456,7 +424,6 @@ mod tests {
 
         let check = Value::Integer(5);
         let result_var = Var::new("y");
-
         let result = executor.eval_any(
             &def,
             &Binding::empty(),
@@ -488,7 +455,6 @@ mod tests {
 
         let check = Value::Integer(5);
         let result_var = Var::new("y");
-
         let result = executor.eval_all(
             &def,
             &Binding::empty(),
@@ -504,7 +470,6 @@ mod tests {
             },
         );
         assert!(result);
-
         executor.reset();
         let check2 = Value::Integer(2);
         let result2 = executor.eval_all(
@@ -529,13 +494,11 @@ mod tests {
         let def = SubqueryDef::exists(0, false).with_outer_refs(vec![Var::new("outer_id")]);
 
         let mut call_count = 0;
-
         let outer1 = make_binding(&[("outer_id", Value::Integer(1))]);
         let _ = executor.eval_exists(&def, &outer1, |_| {
             call_count += 1;
             vec![make_binding(&[("x", Value::Integer(1))])]
         });
-
         let outer2 = make_binding(&[("outer_id", Value::Integer(2))]);
         let _ = executor.eval_exists(&def, &outer2, |_| {
             call_count += 1;

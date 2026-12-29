@@ -248,7 +248,6 @@ unsafe fn score_block_avx2_inner(
         let score = _mm256_fmadd_ps(v_scale, *sum, v_bias);
         _mm256_storeu_ps(out.as_mut_ptr().add(lane_start), score);
     }
-
     for score in out.iter_mut().take(BLOCK_LANES).skip(n_vectors) {
         *score = 0.0;
     }
@@ -296,7 +295,6 @@ unsafe fn score_block_avx512bw_inner(
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-
     let mut accum = [_mm512_setzero_si512(); 4];
     let nibble_mask = _mm512_set1_epi8(0x0f);
 
@@ -316,7 +314,6 @@ unsafe fn score_block_avx512bw_inner(
 
         g += 2;
     }
-
     let mut accum256 = [
         _mm256_add_epi16(
             _mm512_castsi512_si256(accum[0]),
@@ -335,7 +332,6 @@ unsafe fn score_block_avx512bw_inner(
             _mm512_extracti64x4_epi64(accum[3], 1),
         ),
     ];
-
     if g < n_byte_groups {
         let nibble_mask_256 = _mm256_set1_epi8(0x0f);
         let codes = _mm256_loadu_si256(block_codes.as_ptr().add(g * BLOCK_LANES) as *const __m256i);
@@ -350,10 +346,8 @@ unsafe fn score_block_avx512bw_inner(
         accum256[2] = _mm256_add_epi16(accum256[2], hi_scores);
         accum256[3] = _mm256_add_epi16(accum256[3], _mm256_srli_epi16(hi_scores, 8));
     }
-
     accum256[0] = _mm256_sub_epi16(accum256[0], _mm256_slli_epi16(accum256[1], 8));
     accum256[2] = _mm256_sub_epi16(accum256[2], _mm256_slli_epi16(accum256[3], 8));
-
     let dis0 = _mm256_add_epi16(
         _mm256_permute2x128_si256(accum256[0], accum256[1], 0x21),
         _mm256_blend_epi32(accum256[0], accum256[1], 0xf0),
@@ -365,7 +359,6 @@ unsafe fn score_block_avx512bw_inner(
 
     let v_scale = _mm512_set1_ps(lut.scale);
     let v_bias = _mm512_set1_ps(lut.bias);
-
     let sum0 = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(dis0));
     let scores0 = _mm512_fmadd_ps(v_scale, sum0, v_bias);
     _mm512_storeu_ps(out.as_mut_ptr(), scores0);
@@ -373,7 +366,6 @@ unsafe fn score_block_avx512bw_inner(
     let sum1 = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(dis1));
     let scores1 = _mm512_fmadd_ps(v_scale, sum1, v_bias);
     _mm512_storeu_ps(out.as_mut_ptr().add(16), scores1);
-
     for score in out.iter_mut().take(BLOCK_LANES).skip(n_vectors) {
         *score = 0.0;
     }
@@ -415,7 +407,6 @@ unsafe fn score_block_neon_inner(
     out: &mut [f32; BLOCK_LANES],
 ) {
     use std::arch::aarch64::*;
-
     let mut acc_h0_lo = vdupq_n_u16(0);
     let mut acc_h0_hi = vdupq_n_u16(0);
     let mut acc_h1_lo = vdupq_n_u16(0);
@@ -428,17 +419,14 @@ unsafe fn score_block_neon_inner(
         let lo_pair = vld1q_u8(block_codes.as_ptr().add(base + 16));
         let hi_lut = vld1q_u8(lut.bytes.as_ptr().add(g * 32));
         let lo_lut = vld1q_u8(lut.bytes.as_ptr().add(g * 32 + 16));
-
         let idx_lo_h0 = vandq_u8(lo_pair, nibble_mask);
         let idx_hi_h0 = vandq_u8(hi_pair, nibble_mask);
         let idx_lo_h1 = vshrq_n_u8(lo_pair, 4);
         let idx_hi_h1 = vshrq_n_u8(hi_pair, 4);
-
         let s_lo_h0 = vqtbl1q_u8(lo_lut, idx_lo_h0);
         let s_hi_h0 = vqtbl1q_u8(hi_lut, idx_hi_h0);
         let s_lo_h1 = vqtbl1q_u8(lo_lut, idx_lo_h1);
         let s_hi_h1 = vqtbl1q_u8(hi_lut, idx_hi_h1);
-
         acc_h0_lo = vaddq_u16(
             acc_h0_lo,
             vaddl_u8(vget_low_u8(s_lo_h0), vget_low_u8(s_hi_h0)),
@@ -459,7 +447,6 @@ unsafe fn score_block_neon_inner(
 
     let scale = vdupq_n_f32(lut.scale);
     let bias = vdupq_n_f32(lut.bias);
-
     let conv = |acc_u16: uint16x8_t| -> [f32; 8] {
         let lo_u32 = vmovl_u16(vget_low_u16(acc_u16));
         let hi_u32 = vmovl_u16(vget_high_u16(acc_u16));
@@ -477,7 +464,6 @@ unsafe fn score_block_neon_inner(
     let h0_hi = conv(acc_h0_hi);
     let h1_lo = conv(acc_h1_lo);
     let h1_hi = conv(acc_h1_hi);
-
     let mut scores_h0 = [0.0f32; 16];
     let mut scores_h1 = [0.0f32; 16];
     scores_h0[..8].copy_from_slice(&h0_lo);
@@ -490,7 +476,6 @@ unsafe fn score_block_neon_inner(
         out[lane] = scores_h0[perm_pos];
         out[lane + 16] = scores_h1[perm_pos];
     }
-
     for score in out.iter_mut().take(BLOCK_LANES).skip(n_vectors) {
         *score = 0.0;
     }
@@ -618,7 +603,6 @@ mod tests {
         for query in &queries {
             let lut = QueryLut::build(query, &centroids);
             let n_byte_groups = lut.n_byte_groups;
-
             for n in [1usize, 31, 32, 33, 95, 96, 97] {
                 let mut storage = BlockedCodeStorage::new(n_byte_groups);
                 for i in 0..n {
@@ -683,7 +667,6 @@ mod tests {
         for query in &queries {
             let lut = QueryLut::build(query, &centroids);
             let n_byte_groups = lut.n_byte_groups;
-
             for n in [1usize, 31, 32, 33, 95, 96, 97] {
                 let mut storage = BlockedCodeStorage::new(n_byte_groups);
                 for i in 0..n {
@@ -742,7 +725,6 @@ mod tests {
         for query in &queries {
             let lut = QueryLut::build(query, &centroids);
             let n_byte_groups = lut.n_byte_groups;
-
             for n in [1usize, 31, 32, 33, 95, 96, 97] {
                 let mut storage = BlockedCodeStorage::new(n_byte_groups);
                 for i in 0..n {

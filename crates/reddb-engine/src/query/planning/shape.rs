@@ -1617,7 +1617,6 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
         }
         None => None,
     };
-
     let where_expr = bind_optional_expr(query.where_expr.as_ref(), binds)?;
     let filter = where_expr.as_ref().map(expr_to_filter);
     Some(TableQuery {

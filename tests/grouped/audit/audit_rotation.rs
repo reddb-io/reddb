@@ -42,7 +42,6 @@ fn rotates_at_threshold_and_compresses() {
         !rotated.is_empty(),
         "expected at least one rotated .zst archive"
     );
-
     let active_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     assert!(
         active_size > 0,
@@ -55,7 +54,6 @@ fn query_reads_across_rotated_files() {
     let dir = temp_dir("rot-query");
     let path = dir.join(".audit.log");
     let logger = AuditLogger::with_max_bytes(path.clone(), 4096);
-
     for _ in 0..50 {
         logger.record_event(
             AuditEvent::builder("auth/login.ok")

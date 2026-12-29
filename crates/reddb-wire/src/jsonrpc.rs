@@ -75,7 +75,6 @@ pub fn read_payload_auto<R: BufRead>(
                 JsonRpcFraming::NewlineDelimited,
             )));
         }
-
         let mut content_length: Option<usize> = None;
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("content-length:") {
@@ -204,7 +203,6 @@ pub fn build_notification<S: JsonRpcSerializer>(method: &str, params: S::Value) 
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-
     #[derive(Clone)]
     enum TestJson {
         Null,
@@ -335,7 +333,6 @@ mod tests {
             written,
             format!("Content-Length: {}\r\n\r\n{}", body.len(), body)
         );
-
         let mut reader = std::io::BufReader::new(written.as_bytes());
         assert_eq!(read_payload(&mut reader).unwrap(), Some(body.to_string()));
     }

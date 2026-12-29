@@ -319,7 +319,6 @@ mod tests {
             .member_mut(&ident("CN=node-a"))
             .unwrap()
             .assign_ranges(3);
-
         let outcome = catalog.admit(data_member("CN=node-a"));
         assert_eq!(outcome, AdmissionOutcome::AlreadyMember);
         assert_eq!(
@@ -339,7 +338,6 @@ mod tests {
     fn autodetect_is_limited_to_authorized_members() {
         let cid = ClusterId::new("cluster-x").unwrap();
         let catalog = MembershipCatalog::new(cid, [data_member("CN=node-a")]);
-
         assert!(catalog.is_autodetect_eligible(&ident("CN=node-a")));
         assert!(!catalog.is_autodetect_eligible(&ident("CN=random-peer")));
         assert_eq!(catalog.autodetect_candidates().count(), 1);

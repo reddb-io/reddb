@@ -438,7 +438,6 @@ mod tests {
             "an explicit snapshot must produce the same visible set on any thread"
         );
         assert_eq!(on_installing_thread, HashSet::from([1, 2, 6, 7]));
-
         let raw_manager = Arc::clone(&manager);
         let raw_count = std::thread::spawn(move || raw_manager.query_all(|_| true).len())
             .join()

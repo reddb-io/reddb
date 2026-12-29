@@ -169,7 +169,6 @@ pub fn column_batch_from_block(
 
     let mut fields = Vec::with_capacity(projection.len());
     let mut columns = Vec::with_capacity(projection.len());
-
     for &id in projection {
         let pos = decoded
             .iter()
@@ -203,7 +202,6 @@ pub fn column_batch_from_block_lazy(
 ) -> Result<(ColumnBatch, LazyScanStats), ColumnarScanError> {
     let frame = reddb_file::decode_column_block_frame(bytes).map_err(ColumnBlockError::from)?;
     let row_count = frame.row_count as usize;
-
     let mut fields = Vec::with_capacity(projection.len());
     for &id in projection {
         let dir = frame
@@ -263,7 +261,6 @@ pub fn column_batch_from_block_lazy(
         .into_iter()
         .filter(|&idx| idx < projection.len())
         .collect();
-
     if pred_pos.len() != pred.referenced_columns().len() || pred_pos.len() == projection.len() {
         let full = column_batch_from_block(bytes, projection)?;
         let sel = evaluate_selection_vector(&full, 0..full.len(), pred);
@@ -288,7 +285,6 @@ pub fn column_batch_from_block_lazy(
             },
         ));
     }
-
     let mut pred_col_ids: Vec<u32> = Vec::with_capacity(pred_pos.len());
     let mut mapping: Vec<Option<usize>> = vec![None; projection.len()];
     for &pos in &pred_pos {
@@ -307,12 +303,10 @@ pub fn column_batch_from_block_lazy(
     let remapped_pred = pred
         .remap_columns(&mapping)
         .expect("all predicate columns mapped");
-
     let sel = evaluate_selection_vector(&pred_batch, 0..pred_batch.len(), &remapped_pred);
     let payload_positions: Vec<usize> = (0..projection.len())
         .filter(|pos| mapping[*pos].is_none())
         .collect();
-
     if sel.is_empty() {
         return Ok((
             ColumnBatch::empty(full_schema),
@@ -327,7 +321,6 @@ pub fn column_batch_from_block_lazy(
             },
         ));
     }
-
     let mut payload_col_ids: Vec<u32> = Vec::with_capacity(payload_positions.len());
     let mut payload_map: Vec<Option<usize>> = vec![None; projection.len()];
     for &pos in &payload_positions {
@@ -417,7 +410,6 @@ pub fn columnar_top_k_blocks(
     let lead_col_id = *projection
         .get(lead_key.column)
         .ok_or(ColumnarScanError::MissingColumn(lead_key.column as u32))?;
-
     let first_frame =
         reddb_file::decode_column_block_frame(blocks[0]).map_err(ColumnBlockError::from)?;
     let mut fields = Vec::with_capacity(projection.len());
@@ -694,7 +686,6 @@ mod tests {
         let n = 50_000;
         let block = sealed_columnar_chunk(n);
         let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
-
         let _ = points_from_column_block(&block).unwrap();
         let _ = column_batch_from_block(&block, &projection).unwrap();
 
@@ -712,7 +703,6 @@ mod tests {
             batch_rows = column_batch_from_block(&block, &projection).unwrap().len();
         }
         let batch_elapsed = t_batch.elapsed();
-
         assert_eq!(row_rows, n);
         assert_eq!(batch_rows, n);
 
@@ -802,7 +792,6 @@ mod tests {
 
         let block = sealed_columnar_chunk(1_024);
         let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
-
         let empty_pred = Predicate::Lt {
             column: 0,
             value: Literal::Int64(1_000),
@@ -818,7 +807,6 @@ mod tests {
         assert_eq!(empty_stats.payload_columns_skipped, 1);
         assert_eq!(empty_stats.rows_scanned, 1_024);
         assert_eq!(empty_stats.rows_surviving, 0);
-
         let selective_pred = Predicate::GtEq {
             column: 1,
             value: Literal::Float64(96.25),
@@ -841,7 +829,6 @@ mod tests {
     #[test]
     fn columnar_top_k_blocks_occludes_dominated_rdcc_blocks_without_decoding() {
         use super::super::operators::top_k::{batch_top_k_with_zones, SortKeySpec};
-
         let band_order: [u64; 10] = [5, 8, 1, 9, 0, 7, 3, 6, 2, 4];
         let mut owned_blocks = Vec::new();
         for &band in &band_order {
@@ -867,7 +854,6 @@ mod tests {
         assert_eq!(topk_stats.chunks_scanned, 1);
         assert_eq!(lazy_stats.blocks_scanned, 1);
         assert_eq!(actual.len(), 15);
-
         let eager_batches: Vec<ColumnBatch> = block_refs
             .iter()
             .map(|b| column_batch_from_block(b, &projection).unwrap())

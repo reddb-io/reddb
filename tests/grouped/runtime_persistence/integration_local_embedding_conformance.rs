@@ -138,7 +138,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         vector: vec![1.0, 0.0],
         calls: Arc::clone(&calls),
     }));
-
     let (_http_db, http_rt) = support::persistent_runtime("local-embedding-http");
     register_installed_local_model(&http_rt, "mini-en", 2);
     let addr = spawn_http_server(http_rt);
@@ -160,7 +159,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         body.contains("\"dimensions\":2"),
         "HTTP response must pin registered dimensions: {body}"
     );
-
     let grpc_rt = rt();
     register_installed_local_model(&grpc_rt, "mini-en", 2);
     let mut payload = Map::new();
@@ -193,7 +191,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         .and_then(JsonValue::as_array)
         .expect("grpc embeddings array");
     assert_eq!(grpc_vecs.len(), 2, "one row per input");
-
     let search_rt = rt();
     register_installed_local_model(&search_rt, "mini-en", 2);
     let q = &search_rt;
@@ -212,7 +209,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         !search.result.records.is_empty(),
         "VECTOR SEARCH SIMILAR TO '<text>' with provider=local must resolve seeded vector"
     );
-
     let ae_rt = rt();
     register_installed_local_model(&ae_rt, "mini-en", 2);
     let ae_q = &ae_rt;
@@ -232,7 +228,6 @@ fn local_provider_conformance_all_surfaces_offline() {
         1,
         "auto-embedded vector must be searchable"
     );
-
     let total_calls = *calls.lock().unwrap();
     assert!(
         total_calls >= 4,

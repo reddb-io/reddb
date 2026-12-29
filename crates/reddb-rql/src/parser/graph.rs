@@ -58,10 +58,8 @@ impl<'a> Parser<'a> {
 
     pub fn parse_graph_pattern(&mut self) -> Result<GraphPattern, ParseError> {
         let mut pattern = GraphPattern::new();
-
         let first_node = self.parse_node_pattern()?;
         pattern.nodes.push(first_node);
-
         while self.peek() == &Token::Dash || self.peek() == &Token::ArrowLeft {
             let (edge, next_node) =
                 self.parse_edge_and_node(pattern.nodes.last().unwrap().alias.clone())?;
@@ -76,7 +74,6 @@ impl<'a> Parser<'a> {
         self.expect(Token::LParen)?;
 
         let alias = self.expect_ident()?;
-
         let node_label = if self.consume(&Token::Colon)? {
             let label = self.expect_ident_or_keyword()?;
             Some(self.parse_node_label(&label)?)
@@ -107,7 +104,6 @@ impl<'a> Parser<'a> {
         if !incoming {
             self.expect(Token::Dash)?;
         }
-
         self.expect(Token::LBracket)?;
 
         let alias = if let Token::Ident(name) = self.peek() {
@@ -124,7 +120,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         let (min_hops, max_hops) = if self.consume(&Token::Star)? {
             if let Token::Integer(_) = self.peek() {
                 let min = self.parse_integer()? as u32;
@@ -142,7 +137,6 @@ impl<'a> Parser<'a> {
         };
 
         self.expect(Token::RBracket)?;
-
         let direction = if incoming {
             self.expect(Token::Dash)?;
             EdgeDirection::Incoming
@@ -152,7 +146,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::Dash)?;
             EdgeDirection::Both
         };
-
         let next_node = self.parse_node_pattern()?;
 
         let edge = EdgePattern {

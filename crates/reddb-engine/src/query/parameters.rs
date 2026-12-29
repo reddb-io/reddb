@@ -495,7 +495,6 @@ fn bind_validated_parameters(
             ..hybrid.clone()
         }));
     }
-
     if let QueryExpr::SearchCommand(SearchCommand::Similar {
         vector,
         text,
@@ -1130,7 +1129,6 @@ fn bind_validated_parameters(
         bound.question_param = None;
         return Ok(QueryExpr::Ask(bound));
     }
-
     if let QueryExpr::Join(join) = expr {
         let expr = QueryExpr::Join(bind_joined_vector_searches(join, params)?);
         let Some(QueryExpr::Join(mut bound)) = bind_user_param_query(&expr, params) else {

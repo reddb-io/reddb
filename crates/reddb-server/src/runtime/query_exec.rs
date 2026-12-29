@@ -144,7 +144,6 @@ fn execute_runtime_table_query_materialized_with_exists(
     if !query.distinct_on.is_empty() && !table_query_is_implicit_scalar_select(query) {
         return enhanced_select::execute_distinct_on(db, query, index_store);
     }
-
     if table_query_is_implicit_scalar_select(query)
         && !has_aggregate_projections(&effective_projections)
         && effective_group_by.is_empty()
@@ -192,7 +191,6 @@ fn execute_runtime_table_query_materialized_with_exists(
             pre_serialized_json: None,
         });
     }
-
     if has_aggregate_projections(&effective_projections)
         || !effective_group_by.is_empty()
         || effective_having.is_some()
@@ -205,7 +203,6 @@ fn execute_runtime_table_query_materialized_with_exists(
             || aggregate::execute_aggregate_query(db, query, index_store, exists),
         );
     }
-
     if effective_filter.is_some()
         && !query.distinct
         && query.order_by.is_empty()
@@ -297,7 +294,6 @@ fn execute_runtime_table_query_materialized_with_exists(
             return Ok(UnifiedResult::default());
         }
     }
-
     let needs_all_rows = query.distinct
         || effective_projections
             .iter()

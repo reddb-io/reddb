@@ -592,10 +592,8 @@ fn document_update_keeps_body_json_in_sync_with_promoted_column() {
         &rt,
         "UPDATE body_sync_docs SET score = 42 WHERE name = 'doc'",
     );
-
     let promoted = exec(&rt, "SELECT score FROM body_sync_docs WHERE name = 'doc'");
     assert_eq!(int_field(only_record(&promoted), "score"), 42);
-
     let with_body = exec(&rt, "SELECT body FROM body_sync_docs WHERE name = 'doc'");
     let body = json_field(only_record(&with_body), "body");
     assert_eq!(
@@ -661,7 +659,6 @@ fn document_nested_set_creates_intermediate_objects() {
         "intermediate objects must be created by the nested SET, got {body:?}"
     );
     assert_eq!(body["keep"].as_str(), Some("me"), "siblings must survive");
-
     let promoted = exec(
         &rt,
         "SELECT settings FROM body_intermediate_docs WHERE name = 'doc'",
@@ -691,7 +688,6 @@ fn document_nested_set_rejects_reserved_top_level() {
         error.contains("reserved") && error.contains("rkind"),
         "reserved top-level SET must be rejected with the ADR 0066 error, got: {error}"
     );
-
     let with_body = exec(
         &rt,
         "SELECT body FROM body_reserved_docs WHERE name = 'doc'",
@@ -776,7 +772,6 @@ fn document_nested_set_through_array_rejected() {
         error.contains("not an object"),
         "path-through-array must fail with a clear error, got: {error}"
     );
-
     let with_body = exec(
         &rt,
         "SELECT body FROM body_thru_array_docs WHERE name = 'doc'",

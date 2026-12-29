@@ -173,7 +173,6 @@ mod tests {
 
         let db = rt.db();
         let store = db.store();
-
         let _pub_guard = store.vault_publication_lock.lock();
         db.invalidate_collection_contract_cache();
 

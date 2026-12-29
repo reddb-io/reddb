@@ -381,7 +381,6 @@ mod tests {
     fn audit_log_preserves_low_control_bytes() {
         let payload = "collection\x01name\x07with\x1fbells";
         let encoded = encode(payload);
-
         assert!(
             encoded.contains("\\u0001"),
             "expected \\u0001 escape in {encoded:?}"
@@ -398,7 +397,6 @@ mod tests {
             !encoded.contains('\x01'),
             "raw \\x01 must not appear in encoded output"
         );
-
         let parsed: String = from_str(&encoded).expect("audit payload must parse");
         assert_eq!(parsed, payload);
     }

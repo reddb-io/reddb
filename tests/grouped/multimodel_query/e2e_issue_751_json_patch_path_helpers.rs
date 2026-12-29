@@ -224,7 +224,6 @@ fn kv_patch_set_nested_path_preserves_siblings() {
     assert_eq!(value["user"], json!("hansel"));
     assert_eq!(value["prefs"]["theme"], json!("dark"));
     assert_eq!(value["prefs"]["lang"], json!("en"));
-
     let (status, got) = http_request(
         &addr,
         "GET",
@@ -325,7 +324,6 @@ fn kv_patch_dry_run_validates_without_mutation() {
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["dry_run"], json!(true));
-
     let (_, got) = http_request(&addr, "GET", "/collections/issue751_kv_dry/kvs/cfg", None);
     assert_eq!(got["value"]["theme"], json!("dark"));
 }

@@ -506,7 +506,6 @@ pub(crate) fn resolve_entity_field<'a>(
         }
         _ => return None,
     };
-
     match column {
         "rid" | "entity_id" => {
             return Some(Cow::Owned(Value::UnsignedInteger(
@@ -566,7 +565,6 @@ pub(crate) fn resolve_entity_field<'a>(
         }
         _ => {}
     }
-
     if let Some(row) = entity.data.as_row() {
         if let Some(Value::Json(bytes)) = row.get_field("body") {
             if let Some(value) = crate::document_body::read_body_field(bytes, column) {
@@ -577,13 +575,11 @@ pub(crate) fn resolve_entity_field<'a>(
             return Some(Cow::Borrowed(value));
         }
     }
-
     if let EntityData::Node(ref node) = entity.data {
         if let Some(value) = node.properties.get(column) {
             return Some(Cow::Borrowed(value));
         }
     }
-
     if let EntityData::Edge(ref edge) = entity.data {
         if column == "weight" {
             return Some(Cow::Owned(Value::Float(edge.weight as f64)));
@@ -592,7 +588,6 @@ pub(crate) fn resolve_entity_field<'a>(
             return Some(Cow::Borrowed(value));
         }
     }
-
     if let EntityData::TimeSeries(ref ts) = entity.data {
         match column {
             "metric" => return Some(Cow::Owned(Value::text(ts.metric.as_str()))),
@@ -624,7 +619,6 @@ pub(crate) fn resolve_entity_field<'a>(
             return Some(Cow::Owned(value));
         }
     }
-
     match &entity.kind {
         EntityKind::GraphNode(ref gn) => match column {
             "label" => return Some(Cow::Owned(Value::text(gn.label.to_string()))),
@@ -649,7 +643,6 @@ pub(crate) fn resolve_entity_field<'a>(
         },
         _ => {}
     }
-
     if column == "id" {
         return Some(Cow::Owned(Value::UnsignedInteger(
             entity.logical_id().raw(),
@@ -701,7 +694,6 @@ pub(crate) fn resolve_entity_document_path(
             return resolve_runtime_document_path_from_value(value, tail);
         }
     }
-
     if let EntityData::TimeSeries(ref ts) = entity.data {
         let root_value = match root.as_str() {
             "tags" => Some(timeseries_tags_json_value(&ts.tags)),

@@ -659,7 +659,6 @@ fn parse_rfc3339_ms(s: &str) -> Result<u128, PolicyError> {
     let hour: u64 = s[11..13].parse().map_err(|_| bad())?;
     let minute: u64 = s[14..16].parse().map_err(|_| bad())?;
     let second: u64 = s[17..19].parse().map_err(|_| bad())?;
-
     let mut idx = 19;
     let mut millis: u64 = 0;
     if idx < bytes.len() && bytes[idx] == b'.' {
@@ -676,7 +675,6 @@ fn parse_rfc3339_ms(s: &str) -> Result<u128, PolicyError> {
             millis = combined.parse().map_err(|_| bad())?;
         }
     }
-
     let mut offset_secs: i64 = 0;
     if idx < bytes.len() {
         match bytes[idx] {
@@ -1088,7 +1086,6 @@ pub fn evaluate(
             }
         }
     }
-
     let _ = ctx.principal_is_admin_role;
 
     match allow_hit {
@@ -1938,7 +1935,6 @@ mod tests {
             assert!(!allowed(&[&any, &deny], None), "unknown address: deny");
             assert!(!allowed(&[&allow], None), "unknown address: no allow");
         }
-
         let deny = policy("deny", "deny", r#""10.0.0.0/8""#);
         let _peer = RequestPeerGuard::install(ip("11.0.0.1"));
         let mut stated = ctx.clone();

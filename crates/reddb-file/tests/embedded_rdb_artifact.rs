@@ -211,7 +211,6 @@ fn append_tail_survives_external_writer_checkpoint_and_replacement() {
         EmbeddedRdbArtifact::read_wal_payloads(&open).expect("read"),
         [b"after checkpoint".to_vec()]
     );
-
     let replacement = dir.path().join("replacement.rdb");
     EmbeddedRdbArtifact::create(&replacement).expect("create replacement");
     EmbeddedRdbArtifact::append_wal_payloads(&replacement, &[b"replacement".to_vec()])
@@ -420,7 +419,6 @@ fn manifest_bit_rot_fails_the_open_didactically_instead_of_falling_back() {
         EmbeddedRdbArtifact::open_strict_manifest(&path).expect_err("manifest corruption fails");
     let msg = err.to_string();
     assert!(msg.contains("manifest checksum mismatch"), "{msg}");
-
     let err = EmbeddedRdbArtifact::open(&path).expect_err("open must not paper over bit rot");
     let msg = err.to_string();
     assert!(msg.contains("manifest zone"), "{msg}");
@@ -442,7 +440,6 @@ fn a_checkpoint_publishes_the_manifest_into_the_inactive_slot() {
         checkpointed.selected_superblock.manifest_offset, EMBEDDED_RDB_MANIFEST_1_OFFSET,
         "a checkpoint must not overwrite the manifest the live superblock roots through"
     );
-
     let mut file = OpenOptions::new()
         .read(true)
         .open(&path)
@@ -466,7 +463,6 @@ fn a_superblock_naming_a_manifest_outside_the_zone_is_refused() {
     let dir = temp_dir("manifest_misdirected");
     let path = dir.path().join("data.rdb");
     EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-
     for copy_offset in [
         EMBEDDED_RDB_SUPERBLOCK_0_OFFSET,
         EMBEDDED_RDB_SUPERBLOCK_1_OFFSET,
@@ -482,7 +478,6 @@ fn a_superblock_naming_a_manifest_outside_the_zone_is_refused() {
             .expect("operation should succeed");
         file.sync_all().expect("sync_all() should succeed");
     }
-
     let err = EmbeddedRdbArtifact::open(&path).expect_err("a forged pointer must not be chased");
     let msg = err.to_string();
     assert!(msg.contains("zone of"), "{msg}");
@@ -929,7 +924,6 @@ fn unreadable_superblock_bytes_report_io_not_corruption() {
     let dir = temp_dir("superblock_unreadable");
     let path = dir.path().join("data.rdb");
     EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-
     let file = OpenOptions::new().write(true).open(&path).expect("open");
     file.set_len(16).expect("truncate");
     drop(file);
@@ -951,7 +945,6 @@ fn zone_failure_guidance_names_real_commands() {
     let dir = temp_dir("zone_guidance");
     let path = dir.path().join("data.rdb");
     EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
-
     let mut file = OpenOptions::new().write(true).open(&path).expect("open");
     for offset in [
         EMBEDDED_RDB_SUPERBLOCK_0_OFFSET,
@@ -1076,7 +1069,6 @@ fn a_reused_checkpoint_slot_keeps_the_fallback_image_intact() {
     EmbeddedRdbArtifact::write_snapshot(&path, &rdst_image(2, IMAGE)).expect("checkpoint 2");
     let latest =
         EmbeddedRdbArtifact::write_snapshot(&path, &rdst_image(3, IMAGE)).expect("checkpoint 3");
-
     let newer_copy_offset = if latest.selected_superblock.copy_index == 0 {
         EMBEDDED_RDB_SUPERBLOCK_0_OFFSET
     } else {
@@ -1129,7 +1121,6 @@ fn checkpointing_an_unchanged_image_over_an_empty_wal_writes_nothing() {
         published.selected_superblock.generation
     );
     assert_eq!(fs::read(&path).expect("read artifact"), bytes_before);
-
     let mut changed = image.clone();
     changed[1024] ^= 0xFF;
     let republished = EmbeddedRdbArtifact::write_snapshot(&path, &changed).expect("changed");
@@ -1140,7 +1131,6 @@ fn checkpointing_an_unchanged_image_over_an_empty_wal_writes_nothing() {
             .unwrap(),
         changed
     );
-
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"pending".to_vec()]).expect("append");
     let folded = EmbeddedRdbArtifact::write_snapshot(&path, &changed).expect("fold wal");
     assert_eq!(folded.manifest.wal_live_bytes, 0);
@@ -1192,7 +1182,6 @@ fn windows_writer_validates_under_an_uninterrupted_share_reservation() {
     let append = || EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"commit".to_vec()]);
     let write = || OpenOptions::new().write(true).open(&alias);
     let offset = initial.manifest.snapshot_offset + 5;
-
     let external = write().expect("external write handle");
     let first = append().expect("full validation");
     rot_bit(&alias, offset);
@@ -1217,7 +1206,6 @@ fn windows_writer_validates_under_an_uninterrupted_share_reservation() {
             .len(),
         2
     );
-
     let too_large = vec![0; warm.manifest.wal_region_bytes as usize + 1];
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[too_large]).expect_err("WAL full");
     assert_eq!(

@@ -181,7 +181,6 @@ impl<'a> DmlTargetScan<'a> {
         if let Some(ids) = super::retention_sweeper::take_delete_candidates() {
             return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
         }
-
         if !matches!(
             self.target,
             Some(UpdateTarget::Nodes) | Some(UpdateTarget::Edges)
@@ -292,7 +291,6 @@ impl<'a> DmlTargetScan<'a> {
                 }
             }
         }
-
         if can_retry
             && !reads_tags
             && self.limit.is_none()
@@ -1524,7 +1522,6 @@ mod tests {
                 &rt,
                 r#"INSERT INTO docs_plain DOCUMENT VALUES ({"id": 307, "doc_id": 103, "score": 30})"#,
             );
-
             let upd_num = exec(&rt, "UPDATE docs_plain SET score = 99 WHERE id = 106");
             assert_eq!(upd_num.affected_rows, 1, "numeric id = 106 must update");
             let sel_num = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 101");
@@ -1538,7 +1535,6 @@ mod tests {
             );
             let sel_num2 = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 101");
             assert_eq!(i64_field(&sel_num2.result.records[0], "score"), 109);
-
             let upd_txt = exec(&rt, "UPDATE docs_plain SET score = 88 WHERE id = '208'");
             assert_eq!(
                 upd_txt.affected_rows, 1,
@@ -1547,7 +1543,6 @@ mod tests {
             let sel_txt = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 102");
             assert_eq!(sel_txt.result.records.len(), 1);
             assert_eq!(i64_field(&sel_txt.result.records[0], "score"), 88);
-
             exec(&rt, "CREATE DOCUMENT docs_hash");
             exec(
                 &rt,
@@ -1585,7 +1580,6 @@ mod tests {
 
             rt.checkpoint().expect("checkpoint before reopen");
         }
-
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
             .expect("reopen persistent runtime");
         let p1 = exec(&rt, "SELECT score FROM docs_plain WHERE id = 106");
@@ -1684,7 +1678,6 @@ mod tests {
             let doc1_sel = exec(&rt, &format!("SELECT rid FROM {coll} WHERE name = 'doc1'"));
             assert_eq!(doc1_sel.result.records.len(), 1);
             let r1 = u64_field(&doc1_sel.result.records[0], "rid");
-
             exec(
                 &rt,
                 &format!(
@@ -1697,14 +1690,12 @@ mod tests {
                     r#"INSERT INTO {coll} DOCUMENT VALUES ({{"id": {r1}, "name": "doc3", "score": 20}})"#
                 ),
             );
-
             let sel = exec(&rt, &format!("SELECT name FROM {coll} WHERE id = {r1}"));
             assert_eq!(
                 sel.result.records.len(),
                 2,
                 "{coll}: SELECT must match Docs 2 & 3"
             );
-
             let upd_by_user_id = exec(
                 &rt,
                 &format!("UPDATE {coll} SET score = 77 WHERE id = {r1}"),
@@ -1733,7 +1724,6 @@ mod tests {
             );
             assert_eq!(i64_field(&d2.result.records[0], "score"), 77);
             assert_eq!(i64_field(&d3.result.records[0], "score"), 77);
-
             let upd_by_rid = exec(
                 &rt,
                 &format!("UPDATE {coll} SET score = 555 WHERE rid = {r1}"),
@@ -1757,7 +1747,6 @@ mod tests {
             assert_eq!(i64_field(&d1_after.result.records[0], "score"), 555);
             assert_eq!(i64_field(&d2_after.result.records[0], "score"), 77);
             assert_eq!(i64_field(&d3_after.result.records[0], "score"), 77);
-
             let upd_by_eid = exec(
                 &rt,
                 &format!("UPDATE {coll} SET score = 666 WHERE entity_id = {r1}"),
@@ -1774,7 +1763,6 @@ mod tests {
     #[test]
     fn b87_system_identity_controls_for_idless_documents_delete_and_vectors() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory");
-
         exec(&rt, "CREATE DOCUMENT idless_docs");
         exec(
             &rt,
@@ -1816,7 +1804,6 @@ mod tests {
                 .len(),
             1
         );
-
         exec(&rt, "CREATE VECTOR vecs DIM 3 METRIC cosine");
         exec(
             &rt,

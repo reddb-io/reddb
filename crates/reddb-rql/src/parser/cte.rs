@@ -18,7 +18,6 @@ impl<'a> Parser<'a> {
                 searches.clear();
             }
             let query = self.parse_query_expr()?;
-
             if !self.check(&Token::Eof) {
                 return Err(ParseError::new(
                     format!(
@@ -32,7 +31,6 @@ impl<'a> Parser<'a> {
             Ok(QueryWithCte::with_ctes(with_clause, query))
         } else {
             let query = self.parse_query_expr()?;
-
             if !self.check(&Token::Eof) {
                 return Err(ParseError::new(
                     format!(
@@ -53,16 +51,13 @@ impl<'a> Parser<'a> {
 
     fn parse_with_clause(&mut self) -> Result<WithClause, ParseError> {
         self.expect(Token::With)?;
-
         let is_recursive = self.consume(&Token::Recursive)?;
 
         let mut with_clause = WithClause::new();
-
         loop {
             let cte = self.parse_cte_definition(is_recursive)?;
             self.chained_joins = 0;
             with_clause = with_clause.add(cte);
-
             if !self.consume(&Token::Comma)? {
                 break;
             }
@@ -73,7 +68,6 @@ impl<'a> Parser<'a> {
 
     fn parse_cte_definition(&mut self, is_recursive: bool) -> Result<CteDefinition, ParseError> {
         let name = self.expect_ident()?;
-
         let mut columns = if self.consume(&Token::LParen)? {
             let mut cols = Vec::new();
             loop {
@@ -87,9 +81,7 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-
         self.expect(Token::As)?;
-
         self.expect(Token::LParen)?;
         let query = if self.consume(&Token::Values)? {
             let mut rows = Vec::new();

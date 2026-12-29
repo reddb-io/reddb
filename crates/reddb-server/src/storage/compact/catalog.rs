@@ -300,7 +300,6 @@ mod b99_tests {
             rt.checkpoint().expect("checkpoint v14 db");
             rt.graceful_shutdown(true).expect("shutdown v14 db");
         }
-
         let scrub = scrub_paged(&src_path).expect("scrub fresh V14 db");
         assert!(
             scrub.trees.findings.is_empty(),
@@ -309,7 +308,6 @@ mod b99_tests {
         );
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
-
         let compact_dir = dir.path().join("compacted");
         let report = compact_paged(&src_path, &compact_dir).expect("compact fresh V14 db");
         assert!(report.records > 0);
@@ -324,7 +322,6 @@ mod b99_tests {
         );
         assert!(scrub_out.assets_verified);
         assert_eq!(scrub_out.unclassified_pages, 0);
-
         let reopened_opts = RedDBOptions::persistent(&compacted_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
@@ -394,7 +391,6 @@ mod b99_tests {
                 rt.checkpoint().expect("checkpoint");
                 rt.graceful_shutdown(true).expect("shutdown");
             }
-
             let mut catalog = {
                 let source = Source::open(&path).expect("open source");
                 Catalog::read(&source).expect("read valid v14 catalog")

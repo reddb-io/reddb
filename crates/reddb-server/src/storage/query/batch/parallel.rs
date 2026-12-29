@@ -427,7 +427,6 @@ mod tests {
             }
             let tier = (i % 5) as i64;
             tier_data.push(tier);
-
             let force_null = (i % 17 == 0 && tier == 0) || (i % 13 == 0);
             if force_null {
                 int_data.push(0);
@@ -601,9 +600,7 @@ mod tests {
                 op: AggregateOp::Max,
             },
         ];
-
         let baseline = batch_aggregate(&batch, &[0, 1], &specs);
-
         for &(workers, morsel_rows) in &[(1, 2048), (2, 2048), (4, 2048), (8, 4096)] {
             let plan = MorselExecutionPlan::new(workers, morsel_rows, HTAP_MIN_PARALLEL_ROWS);
             let (rows, stats) = morsel_parallel_aggregate(
@@ -625,7 +622,6 @@ mod tests {
                 assert!(stats.fell_back_single_threaded);
             }
         }
-
         let scalar_base = batch_aggregate(&batch, &[], &specs);
         let (scalar_par, _) = morsel_parallel_aggregate(
             std::slice::from_ref(&batch),
@@ -701,7 +697,6 @@ mod tests {
         assert!(!par_stats.fell_back_single_threaded);
         assert_eq!(par_stats.workers_used, 8);
         assert_rows_bit_identical(&seq_rows, &par_rows);
-
         let empty_pred = Predicate::Gt {
             column: 1,
             value: Literal::Int64(999),
@@ -741,7 +736,6 @@ mod tests {
             column: 2,
             op: AggregateOp::Sum,
         }];
-
         let small = large_htap_batch(4_096);
         let (_, small_stats) = morsel_parallel_aggregate_with_tuning(
             std::slice::from_ref(&small),
@@ -754,7 +748,6 @@ mod tests {
         );
         assert!(small_stats.fell_back_single_threaded);
         assert_eq!(small_stats.workers_used, 1);
-
         let large = large_htap_batch(32_768);
         let (yield_rows, yield_stats) = morsel_parallel_aggregate_with_tuning(
             std::slice::from_ref(&large),
@@ -767,7 +760,6 @@ mod tests {
         );
         assert!(yield_stats.fell_back_single_threaded);
         assert_eq!(yield_stats.workers_used, 1);
-
         let (greedy_rows, greedy_stats) = morsel_parallel_aggregate_with_tuning(
             std::slice::from_ref(&large),
             &[0],

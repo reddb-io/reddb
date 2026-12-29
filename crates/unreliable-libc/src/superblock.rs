@@ -110,7 +110,6 @@ mod tests {
         img[0..SLOT_BYTES].copy_from_slice(&gen0.encode());
         img[SLOT_BYTES..].copy_from_slice(&gen1.encode());
         assert_eq!(recover(&img), Some(gen1));
-
         img[SLOT_BYTES + 18] ^= 0xFF;
         assert_eq!(recover(&img), Some(gen0));
     }

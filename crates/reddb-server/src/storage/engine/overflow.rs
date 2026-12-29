@@ -107,10 +107,8 @@ mod tests {
             let chain = OverflowChain::new(&pager);
             let data = pattern(OVERFLOW_PAYLOAD_PER_PAGE * 3 + 50);
             let (head, total) = chain.store(&data).unwrap();
-
             let err = chain.read(head, total - 10).unwrap_err();
             assert!(matches!(err, OverflowError::LengthMismatch { .. }));
-
             let err = chain.read(head, total + 10).unwrap_err();
             assert!(matches!(err, OverflowError::LengthMismatch { .. }));
 
@@ -137,7 +135,6 @@ mod tests {
             assert_eq!((after_alloc - before_alloc) as usize, n);
 
             chain.free(head).unwrap();
-
             let after_free = pager.page_count().unwrap();
             let (head2, _) = chain.store(&data).unwrap();
             let after_realloc = pager.page_count().unwrap();

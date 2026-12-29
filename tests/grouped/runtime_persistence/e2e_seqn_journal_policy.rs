@@ -91,7 +91,6 @@ fn recovery_handles_present_absent_and_corrupt_binary() {
     reset_policy();
     set_seqn_journal_enabled(true);
     set_seqn_journal_retention(4);
-
     {
         let path = persistent_path("seqn_present");
         let metadata = run_a_few_saves(&path, "present", 3);
@@ -115,7 +114,6 @@ fn recovery_handles_present_absent_and_corrupt_binary() {
             "corrupt binary must heal from seq-N journal entry",
         );
     }
-
     let path = persistent_path("seqn_absent");
     let result = PhysicalMetadataFile::load_for_data_path_with_source(&path);
     assert!(

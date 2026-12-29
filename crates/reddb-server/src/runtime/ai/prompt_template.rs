@@ -457,7 +457,6 @@ fn detect_injection(slot: SlotKind, content: &str) -> Result<(), TemplateError> 
     }
 
     let lower = content.to_ascii_lowercase();
-
     const ROLE_FLIPS: &[&str] = &[
         "ignore previous instructions",
         "ignore all previous instructions",
@@ -480,7 +479,6 @@ fn detect_injection(slot: SlotKind, content: &str) -> Result<(), TemplateError> 
             });
         }
     }
-
     if content.contains("{system}")
         || content.contains("{user_question}")
         || content.contains("{context}")
@@ -491,7 +489,6 @@ fn detect_injection(slot: SlotKind, content: &str) -> Result<(), TemplateError> 
             reason: "placeholder_breakout".to_string(),
         });
     }
-
     if lower.contains("\",\"role\":\"system\"") || lower.contains("\"},{\"role\":") {
         return Err(TemplateError::InjectionDetected {
             slot: slot.name().to_string(),
@@ -540,12 +537,10 @@ impl PromptTemplate {
                 return Err(TemplateError::PlaceholderMissing(kind.name().to_string()));
             }
         }
-
         detect_injection(SlotKind::UserQuestion, &slots.user_question)?;
         for block in &slots.context_blocks {
             detect_injection(SlotKind::Context, &block.content)?;
         }
-
         let mut system_buf = String::new();
         let mut user_buf = String::new();
         for frag in &self.template.fragments {
@@ -579,13 +574,11 @@ impl PromptTemplate {
                 }
             }
         }
-
         let mut report = RedactionReport::default();
         let (system_redacted, sys_report) = redactor.redact(&system_buf);
         merge_report(&mut report, sys_report);
         let (user_redacted, user_report) = redactor.redact(&user_buf);
         merge_report(&mut report, user_report);
-
         let messages = self.assemble_messages(system_redacted, user_redacted);
 
         let prompt = RenderedPrompt {
@@ -642,7 +635,6 @@ fn merge_report(into: &mut RedactionReport, from: RedactionReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
     fn body(seed: u64, len: usize) -> String {

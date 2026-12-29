@@ -213,7 +213,6 @@ impl NodeBuilder {
         if let Some(epoch) = branch {
             entity.set_branch_origin(epoch);
         }
-
         for (name, vector, model) in self.embeddings {
             entity.add_embedding(super::super::EmbeddingSlot::new(name, vector, model));
         }
@@ -244,7 +243,6 @@ impl NodeBuilder {
             if let Some(epoch) = branch {
                 edge_entity.set_branch_origin(epoch);
             }
-
             edge_entity.add_cross_ref(CrossRef::new(
                 edge_id,
                 target,
@@ -429,7 +427,6 @@ impl EdgeBuilder {
         if let Some(epoch) = branch {
             entity.set_branch_origin(epoch);
         }
-
         entity.add_cross_ref(CrossRef::new(
             id,
             from,
@@ -453,7 +450,6 @@ impl EdgeBuilder {
             .store
             .insert_auto(&self.collection, entity)
             .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
         if !self.metadata.is_empty() {
             let _ = self.store.set_metadata(
                 &self.collection,
@@ -461,7 +457,6 @@ impl EdgeBuilder {
                 Metadata::with_fields(self.metadata.clone()),
             );
         }
-
         if branch.is_none() && xmin.is_none() {
             let _ = self.store.add_cross_ref(
                 &self.collection,
@@ -566,7 +561,6 @@ impl VectorBuilder {
         let dense = self
             .dense
             .ok_or_else(|| DevXError::Validation("Vector requires dense data".into()))?;
-
         let dense_len = dense.len();
 
         let kind = EntityKind::Vector {
@@ -591,7 +585,6 @@ impl VectorBuilder {
 
         let id = self.store.next_entity_id();
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Vector(Box::new(vec_data)));
-
         for (target, target_collection, ref_type) in self.links {
             entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
         }
@@ -679,7 +672,6 @@ impl RowBuilder {
         branch: Option<u64>,
     ) -> Result<EntityId, DevXError> {
         let id = self.store.next_entity_id();
-
         let row_id = self
             .store
             .get_collection(&self.table)
@@ -701,7 +693,6 @@ impl RowBuilder {
         if let Some(branch) = branch {
             entity.set_branch_origin(branch);
         }
-
         for (target, target_collection, ref_type) in self.links {
             entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
         }
@@ -711,7 +702,6 @@ impl RowBuilder {
             .store
             .insert_auto(&self.table, entity)
             .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
         if !self.metadata.is_empty() {
             let _ = self
                 .store
@@ -830,7 +820,6 @@ impl DocumentBuilder {
             table: Arc::from(self.collection.as_str()),
             row_id: id.0,
         };
-
         let body_object = JsonValue::Object(
             self.body
                 .iter()
@@ -839,7 +828,6 @@ impl DocumentBuilder {
         );
         let body_bytes = json_to_vec(&body_object)
             .map_err(|e| DevXError::Storage(format!("failed to serialize document body: {e}")))?;
-
         let mut named = HashMap::new();
         named.insert("body".to_string(), Value::Json(body_bytes));
 
@@ -852,7 +840,6 @@ impl DocumentBuilder {
         row_data.named = Some(Box::new(named));
 
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
-
         for (target, target_collection, ref_type) in self.links {
             entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
         }

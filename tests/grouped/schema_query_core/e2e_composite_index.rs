@@ -52,7 +52,6 @@ fn composite_index_matches_and_eq_range() {
         ))
         .unwrap();
     }
-
     let q = "SELECT * FROM users WHERE city = 'NYC' AND age BETWEEN 20 AND 40";
     let r = rt.execute_query(q).expect("ok");
     let expected = (0..500)
@@ -80,7 +79,6 @@ fn composite_index_matches_and_eq_gt() {
         ))
         .unwrap();
     }
-
     let q = "SELECT * FROM users WHERE city = 'NYC' AND age > 30";
     let r = rt.execute_query(q).expect("ok");
     let expected = (0..300)
@@ -113,7 +111,6 @@ fn composite_returns_same_rows_as_no_index_baseline() {
         rt_comp.execute_query(&sql).unwrap();
         rt_plain.execute_query(&sql).unwrap();
     }
-
     let q = "SELECT * FROM t WHERE city = 'NYC' AND age BETWEEN 22 AND 35";
     let r_comp = rt_comp.execute_query(q).unwrap();
     let r_plain = rt_plain.execute_query(q).unwrap();

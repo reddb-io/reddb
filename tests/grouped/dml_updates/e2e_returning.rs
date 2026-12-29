@@ -246,7 +246,6 @@ fn returning_star_on_delete_returns_pre_image() {
     let rec = &result.result.records[0];
     assert!(matches!(rec.get("name"), Some(Value::Text(s)) if s.as_ref() == "d1"));
     assert!(matches!(rec.get("age"), Some(Value::Integer(11))));
-
     let after = q
         .execute(ExecuteQueryInput {
             query: "SELECT name FROM users".into(),

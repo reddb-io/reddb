@@ -24,7 +24,6 @@ fn test_simple_graph_query() {
         .node(reddb_rql::ast::NodePattern::new("h").of_label("host"))
         .return_field(FieldRef::node_id("h"))
         .build();
-
     let result = executor.execute(&query).unwrap();
     assert_eq!(result.records.len(), 2);
 }
@@ -42,7 +41,6 @@ fn test_graph_query_with_edge() {
         .return_field(FieldRef::node_id("h"))
         .return_field(FieldRef::node_id("s"))
         .build();
-
     let result = executor.execute(&query).unwrap();
     assert_eq!(result.records.len(), 2);
 }
@@ -52,7 +50,6 @@ fn test_path_query() {
     let graph = create_test_graph();
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
-
     let query = QueryExpr::path(
         NodeSelector::by_id("host:192.168.1.1"),
         NodeSelector::by_id("host:192.168.1.2"),
@@ -60,7 +57,6 @@ fn test_path_query() {
     .via_label("connects_to")
     .max_length(5)
     .build();
-
     let result = executor.execute(&query).unwrap();
     assert_eq!(result.records.len(), 1);
     assert_eq!(result.records[0].paths[0].nodes.len(), 2);
@@ -129,7 +125,6 @@ fn test_graph_query_filter_custom_node_property() {
         )
         .return_field(FieldRef::node_prop("h", "os"))
         .build();
-
     let result = executor.execute(&query).unwrap();
     assert_eq!(result.records.len(), 1);
     assert_eq!(
@@ -170,11 +165,9 @@ fn test_matched_edge_from_tuple() {
 #[test]
 fn test_unified_record_operations() {
     let mut record = UnifiedRecord::new();
-
     record.set("name", Value::text("test".to_string()));
     assert_eq!(record.get("name"), Some(&Value::text("test".to_string())));
     assert_eq!(record.get("missing"), None);
-
     let node = MatchedNode {
         id: "n1".to_string(),
         label: "Node 1".to_string(),
@@ -184,7 +177,6 @@ fn test_unified_record_operations() {
     record.set_node("h", node.clone());
     assert_eq!(record.get_node("h").unwrap().id, "n1");
     assert!(record.get_node("missing").is_none());
-
     let edge = MatchedEdge::from_tuple("a", "connects_to", "b", 1.0);
     record.set_edge("e", edge);
     assert!(record.edges.contains_key("e"));
@@ -207,11 +199,9 @@ fn test_path_query_no_path() {
     let graph = Arc::new(graph);
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
-
     let query = QueryExpr::path(NodeSelector::by_id("a"), NodeSelector::by_id("b"))
         .max_length(5)
         .build();
-
     let result = executor.execute(&query).unwrap();
     assert!(result.is_empty());
 }
@@ -221,7 +211,6 @@ fn test_table_query_empty() {
     let graph = create_test_graph();
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
-
     let query = QueryExpr::table("hosts").build();
     let result = executor.execute(&query).unwrap();
     assert!(result.is_empty());
@@ -237,7 +226,6 @@ fn test_query_stats_tracking() {
         .node(reddb_rql::ast::NodePattern::new("h").of_label("host"))
         .return_field(FieldRef::node_id("h"))
         .build();
-
     let result = executor.execute(&query).unwrap();
     assert!(result.stats.nodes_scanned > 0);
 }
@@ -256,18 +244,14 @@ fn test_path_max_length_limit() {
     let graph = Arc::new(graph);
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
-
     let query = QueryExpr::path(NodeSelector::by_id("a"), NodeSelector::by_id("d"))
         .max_length(2)
         .build();
-
     let result = executor.execute(&query).unwrap();
     assert!(result.is_empty());
-
     let query = QueryExpr::path(NodeSelector::by_id("a"), NodeSelector::by_id("d"))
         .max_length(3)
         .build();
-
     let result = executor.execute(&query).unwrap();
     assert_eq!(result.len(), 1);
     assert_eq!(result.records[0].paths[0].len(), 3);
@@ -278,7 +262,6 @@ fn test_graph_query_empty_pattern() {
     let graph = create_test_graph();
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
-
     let query = QueryExpr::Graph(GraphQuery {
         alias: None,
         pattern: GraphPattern {
@@ -326,14 +309,12 @@ fn test_node_selector_by_type() {
     let graph = Arc::new(graph);
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
-
     let query = QueryExpr::path(
         NodeSelector::by_label("host"),
         NodeSelector::by_label("service"),
     )
     .max_length(1)
     .build();
-
     let result = executor.execute(&query).unwrap();
     assert!(result.is_empty());
 }
@@ -343,7 +324,6 @@ fn test_join_query_execution() {
     let graph = create_test_graph();
     let index = create_test_index();
     let executor = UnifiedExecutor::new(graph, index);
-
     let left = QueryExpr::graph()
         .node(reddb_rql::ast::NodePattern::new("h").of_label("host"))
         .return_field(FieldRef::node_id("h"))
@@ -353,7 +333,6 @@ fn test_join_query_execution() {
         .node(reddb_rql::ast::NodePattern::new("s").of_label("service"))
         .return_field(FieldRef::node_id("s"))
         .build();
-
     let join = QueryExpr::Join(JoinQuery {
         left: Box::new(left),
         right: Box::new(right),

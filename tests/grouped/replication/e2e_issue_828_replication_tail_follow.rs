@@ -395,7 +395,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
             .expect("replica applies binary record"),
         ApplyOutcome::Applied
     );
-
     let retried = first_binary_chunk(
         &mut client,
         binary_pull_request("replica_binary", &replica_key.key, slot_lsn, false),

@@ -519,7 +519,6 @@ mod tests {
             sealed_time_filter(&s, "metrics", &filter_rhs).is_none(),
             "strict sealed_time_filter must reject compound non-time predicate"
         );
-
         let filter_lhs = Filter::And(
             Box::new(Filter::Between {
                 field: FieldRef::column("metrics", "ts"),
@@ -539,7 +538,6 @@ mod tests {
             }
         );
         assert!(sealed_time_filter(&s, "metrics", &filter_lhs).is_none());
-
         let pure_time = Filter::And(
             Box::new(ts_compare(CompareOp::Ge, 100)),
             Box::new(ts_compare(CompareOp::Le, 250)),
@@ -566,7 +564,6 @@ mod tests {
         assert!(necessary_time_bounds(&unsafe_or, "ts", "metrics").is_none());
         assert!(pruning_time_filter(&s, "metrics", &unsafe_or).is_none());
         assert!(sealed_time_filter(&s, "metrics", &unsafe_or).is_none());
-
         let safe_or = Filter::Or(
             Box::new(Filter::And(
                 Box::new(device_eq("d1")),
@@ -631,7 +628,6 @@ mod tests {
             .count();
         assert_eq!(pruned_with_residual, 2);
     }
-
     #[derive(Debug, Clone)]
     enum Pred {
         Cmp(CompareOp, i64),

@@ -14,13 +14,11 @@ pub fn connected_components<N: Clone + Ord>(
         universe.insert(a.clone());
         universe.insert(b.clone());
     }
-
     let ordered: Vec<N> = universe.into_iter().collect();
     let mut index_of: BTreeMap<&N, usize> = BTreeMap::new();
     for (i, n) in ordered.iter().enumerate() {
         index_of.insert(n, i);
     }
-
     let mut parent: Vec<usize> = (0..ordered.len()).collect();
 
     fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -41,7 +39,6 @@ pub fn connected_components<N: Clone + Ord>(
             parent[hi] = lo;
         }
     }
-
     let mut island_of_root: BTreeMap<usize, usize> = BTreeMap::new();
     let mut next_island: usize = 0;
     let mut result: Vec<(N, usize)> = Vec::with_capacity(ordered.len());
@@ -266,7 +263,6 @@ pub fn louvain<N: Clone + Ord>(
         }
         level = next_level;
     }
-
     let mut label_of: BTreeMap<usize, usize> = BTreeMap::new();
     let mut next_label = 0usize;
     let mut result: Vec<(N, usize)> = Vec::with_capacity(n);
@@ -337,7 +333,6 @@ pub fn shortest_path<N: Clone + Ord>(
         Some(&i) => i,
         None => return None,
     };
-
     let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); n];
     for (a, b, w) in edges {
         let ia = index_of[a];
@@ -355,7 +350,6 @@ pub fn shortest_path<N: Clone + Ord>(
             *e = w;
         }
     }
-
     let rounds = max_hops.unwrap_or(n.saturating_sub(1));
     let mut dist = vec![f64::INFINITY; n];
     dist[si] = 0.0;
@@ -385,7 +379,6 @@ pub fn shortest_path<N: Clone + Ord>(
     if !dist[di].is_finite() {
         return None;
     }
-
     let mut path_idx = Vec::new();
     let mut seen = BTreeSet::new();
     let mut cur = di;
@@ -403,7 +396,6 @@ pub fn shortest_path<N: Clone + Ord>(
         }
     }
     path_idx.reverse();
-
     let mut result = Vec::with_capacity(path_idx.len());
     let mut cum = 0.0;
     for (i, &idx) in path_idx.iter().enumerate() {
@@ -477,7 +469,6 @@ pub fn betweenness<N: Clone + Ord>(nodes: &[N], edges: &[(N, N, Weight)]) -> Vec
             }
         }
     }
-
     let mut result: Vec<(N, f64)> = Vec::with_capacity(n);
     for (i, node) in ordered.iter().enumerate() {
         result.push((node.clone(), cb[i] / 2.0));
@@ -558,7 +549,6 @@ pub fn pagerank<N: Clone + Ord>(
         }
         rank = next;
     }
-
     let total: f64 = rank.iter().sum();
     if total > 0.0 {
         for r in rank.iter_mut() {
@@ -586,7 +576,6 @@ pub fn spectral_embedding<N: Clone + Ord>(
     let degree: Vec<f64> = adj.iter().map(|row| row.len() as f64).collect();
     let max_degree = degree.iter().cloned().fold(0.0_f64, f64::max);
     let c = 2.0 * max_degree + 1.0;
-
     let apply_m = |v: &[f64]| -> Vec<f64> {
         let mut out = vec![0.0f64; n];
         for i in 0..n {
@@ -598,10 +587,8 @@ pub fn spectral_embedding<N: Clone + Ord>(
         }
         out
     };
-
     let inv_sqrt_n = 1.0 / (n as f64).sqrt();
     let v0 = vec![inv_sqrt_n; n];
-
     let seed_x: Vec<f64> = (0..n).map(|i| (i as f64) + 1.0).collect();
     let seed_y: Vec<f64> = (0..n).map(|i| ((i as f64) + 1.0).powi(2)).collect();
 
@@ -790,7 +777,6 @@ mod tests {
             let mut universe: BTreeSet<String> = BTreeSet::new();
             for n in &nodes { universe.insert(n.clone()); }
             for (a, b, _) in &edges { universe.insert(a.clone()); universe.insert(b.clone()); }
-
             prop_assert_eq!(result.len(), universe.len());
             let assigned: BTreeMap<String, usize> = result.iter().cloned().collect();
             prop_assert_eq!(assigned.len(), universe.len());
@@ -803,7 +789,6 @@ mod tests {
         fn islands_are_connected((nodes, edges) in graph_strategy()) {
             let result = connected_components(&nodes, &edges);
             let assigned: BTreeMap<String, usize> = result.iter().cloned().collect();
-
             let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for n in assigned.keys() {
                 adj.entry(n.clone()).or_default();
@@ -812,7 +797,6 @@ mod tests {
                 adj.entry(a.clone()).or_default().insert(b.clone());
                 adj.entry(b.clone()).or_default().insert(a.clone());
             }
-
             let mut by_island: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
             for (n, isl) in &assigned {
                 by_island.entry(*isl).or_default().insert(n.clone());
@@ -835,7 +819,6 @@ mod tests {
                 }
                 prop_assert_eq!(&seen, members);
             }
-
             let k = by_island.len();
             for id in 0..k {
                 prop_assert!(by_island.contains_key(&id));
@@ -1035,7 +1018,6 @@ mod tests {
     fn louvain_empty_and_isolated_nodes() {
         let empty: Vec<String> = Vec::new();
         assert!(louvain(&empty, &[], 1.0).is_empty());
-
         let nodes: Vec<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
         let got = louvain(&nodes, &[], 1.0);
         let map: BTreeMap<String, usize> = got.into_iter().collect();
@@ -1050,21 +1032,17 @@ mod tests {
         #[test]
         fn louvain_beats_singleton_and_covers_all((nodes, edges) in graph_strategy()) {
             let assignment = louvain(&nodes, &edges, 1.0);
-
             let mut universe: BTreeSet<String> = BTreeSet::new();
             for n in &nodes { universe.insert(n.clone()); }
             for (a, b, _) in &edges { universe.insert(a.clone()); universe.insert(b.clone()); }
-
             prop_assert_eq!(assignment.len(), universe.len());
             let assigned: BTreeMap<String, usize> = assignment.iter().cloned().collect();
             prop_assert_eq!(assigned.len(), universe.len());
-
             let ids: BTreeSet<usize> = assignment.iter().map(|(_, c)| *c).collect();
             let k = ids.len();
             for id in 0..k {
                 prop_assert!(ids.contains(&id), "community ids contiguous 0..k");
             }
-
             let q = modularity(&nodes, &edges, &assignment, 1.0);
             let q0 = modularity(&nodes, &edges, &singleton_partition(&assignment), 1.0);
             prop_assert!(q + 1e-9 >= q0, "louvain Q {} >= singleton Q {}", q, q0);
@@ -1146,7 +1124,6 @@ mod tests {
             shortest_path(&nodes, &edges, &"a".to_string(), &"d".to_string(), Some(0)).is_none()
         );
     }
-
     const EIG_ITERS: usize = 200;
     const EIG_TOL: f64 = 1e-10;
     const PR_DAMPING: f64 = 0.85;
@@ -1347,7 +1324,6 @@ mod tests {
         assert!(eigenvector(&empty, &[], EIG_ITERS, EIG_TOL).is_empty());
         assert!(pagerank(&empty, &[], PR_DAMPING, PR_ITERS).is_empty());
     }
-
     const SPECTRAL_ITERS: usize = 200;
     const SPECTRAL_TOL: f64 = 1e-9;
 
@@ -1444,11 +1420,9 @@ mod tests {
     fn spectral_embedding_degenerate_graphs() {
         let empty: Vec<String> = Vec::new();
         assert!(spectral_embedding(&empty, &[], SPECTRAL_ITERS, SPECTRAL_TOL).is_empty());
-
         let one = vec!["solo".to_string()];
         let rows = spectral_embedding(&one, &[], SPECTRAL_ITERS, SPECTRAL_TOL);
         assert_eq!(rows, vec![("solo".to_string(), (0.5, 0.5))]);
-
         let nodes: Vec<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
         for (_, (x, y)) in spectral_embedding(&nodes, &[], SPECTRAL_ITERS, SPECTRAL_TOL) {
             assert!(x.is_finite() && y.is_finite(), "edgeless hint stays finite");
@@ -1541,7 +1515,6 @@ mod tests {
             for n in &nodes { universe.insert(n.clone()); }
             for (a, b, _) in &edges { universe.insert(a.clone()); universe.insert(b.clone()); }
             prop_assert_eq!(rows.len(), universe.len());
-
             let mut deg: BTreeMap<String, usize> = BTreeMap::new();
             for n in &universe { deg.insert(n.clone(), 0); }
             for (a, b, _) in &edges {

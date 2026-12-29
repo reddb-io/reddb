@@ -447,7 +447,6 @@ fn refused_repair_leaves_nothing_behind() {
         assert!(error.contains("left over"), "{format:?}: {error}");
         assert!(stage.exists(), "{format:?}: only the user deletes it");
         std::fs::remove_dir(&stage).expect("stage");
-
         let unknown = reddb_file::support_dir_for(&source).join("wal");
         std::fs::create_dir_all(&unknown).expect("unknown folder");
         std::fs::write(unknown.join("log"), b"rows").expect("unknown log");
@@ -455,7 +454,6 @@ fn refused_repair_leaves_nothing_behind() {
         assert!(error.contains("not supported"), "{format:?}: {error}");
         assert!(!new.exists() && !stage.exists(), "{format:?}");
         std::fs::remove_dir_all(&unknown).expect("unknown folder");
-
         let other = dir.path().join("other.rdb");
         let runtime = open(&other, format, &key).expect("another database");
         runtime.checkpoint().expect("checkpoint");

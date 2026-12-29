@@ -26,7 +26,6 @@ fn timeout_path_increments_started_and_timed_out_with_histogram_sample() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qwt_timeout");
     exec(&rt, "QUEUE GROUP CREATE qwt_timeout workers");
-
     let read = rt
         .execute_query("QUEUE READ qwt_timeout GROUP workers CONSUMER c1 COUNT 1 WAIT 120ms")
         .expect("read");
@@ -154,7 +153,6 @@ fn cancellation_path_increments_cancelled_counter() {
         .map(|(_, h)| h.clone())
         .expect("cancellation also records a histogram observation");
     assert_eq!(h.count, 1);
-
     rt.queue_wait_registry().reset_cancelled();
 }
 
@@ -164,7 +162,6 @@ fn immediate_read_does_not_increment_wait_counters() {
     exec(&rt, "CREATE QUEUE qwt_imm");
     exec(&rt, "QUEUE GROUP CREATE qwt_imm workers");
     exec(&rt, "QUEUE PUSH qwt_imm 'ready'");
-
     let read = rt
         .execute_query("QUEUE READ qwt_imm GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
         .expect("read");
@@ -196,7 +193,6 @@ fn normal_wait_outcomes_do_not_emit_operator_events() {
         !wait_fn_source.contains("AuditValue"),
         "group_read_with_optional_wait must not construct audit payloads on any branch"
     );
-
     let rt = Arc::new(runtime());
     exec(&rt, "CREATE QUEUE qwt_audit");
     exec(&rt, "QUEUE GROUP CREATE qwt_audit workers");
@@ -214,7 +210,6 @@ fn normal_wait_outcomes_do_not_emit_operator_events() {
         .execute_query("QUEUE READ qwt_audit GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
         .expect("wake read");
     producer.join().unwrap();
-
     exec(&rt, "CREATE QUEUE qwt_audit_cancel");
     exec(&rt, "QUEUE GROUP CREATE qwt_audit_cancel workers");
     let canceler_rt = rt.clone();
@@ -234,7 +229,6 @@ fn read_wait_function_source() -> String {
     let path = std::path::Path::new(&manifest).join("src/runtime/impl_queue.rs");
     let source =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
-
     let needle = "fn group_read_with_optional_wait";
     let start = source
         .find(needle)

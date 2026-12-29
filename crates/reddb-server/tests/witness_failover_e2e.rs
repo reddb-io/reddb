@@ -138,14 +138,12 @@ fn surviving_candidate(id: &str, current_term: u64, lsn: u64, watermark: u64) ->
 fn two_data_plus_witness_elects_surviving_node_on_primary_loss() {
     let dir = temp_dir("failover");
     let mut cluster = WitnessCluster::new(dir.path().to_path_buf(), 100);
-
     cluster.kill(DATA_A);
     let req = surviving_candidate(DATA_B, 4, 150, 100);
 
     let timeout =
         randomized_election_timeout(Duration::from_millis(150), Duration::from_millis(150), 3);
     let outcome = ElectionCoordinator::run(&req, &mut cluster, timeout);
-
     assert_eq!(
         outcome,
         ElectionOutcome::Elected {
@@ -184,7 +182,6 @@ fn witness_holds_no_data_and_is_never_electable() {
 fn two_data_alone_cannot_elect_when_the_witness_is_also_down() {
     let dir = temp_dir("no-witness");
     let mut cluster = WitnessCluster::new(dir.path().to_path_buf(), 100);
-
     cluster.kill(DATA_A);
     cluster.kill(WITNESS);
     let req = surviving_candidate(DATA_B, 4, 150, 100);
@@ -210,7 +207,6 @@ fn witness_vote_is_durable_across_restart() {
     let dir = temp_dir("durable");
     let path = dir.path().join("witness.lastvote.json");
     let id = identity(WITNESS);
-
     {
         let witness = WitnessSupervisor::with_durable_store(id.clone(), &path);
         assert!(witness

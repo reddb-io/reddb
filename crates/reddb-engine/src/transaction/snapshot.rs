@@ -331,7 +331,6 @@ impl SnapshotManager {
             active_wait_cv: parking_lot::Condvar::new(),
         }
     }
-
     #[inline]
     fn sync_fast_visibility_atomics(&self, state: &ManagerState) {
         let min_active = state.active.first().copied().unwrap_or(u64::MAX);
@@ -341,7 +340,6 @@ impl SnapshotManager {
         self.active_count
             .store(state.active.len() as u64, Ordering::SeqCst);
     }
-
     #[inline]
     fn notify_active_waiters(&self) {
         if self.active_waiters.load(Ordering::Acquire) > 0 {
@@ -354,7 +352,6 @@ impl SnapshotManager {
     pub fn begin(&self) -> Xid {
         self.begin_inner(false, None)
     }
-
     #[doc(hidden)]
     pub fn begin_cache_coherent_update(&self) -> Xid {
         self.begin_inner(true, None)
@@ -363,7 +360,6 @@ impl SnapshotManager {
     pub fn begin_in(&self, collection: &str) -> Xid {
         self.begin_inner(false, Some((collection, false)))
     }
-
     #[doc(hidden)]
     pub fn begin_cache_coherent_update_in(&self, collection: &str) -> Xid {
         self.begin_inner(true, Some((collection, false)))
@@ -372,7 +368,6 @@ impl SnapshotManager {
     pub fn begin_listed_in(&self, collection: &str) -> Xid {
         self.begin_inner(false, Some((collection, true)))
     }
-
     #[doc(hidden)]
     pub fn begin_cache_coherent_listed_in(&self, collection: &str) -> Xid {
         self.begin_inner(true, Some((collection, true)))
@@ -1080,7 +1075,6 @@ impl SnapshotManager {
             && (self.aborted_count.load(Ordering::Acquire) == 0
                 || !self.state.read().aborted.iter().any(affects_count))
     }
-
     #[inline]
     pub fn is_aborted(&self, xid: Xid) -> bool {
         if self.aborted_count.load(Ordering::Acquire) == 0 {
@@ -1120,7 +1114,6 @@ impl SnapshotManager {
             state.untracked_visibility_revision,
         )
     }
-
     #[inline]
     pub fn is_active(&self, xid: Xid) -> bool {
         if self.active_count.load(Ordering::Acquire) == 0 {
@@ -1211,7 +1204,6 @@ impl SnapshotManager {
         }
         self.state.read().active.first().copied()
     }
-
     #[doc(hidden)]
     pub fn has_cache_unsafe_active_xids(&self) -> bool {
         if self.active_count.load(Ordering::Acquire) == 0 {
@@ -1476,11 +1468,9 @@ mod tests {
             !m.snapshot_hides_writers(&quiet),
             "slots that wrote nothing must not look like in-flight writers"
         );
-
         let later = m.allocate_committed_xid();
         assert!(quiet.in_progress.contains(&later));
         assert!(m.snapshot_hides_writers(&quiet));
-
         let writer = m.begin();
         let concurrent = m.fresh_read_snapshot();
         assert!(m.snapshot_hides_writers(&concurrent));
@@ -1517,14 +1507,12 @@ mod tests {
         let quiet = m.fresh_read_snapshot();
         assert!(!m.snapshot_hides_real_writers(&quiet));
         assert!(!m.real_writer_began_after(&quiet));
-
         for _ in 0..3 * AUTOCOMMIT_POOL_BATCH {
             m.allocate_committed_xid();
         }
         assert!(!m.snapshot_hides_real_writers(&quiet));
         assert!(!m.real_writer_began_after(&quiet));
         assert!(!m.snapshot_hides_real_writers(&m.fresh_read_snapshot()));
-
         let writer = m.begin();
         let concurrent = m.fresh_read_snapshot();
         assert!(m.snapshot_hides_real_writers(&concurrent));
@@ -1553,7 +1541,6 @@ mod tests {
         m.commit(update);
         assert!(m.snapshot_hides_real_writers_of(&concurrent, "orders"));
         assert!(!m.snapshot_hides_real_writers_of(&concurrent, "customers"));
-
         let transaction = m.begin();
         let during = m.fresh_read_snapshot();
         assert!(m.snapshot_hides_real_writers_of(&during, "customers"));
@@ -1605,7 +1592,6 @@ mod tests {
         assert!(m.snapshot_hides_real_writers_of(&during, "orders"));
         assert!(!m.real_writer_of_began_after(&during, "orders"));
         assert!(!m.snapshot_hides_real_writers_of(&during, "customers"));
-
         for _ in 0..SCOPED_WRITER_HISTORY {
             let other = m.begin_in("events");
             m.commit(other);
@@ -1633,7 +1619,6 @@ mod tests {
         assert!(others(&own, "items"), "changed before and still open");
         m.commit(earlier);
         assert!(others(&own, "items"), "hidden after its end, too");
-
         m.will_change(me, "orders");
         let savepoint = m.begin_transaction();
         own.insert(savepoint);
@@ -1642,7 +1627,6 @@ mod tests {
         let now = |own: &HashSet<Xid>, name| m.others_changed(&m.fresh_read_snapshot(), own, name);
         assert!(!now(&own, "orders"));
         assert!(!now(&own, "items"));
-
         m.commit(m.begin_in("customers"));
         m.will_change(me, "customers");
         assert!(others(&own, "customers"));
@@ -1650,12 +1634,10 @@ mod tests {
         assert!(!others(&own, "stock"));
         m.index_built("stock");
         assert!(others(&own, "stock"));
-
         m.rollback(savepoint);
         own.remove(&savepoint);
         assert!(others(&own, "orders"));
         assert!(!now(&own, "orders"));
-
         assert!(!others(&own, "quiet"));
         m.allocate_committed_xid();
         assert!(!others(&own, "quiet"));
@@ -1706,7 +1688,6 @@ mod tests {
         let other = m.closed_since(&before, &HashSet::new(), "customers", 1);
         assert_eq!(other, Some(vec![]));
         assert_eq!(m.closed_since(&before, &HashSet::new(), "orders", 2), None);
-
         m.allocate_committed_xid();
         assert_eq!(closed(&m, &before, &[]), Some(vec![2, 3, 4]));
         let undone = m.begin_listed_in("orders");
@@ -1809,7 +1790,6 @@ mod tests {
             row: Some(EntityId::new(count + 1_000)),
         };
         assert_eq!(all(&later), Some(vec![newest]));
-
         m.commit(reader);
         for row in 0..10 * count {
             update(&m, row);
@@ -2109,12 +2089,10 @@ mod tests {
             Arc::ptr_eq(&s1, &s2),
             "idle readers must reuse the same Arc<Snapshot>"
         );
-
         let c1 = mgr.allocate_committed_xid();
         let s3 = mgr.fresh_read_snapshot_arc();
         assert!(!Arc::ptr_eq(&s2, &s3));
         assert!(s3.sees(c1, XID_NONE));
-
         let active = mgr.begin();
         let s4 = mgr.fresh_read_snapshot_arc();
         assert!(!Arc::ptr_eq(&s3, &s4));
@@ -2143,7 +2121,6 @@ mod tests {
             Some(false)
         );
         assert_eq!(mgr.try_autocommit_point_visible(c1, active), Some(true));
-
         mgr.commit(active);
         assert!(mgr.is_idle_for_point_read());
         assert_eq!(
@@ -2151,7 +2128,6 @@ mod tests {
             Some(true)
         );
         assert_eq!(mgr.try_autocommit_point_visible(c1, active), Some(false));
-
         let aborted = mgr.begin();
         mgr.rollback(aborted);
         assert!(mgr.is_idle_for_point_read());
@@ -2160,7 +2136,6 @@ mod tests {
             Some(false)
         );
         assert_eq!(mgr.try_autocommit_point_visible(c1, aborted), Some(true));
-
         mgr.prune_aborted(aborted + 1);
         assert_eq!(mgr.aborted_count.load(Ordering::Acquire), 0);
         assert_eq!(mgr.try_autocommit_point_visible(c1, XID_NONE), Some(true));
@@ -2171,7 +2146,6 @@ mod tests {
         let mgr = SnapshotManager::new();
         let empty_own: HashSet<Xid> = HashSet::new();
         let c1 = mgr.allocate_committed_xid();
-
         assert!(!mgr.is_aborted(c1));
         assert!(!mgr.is_active(c1));
         assert_eq!(mgr.oldest_active_xid(), None);
@@ -2181,7 +2155,6 @@ mod tests {
 
         let snap = mgr.fresh_read_snapshot();
         assert!(mgr.snapshot_covers_count(&snap, 1, c1));
-
         let active = mgr.begin();
         assert!(mgr.is_active(active));
         assert!(!mgr.is_aborted(active));
@@ -2192,7 +2165,6 @@ mod tests {
         let mut own = HashSet::new();
         own.insert(active);
         assert!(!mgr.row_reserves_unique_key(c1, active, &own));
-
         mgr.rollback(active);
         assert!(!mgr.is_active(active));
         assert!(mgr.is_aborted(active));
@@ -2202,7 +2174,6 @@ mod tests {
         assert!(mgr.row_reserves_unique_key(c1, active, &empty_own));
         let snap_after_abort = mgr.fresh_read_snapshot();
         assert!(!mgr.snapshot_covers_count(&snap_after_abort, active, active));
-
         mgr.prune_aborted(active + 1);
         assert!(!mgr.is_aborted(active));
         assert!(mgr.row_reserves_unique_key(c1, XID_NONE, &empty_own));

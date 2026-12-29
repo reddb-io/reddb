@@ -276,7 +276,6 @@ async fn oauth_validator_rejects_not_yet_valid() {
 async fn grpc_e2e_jwt_accepted_by_interceptor() {
     let (listener, port) = bind_port();
     let addr = format!("127.0.0.1:{port}");
-
     let mut auth_cfg = AuthConfig::default();
     auth_cfg.enabled = true;
     auth_cfg.require_auth = true;
@@ -310,7 +309,6 @@ async fn grpc_e2e_jwt_accepted_by_interceptor() {
 async fn grpc_e2e_expired_jwt_denied() {
     let (listener, port) = bind_port();
     let addr = format!("127.0.0.1:{port}");
-
     let mut auth_cfg = AuthConfig::default();
     auth_cfg.enabled = true;
     auth_cfg.require_auth = true;
@@ -342,7 +340,6 @@ async fn grpc_e2e_expired_jwt_denied() {
 async fn grpc_e2e_wrong_issuer_denied() {
     let (listener, port) = bind_port();
     let addr = format!("127.0.0.1:{port}");
-
     let mut auth_cfg = AuthConfig::default();
     auth_cfg.enabled = true;
     auth_cfg.require_auth = true;
@@ -374,7 +371,6 @@ async fn grpc_e2e_wrong_issuer_denied() {
 async fn grpc_e2e_non_jwt_falls_back_to_authstore() {
     let (listener, port) = bind_port();
     let addr = format!("127.0.0.1:{port}");
-
     let mut auth_cfg = AuthConfig::default();
     auth_cfg.enabled = true;
     auth_cfg.require_auth = false;

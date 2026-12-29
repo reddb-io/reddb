@@ -89,7 +89,6 @@ impl RedDBServer {
                     Value::Boolean(b) => JsonValue::Bool(*b),
                     _ => JsonValue::String(value.to_string()),
                 };
-
                 let parts: Vec<&str> = key.split('.').collect();
                 insert_nested(&mut root, &parts, json_val);
             }
@@ -229,12 +228,10 @@ impl RedDBServer {
             Ok(p) => p,
             Err(resp) => return resp,
         };
-
         let value = match payload.get("value") {
             Some(v) => v.clone(),
             None => payload.clone(),
         };
-
         let mut leaves = Vec::new();
         flatten_json(&key, &value, &mut leaves);
         let writes: Vec<(String, Option<Value>)> = leaves
@@ -244,7 +241,6 @@ impl RedDBServer {
         if let Err(err) = self.runtime.check_red_config_writes(&writes) {
             return config_write_error(err);
         }
-
         if let JsonValue::Object(_) = &value {
             let count = match self.runtime.change_setting(&key, &value) {
                 Ok(count) => count,
@@ -258,7 +254,6 @@ impl RedDBServer {
             obj.insert("set".to_string(), JsonValue::Number(count as f64));
             return json_response(200, JsonValue::Object(obj));
         }
-
         match self
             .runtime
             .change_setting(&key, &config_scalar_json(&value))
@@ -330,7 +325,6 @@ impl RedDBServer {
                 crate::json!({"error": "function catalog requires FUNCTION DDL"}),
             );
         }
-
         let mut left_out = None;
         let mut index = 0;
         while index < pairs.len() {
@@ -414,7 +408,6 @@ impl RedDBServer {
             let (status, message) = crate::server::transport::map_runtime_error(&error);
             return json_error(status, message);
         }
-
         let context_input = crate::application::SearchContextInput {
             query: question.clone(),
             field: json_string_field(&payload, "field"),
@@ -507,7 +500,6 @@ impl RedDBServer {
             Ok(r) => r,
             Err(err) => return json_error(400, err.to_string()),
         };
-
         let context_json =
             crate::presentation::query_json::context_search_result_json(&context_result);
         let explicit_model = json_string_field(&payload, "model");
@@ -682,7 +674,6 @@ impl RedDBServer {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let provider = if json_string_field(&payload, "provider").is_some() {
             match parse_ai_provider(&payload) {
                 Ok(provider) => provider,
@@ -722,7 +713,6 @@ impl RedDBServer {
             }
             _ => {}
         }
-
         let model = crate::ai::resolve_embeddings_model_from_runtime(
             &self.runtime,
             &provider,
@@ -1366,18 +1356,15 @@ impl RedDBServer {
         if api_key.is_none() && api_base.is_none() {
             return json_error(400, "at least 'api_key' or 'api_base' must be provided");
         }
-
         if let Err(err) = parse_metadata_entries(payload.get("metadata")) {
             return json_error(400, err);
         }
-
         let gate_key = format!("ai.providers.{}.credential", provider.token());
         if let Err(err) = self.runtime.authorize_red_config_write(&gate_key) {
             return config_write_error(err);
         }
 
         let mut saved_keys = Vec::new();
-
         if let Some(api_key) = &api_key {
             let secret_path = crate::ai::ai_api_secret_path(&provider, alias);
             if let Err(err) = self
@@ -1393,7 +1380,6 @@ impl RedDBServer {
                 Err(err) => return config_write_error(err),
             }
         }
-
         if let Some(api_base) = &api_base {
             let base_key = crate::ai::provider_base_url_key(&provider);
             match self.write_red_config_text(&base_key, api_base) {
@@ -1431,7 +1417,6 @@ impl RedDBServer {
                     .collect(),
             ),
         );
-
         let is_default = payload
             .get("default")
             .and_then(JsonValue::as_bool)
@@ -2867,7 +2852,6 @@ mod tests {
 
         let _ = std::fs::remove_file(path);
     }
-
     use crate::runtime::ai::local_embedding::{
         clear_local_embedding_backend_for_tests, install_local_embedding_backend,
         DeterministicFakeBackend, LocalEmbeddingBackend,
@@ -3526,7 +3510,6 @@ mod tests {
         assert_eq!(resp.status, 201);
         std::env::set_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD", "hf_real_token");
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
-
         let resp = server.handle_ai_model_pull("mini", Vec::new());
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD");
         assert_eq!(resp.status, 400);

@@ -191,7 +191,6 @@ impl McpServer {
             Some("2025-03-26") => "2025-03-26",
             _ => "2024-11-05",
         };
-
         if let Some(toon_cap) = params
             .and_then(|p| p.get("capabilities"))
             .and_then(|c| c.get("experimental"))
@@ -469,7 +468,6 @@ impl McpServer {
             .get("sql")
             .and_then(|v| v.as_str())
             .ok_or("missing required field 'sql'")?;
-
         let required = crate::mcp::capability::statement_capability(sql);
         if !self.capability.permits(required) {
             return Err(crate::mcp::capability::refusal(
@@ -1247,7 +1245,6 @@ impl McpServer {
             .get("where_filter")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-
         use crate::server::handlers_query::is_safe_sql_identifier;
         if !is_safe_sql_identifier(collection) {
             return Err(format!(
@@ -1926,7 +1923,6 @@ impl McpServer {
     fn tool_auth_login(&self, args: &JsonValue) -> Result<String, String> {
         let username = get_str_field(args, "username")?;
         let password = get_str_field(args, "password")?;
-
         let tenant = match &self.caller {
             AccountCaller::Request(Some(caller)) => caller.id.tenant.as_deref(),
             AccountCaller::Request(None) | AccountCaller::Operator => None,
@@ -2270,14 +2266,12 @@ mod tests {
                 .expect_err("crafted identifier must be refused");
             assert!(err.contains("invalid"), "{err}");
         }
-
         let err = srv
             .tool_update(&parse_json(
                 r#"{"collection":"mcp_upd","set":{"name":"oops"}}"#,
             ))
             .expect_err("unfiltered update without allow_all must be refused");
         assert!(err.contains("allow_all"), "{err}");
-
         srv.tool_update(&parse_json(
             r#"{"collection":"mcp_upd","set":{"name":"all_updated"},"allow_all":true}"#,
         ))
@@ -2542,7 +2536,6 @@ mod tests {
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
             .expect("resource text");
-
         assert_eq!(text, reddb_rql::knowledge::rql_reference_markdown());
         assert!(text.contains("`SELECT`"), "keyword missing: {text:.120}");
         assert!(text.contains("`COUNT`"), "function missing");
@@ -2564,7 +2557,6 @@ mod tests {
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
             .expect("resource text");
-
         assert_eq!(text, reddb_types::knowledge::type_reference_markdown());
         assert!(
             text.contains("`INTEGER`"),
@@ -2589,7 +2581,6 @@ mod tests {
             .and_then(|item| item.get("text"))
             .and_then(JsonValue::as_str)
             .expect("resource text");
-
         assert_eq!(text, reddb_wire::knowledge::connection_reference_markdown());
         assert!(text.contains("`red://`"), "red scheme missing: {text:.120}");
         assert!(text.contains("`reds://`"), "reds scheme missing");
@@ -2787,7 +2778,6 @@ mod tests {
         let mut srv = make_server();
         let result = call_type_of(&mut srv, r#"{"type":"int"}"#);
         let facts = type_of_result_json(&result);
-
         assert_eq!(
             facts.get("canonical_type").and_then(JsonValue::as_str),
             Some("INTEGER")
@@ -3320,7 +3310,6 @@ mod tests {
                 "INSERT INTO agents (id, name, score) VALUES (1, 'Ada', 99), (2, 'Linus', 100)",
             )
             .expect("seed");
-
         let toon_resp = srv.handle_tools_call(
             Some(&JsonValue::Number(1.0)),
             Some(&parse_json(
@@ -3332,7 +3321,6 @@ mod tests {
             toon_text,
             "[2]{id,name,score}:\n  1,Ada,99\n  2,Linus,100\n"
         );
-
         let toonl_resp = srv.handle_tools_call(
             Some(&JsonValue::Number(2.0)),
             Some(&parse_json(
@@ -3341,7 +3329,6 @@ mod tests {
         );
         let toonl_text = tool_result_text(&parse_json(&toonl_resp));
         assert_eq!(toonl_text, "[]{id,name}:\n  1,Ada\n  2,Linus\n");
-
         let bad_resp = srv.handle_tools_call(
             Some(&JsonValue::Number(3.0)),
             Some(&parse_json(
@@ -3355,7 +3342,6 @@ mod tests {
                 .and_then(JsonValue::as_bool),
             Some(true)
         );
-
         let init = srv.handle_initialize(
             Some(&JsonValue::Number(4.0)),
             Some(&parse_json(
@@ -3368,7 +3354,6 @@ mod tests {
             Some("toon")
         );
         assert_eq!(srv.default_format(), QueryResponseFormat::Toon);
-
         let auto_resp = srv.handle_tools_call(
             Some(&JsonValue::Number(5.0)),
             Some(&parse_json(

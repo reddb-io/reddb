@@ -88,12 +88,10 @@ impl JsonlImporter {
                     return Err(JsonlError::Io(format!("Line {}: {}", line_num + 1, e)));
                 }
             };
-
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-
             match self.parse_and_insert(&line, store) {
                 Ok(()) => {
                     stats.records_imported += 1;
@@ -114,7 +112,6 @@ impl JsonlImporter {
 
     fn parse_and_insert(&self, line: &str, store: &mut Store) -> Result<(), String> {
         let json = parse_json_object(line)?;
-
         let embedding = if let Some(ref emb_field) = self.config.embedding_field {
             json.get(emb_field).and_then(|v| {
                 if let JsonValue::Array(arr) = v {
@@ -133,7 +130,6 @@ impl JsonlImporter {
         } else {
             None
         };
-
         let mut named = HashMap::new();
         for (key, value) in &json {
             if self
@@ -148,10 +144,8 @@ impl JsonlImporter {
 
             named.insert(key.clone(), json_to_value(value));
         }
-
         let entity_id = store.next_entity_id();
         let row_id = entity_id.0;
-
         let entity = if let Some(emb) = embedding {
             UnifiedEntity::new(
                 entity_id,
@@ -217,14 +211,12 @@ pub enum JsonValue {
 
 pub fn parse_json_object(s: &str) -> Result<HashMap<String, JsonValue>, String> {
     let mut chars = s.trim().chars().peekable();
-
     match chars.next() {
         Some('{') => {}
         _ => return Err("Expected '{'".to_string()),
     }
 
     skip_whitespace(&mut chars);
-
     if chars.peek() == Some(&'}') {
         chars.next();
         return Ok(HashMap::new());
@@ -234,24 +226,20 @@ pub fn parse_json_object(s: &str) -> Result<HashMap<String, JsonValue>, String> 
 
     loop {
         skip_whitespace(&mut chars);
-
         let key = parse_string(&mut chars)?;
 
         skip_whitespace(&mut chars);
-
         match chars.next() {
             Some(':') => {}
             _ => return Err("Expected ':'".to_string()),
         }
 
         skip_whitespace(&mut chars);
-
         let value = parse_value(&mut chars)?;
 
         result.insert(key, value);
 
         skip_whitespace(&mut chars);
-
         match chars.next() {
             Some(',') => continue,
             Some('}') => break,
@@ -359,7 +347,6 @@ fn parse_array(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonV
     }
 
     skip_whitespace(chars);
-
     if chars.peek() == Some(&']') {
         chars.next();
         return Ok(JsonValue::Array(Vec::new()));

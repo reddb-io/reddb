@@ -31,12 +31,10 @@ fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
         query: "CREATE TABLE signups (id INTEGER, name TEXT)".into(),
     })
     .expect("create table");
-
     q.execute(ExecuteQueryInput {
         query: "INSERT INTO signups (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')".into(),
     })
     .expect("insert source rows");
-
     q.execute(ExecuteQueryInput {
         query: "CREATE MATERIALIZED VIEW daily_signups AS \
                 SELECT id FROM signups REFRESH EVERY 150 ms"
@@ -45,7 +43,6 @@ fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
     .expect("create materialized view");
 
     wait_for_refresh(&rt, "daily_signups");
-
     let result = q
         .execute(ExecuteQueryInput {
             query: "SELECT name, query_text, refresh_every_ms, last_refresh_at, \
@@ -86,7 +83,6 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
         query: "INSERT INTO t (id) VALUES (1), (2)".into(),
     })
     .expect("insert");
-
     q.execute(ExecuteQueryInput {
         query: "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t".into(),
     })
@@ -103,12 +99,10 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
         .expect("mv metadata");
     assert_eq!(prior.current_row_count, 2);
     assert!(prior.last_error.is_none());
-
     q.execute(ExecuteQueryInput {
         query: "DROP TABLE t".into(),
     })
     .expect("drop source");
-
     let err = q
         .execute(ExecuteQueryInput {
             query: "REFRESH MATERIALIZED VIEW mv".into(),
@@ -154,13 +148,11 @@ fn drop_materialized_view_cleans_up_scheduled_task() {
         query: "DROP MATERIALIZED VIEW mv".into(),
     })
     .expect("drop mv");
-
     let after = rt.materialized_view_metadata();
     assert!(
         after.iter().all(|m| m.name != "mv"),
         "dropped view must not remain in red.materialized_views"
     );
-
     q.execute(ExecuteQueryInput {
         query: "CREATE MATERIALIZED VIEW next_mv AS SELECT id FROM t REFRESH EVERY 100 ms".into(),
     })

@@ -18,7 +18,6 @@ impl<'a> Parser<'a> {
         let mut session_key: Option<String> = None;
         let mut session_gap_ms: Option<u64> = None;
         let mut columnar = true;
-
         loop {
             if self.consume(&Token::Retention)? {
                 let value = self.parse_float()?;
@@ -320,7 +319,6 @@ impl<'a> Parser<'a> {
         let mut space_column: Option<String> = None;
         let mut retention_ms = None;
         let mut columnar = true;
-
         loop {
             if self.consume_ident_ci("TIME_COLUMN")? {
                 time_column = Some(self.expect_ident()?);

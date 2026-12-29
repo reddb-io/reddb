@@ -30,7 +30,6 @@ fn restore_to_target_time_skips_records_after_t() {
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&wal_dir).unwrap();
     std::fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
-
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
     drop(primary);
@@ -56,7 +55,6 @@ fn restore_to_target_time_skips_records_after_t() {
         },
     )
     .unwrap();
-
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());
     let mut prev: Option<String> = None;
     let mut all_records: Vec<(u64, Vec<u8>)> = Vec::with_capacity(10);
@@ -79,7 +77,6 @@ fn restore_to_target_time_skips_records_after_t() {
     let result = recovery
         .restore_to(target_time, &restore_path)
         .expect("restore");
-
     assert_eq!(
         result.records_applied, 5,
         "only records with timestamp <= {target_time} must apply"

@@ -20,14 +20,12 @@ impl Default for Pbkdf2Params {
 pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], params: &Pbkdf2Params) -> Vec<u8> {
     let mut dk = Vec::with_capacity(params.key_len);
     let hlen = 32;
-
     let blocks_needed = params.key_len.div_ceil(hlen);
 
     for block_num in 1..=blocks_needed {
         let block = pbkdf2_f(password, salt, params.iterations, block_num as u32);
         dk.extend_from_slice(&block);
     }
-
     dk.truncate(params.key_len);
     dk
 }
@@ -39,7 +37,6 @@ fn pbkdf2_f(password: &[u8], salt: &[u8], iterations: u32, block_num: u32) -> [u
 
     let mut u = hmac_sha256(password, &salt_with_block);
     let mut result = u;
-
     for _ in 1..iterations {
         u = hmac_sha256(password, &u);
         for j in 0..32 {
@@ -68,7 +65,6 @@ mod tests {
         };
 
         let dk = pbkdf2_sha256(password, salt, &params);
-
         assert_eq!(dk.len(), 20);
     }
 
@@ -143,7 +139,6 @@ mod tests {
         };
 
         let dk = pbkdf2_sha256(password, salt, &params);
-
         let expected = [
             0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c, 0x43, 0xe7, 0x22, 0x52, 0x56, 0xc4,
             0xf8, 0x37, 0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48, 0x08, 0x05, 0x98, 0x7c,
@@ -163,7 +158,6 @@ mod tests {
         };
 
         let dk = pbkdf2_sha256(password, salt, &params);
-
         let expected = [
             0xae, 0x4d, 0x0c, 0x95, 0xaf, 0x6b, 0x46, 0xd3, 0x2d, 0x0a, 0xdf, 0xf9, 0x28, 0xf0,
             0x6d, 0xd0, 0x2a, 0x30, 0x3f, 0x8e, 0xf3, 0xc2, 0x51, 0xdf, 0xd6, 0xe2, 0xd8, 0x5a,

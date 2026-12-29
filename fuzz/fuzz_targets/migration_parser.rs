@@ -14,7 +14,6 @@ fuzz_target!(|data: &[u8]| {
     let Ok(s) = std::str::from_utf8(data) else {
         return;
     };
-
     let (prefix_byte, tail) = match s.as_bytes().split_first() {
         Some((b, rest)) => (*b, rest),
         None => return,
@@ -24,8 +23,6 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let input = format!("{}{}", prefix, tail_str);
-
     let _ = parser::parse(&input);
-
     let _ = parser::parse(s);
 });

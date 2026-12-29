@@ -532,7 +532,6 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(err) => return Err(err),
     }
-
     if format_version == crate::wal_header::WAL_FILE_VERSION_V4 && type_buf[0] == 0 {
         return Ok(None);
     }
@@ -1123,7 +1122,6 @@ mod tests {
             _ => panic!("not a commit"),
         }
     }
-
     const COUNT_AT: usize = 1 + 8 + 8 + 8;
     const LENGTH_AT: usize = COUNT_AT + 4;
 
@@ -1298,7 +1296,6 @@ mod tests {
                 let mut all_actions = Vec::with_capacity(1 + extras.len());
                 all_actions.push(primary_bytes.clone());
                 all_actions.extend(extras.iter().cloned());
-
                 let prefix = b"prior-wal-wave-bytes";
                 let mut standard = prefix.to_vec();
                 encode_main_wal_record_frame_into(
@@ -1327,7 +1324,6 @@ mod tests {
                     primary_bytes.as_slice(),
                     "primary_offset does not locate primary action bytes"
                 );
-
                 let mut cursor = Cursor::new(frame_slice);
                 let (decoded_term, decoded) =
                     decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)

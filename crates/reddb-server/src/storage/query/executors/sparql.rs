@@ -116,23 +116,17 @@ impl SparqlExecutor {
 
     pub fn execute_query(&self, query: &SparqlQuery) -> Result<UnifiedResult, ExecutionError> {
         let mut stats = QueryStats::default();
-
         let initial = vec![Binding::new()];
-
         let mut bindings = self.execute_patterns(&query.where_patterns, initial, &mut stats)?;
-
         for filter in &query.filters {
             bindings = self.apply_filter(bindings, filter)?;
         }
-
         for optional in &query.optionals {
             bindings = self.execute_optional(bindings, optional, &mut stats)?;
         }
-
         if let Some(limit) = query.limit {
             bindings.truncate(limit as usize);
         }
-
         self.project_results(&query.select, bindings, stats)
     }
 
@@ -171,29 +165,22 @@ impl SparqlExecutor {
                     BoundValue::Literal(s) => s.clone(),
                     _ => continue,
                 };
-
                 for (edge_type, target, _weight) in self.graph.outgoing_edges(&subject_id) {
                     stats.edges_scanned += 1;
-
                     if !self.predicate_matches(&pattern.predicate, edge_type.as_str(), &binding) {
                         continue;
                     }
-
                     let object_value = self.resolve_object(&pattern.object, &binding, &target);
                     if object_value.is_none() {
                         continue;
                     }
-
                     let mut new_binding = binding.clone();
-
                     if let SparqlTerm::Variable(var) = &pattern.subject {
                         new_binding.bind(var, subject.clone());
                     }
-
                     if let SparqlTerm::Variable(var) = &pattern.predicate {
                         new_binding.bind(var, BoundValue::Literal(format!("{:?}", edge_type)));
                     }
-
                     if let SparqlTerm::Variable(var) = &pattern.object {
                         if let Some(obj) = object_value {
                             new_binding.bind(var, obj);
@@ -202,7 +189,6 @@ impl SparqlExecutor {
 
                     results.push(new_binding);
                 }
-
                 if self.is_type_predicate(&pattern.predicate) {
                     if let Some(node) = self.graph.get_node(&subject_id) {
                         stats.nodes_scanned += 1;
@@ -210,7 +196,6 @@ impl SparqlExecutor {
 
                         if self.object_matches_type(&pattern.object, &node_type_str, &binding) {
                             let mut new_binding = binding.clone();
-
                             if let SparqlTerm::Variable(var) = &pattern.subject {
                                 new_binding.bind(var, BoundValue::Node(subject_id.clone()));
                             }
@@ -565,7 +550,6 @@ impl SparqlExecutor {
     ) -> Result<UnifiedResult, ExecutionError> {
         let mut result = UnifiedResult::empty();
         result.stats = stats;
-
         let columns: Vec<String> = if select.is_empty() || select.iter().any(|s| s == "*") {
             if let Some(first) = bindings.first() {
                 first.vars()
@@ -579,7 +563,6 @@ impl SparqlExecutor {
                 .collect()
         };
         result.columns = columns.clone();
-
         for binding in bindings {
             let mut record = UnifiedRecord::new();
 

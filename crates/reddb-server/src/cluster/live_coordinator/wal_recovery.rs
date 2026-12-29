@@ -2292,7 +2292,6 @@ mod tests {
             peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
                 ranges: vec![WireRangeOwnership::from_range(&lower)],
             });
-
             assert_eq!(peer.evicted_range_rows_total(), 0);
             assert!(peer.range_install_incomplete("kv", 0));
             assert_eq!(
@@ -2390,7 +2389,6 @@ mod tests {
         use crate::replication::logical::range_position_hash;
         let dir = tempfile::tempdir().unwrap();
         let ddl = "CREATE TIMESERIES cloud_metrics";
-
         let owner_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("ts-owner.rdb"),
         ))
@@ -2475,7 +2473,6 @@ mod tests {
                 let probed = peer.handle_recover_range_wal(base_req.clone());
                 assert_eq!(probed.position_lsn, 1);
                 assert_eq!(probed.position_hash, held_hash);
-
                 let mut bad_hash = held_hash.to_vec();
                 bad_hash[0] ^= 0xff;
                 let corrupt_req = ClusterRangeWalRequest {
@@ -2535,7 +2532,6 @@ mod tests {
     async fn restarted_mirror_resumes_table_and_document_updates_and_deletes_by_position() {
         use crate::replication::logical::range_position_hash;
         let dir = tempfile::tempdir().unwrap();
-
         let owner_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("dml-owner.rdb"),
         ))
@@ -2560,7 +2556,6 @@ mod tests {
         initial[1].lsn = 2;
         let row1_id = initial[0].entity_id;
         let row2_id = initial[1].entity_id;
-
         owner_rt
             .execute_query(r#"UPDATE "items" SET val = 111 WHERE id = 1"#)
             .unwrap();
@@ -2661,7 +2656,6 @@ mod tests {
         let probed = peer.handle_recover_range_wal(probe_req.clone());
         assert_eq!(probed.position_lsn, 2);
         assert_eq!(probed.position_hash, held_hash);
-
         let cross_term_suffix: Vec<_> =
             dml_suffix.iter().cloned().map(|r| r.with_term(2)).collect();
         peer.supervisor.persist_self_vote_and_term(2).unwrap();
@@ -2674,7 +2668,6 @@ mod tests {
         };
         assert!(!peer.handle_recover_range_wal(cross_term_req).applied);
         assert!(peer.range_install_incomplete("items", 0));
-
         let mirror_rt_same = seed_mirror("dml-mirror-same.rdb");
         let (peer_same, _, _) = two_mirrored_ranges(mirror_rt_same.clone());
         peer_same
@@ -2716,7 +2709,6 @@ mod tests {
         );
         assert_eq!(rows.result.records[1].get("id"), Some(&Value::Integer(3)));
         assert_eq!(rows.result.records[1].get("val"), Some(&Value::Integer(30)));
-
         let doc_owner = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("doc-owner.rdb"),
         ))
@@ -2939,14 +2931,12 @@ mod tests {
             }
             wal.retain(&records, Arc::new(vec![0u8; 256]), false);
         }
-
         let full = wal
             .delta_after("logs", 3, epoch, term, 0, 6_000)
             .expect("6,000-record burst must remain retained during snapshot + checkpoint");
         let full_count: u64 = full.iter().map(|(count, _)| u64::from(*count)).sum();
         assert_eq!(full_count, 6_000);
         assert_eq!(full.len(), 60);
-
         let round1 = wal
             .delta_after("logs", 3, epoch, term, 0, 4_000)
             .expect("round 1 pre-cutover delta");

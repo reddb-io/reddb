@@ -458,7 +458,6 @@ fn classify_doc_field(
     if column.is_empty() {
         return None;
     }
-
     let dotted_path: Option<String> = if !table.is_empty()
         && !runtime_table_context_matches(table.as_str(), Some(table_name), Some(table_alias))
     {
@@ -496,7 +495,6 @@ fn classify_doc_field(
             tail: segments.map(CompiledDocumentSegment::from).collect(),
         });
     }
-
     match column.as_str() {
         "body" | "metadata" => return None,
         "rid" | "entity_id" => return Some(DocFieldSource::SystemEntityId),
@@ -2047,7 +2045,6 @@ fn execute_borrowed_document_select_core(
         && !crate::runtime::function_budget::stored_function_active()
         && workers > 1
         && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
-
     let eval_borrowed_select =
         |doc: &BorrowedDocumentEnvelope<'_>| -> Result<Option<UnifiedRecord>, ()> {
             if let Some(cf) = compiled_filter {
@@ -2085,7 +2082,6 @@ fn execute_borrowed_document_select_core(
                 Ok(None) | Err(_) => Err(()),
             }
         };
-
     let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
     let eval_entity_fallback =
         |entity: &UnifiedEntity| -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
@@ -2139,7 +2135,6 @@ fn execute_borrowed_document_select_core(
             };
             Ok(Some(out_rec))
         };
-
     let eval_resident_entity = |entity: &UnifiedEntity,
                                 metrics: &mut BorrowedDocumentScanMetrics|
      -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
@@ -2160,7 +2155,6 @@ fn execute_borrowed_document_select_core(
             }
         }
     };
-
     if !manager.has_backing() {
         #[cfg(not(target_family = "wasm"))]
         if use_parallel {
@@ -2348,7 +2342,6 @@ fn execute_borrowed_document_select_core(
                 }
             }
         }
-
         if !manager.has_backing() {
             let mut records: Vec<UnifiedRecord> = Vec::new();
             let mut metrics = BorrowedDocumentScanMetrics {
@@ -2515,7 +2508,6 @@ fn execute_borrowed_document_select_core(
         record_completed_scan(metrics, observed.as_ref());
         return Ok(Some(flatten_worker_select_chunks(worker_accs)));
     }
-
     let mut records: Vec<UnifiedRecord> = Vec::new();
     let mut bail = false;
     let mut abort_err: Option<RedDBError> = None;
@@ -2834,7 +2826,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
     if aggregate_filters.iter().any(Option::is_some) {
         return Ok(PagedDocumentAggOutcome::Fallback);
     }
-
     let mut all_roots = DocRootRegistry::default();
     let compiled_filter = match effective_filter {
         Some(f) => match DocFilterNode::compile(f, table_name, table_alias, &mut all_roots, 0) {
@@ -2960,7 +2951,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
             acc.matched_count += 1;
             return Ok(true);
         }
-
         let state: &mut SlottedAggState = if group_count == 0 {
             &mut acc.scalar_state
         } else if group_count == 1 {
@@ -3054,7 +3044,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         acc.matched_count += 1;
         Ok(true)
     };
-
     let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
     let process_entity_fallback = |acc: &mut WorkerDocAggTable<'_>,
                                    entity: &UnifiedEntity|
@@ -3239,7 +3228,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         && !crate::runtime::function_budget::stored_function_active()
         && workers > 1
         && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
-
     if !manager.has_backing() {
         #[cfg(not(target_family = "wasm"))]
         if use_parallel && !budget_active {
@@ -3433,7 +3421,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                 }
             }
         }
-
         if !manager.has_backing() {
             let mut acc = WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups);
             let mut metrics = BorrowedDocumentScanMetrics {
@@ -3557,7 +3544,6 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         record_completed_scan(metrics, observed.as_ref());
         return Ok(merge_worker_agg_tables(worker_accs));
     }
-
     let mut acc = WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups);
     let mut bail = false;
     let mut abort_err: Option<RedDBError> = None;
@@ -4388,7 +4374,6 @@ mod tests {
             (DocBitmapScanOutcome::FallbackToRowScan, 0)
         );
         assert_eq!(probe(300, false), (DocBitmapScanOutcome::Handled, 744));
-
         let mut body = Vec::new();
         document_body_codec::encode(
             &[
@@ -4523,7 +4508,6 @@ mod tests {
         runtime
             .execute_query("CREATE DOCUMENT dup_docs")
             .expect("create doc collection");
-
         let fixtures: [(u64, &[(&str, Value)]); 3] = [
             (
                 1,
@@ -4561,7 +4545,6 @@ mod tests {
 
         let sql_select = "SELECT rid, score, tenant FROM dup_docs WHERE score >= 50 ORDER BY rid";
         let sql_agg = "SELECT tenant, COUNT(*) AS cnt, SUM(score) AS total FROM dup_docs WHERE score >= 50 GROUP BY tenant ORDER BY tenant";
-
         let canonical_rows = {
             let _off = ScopedBorrowedDocScanOverride::force(false);
             query_records(&runtime, "SELECT * FROM dup_docs ORDER BY rid")
@@ -4640,7 +4623,6 @@ mod tests {
         runtime
             .execute_query("CREATE DOCUMENT collide_docs")
             .expect("create doc collection");
-
         let mut body1 = Vec::new();
         document_body_codec::encode(
             &[
@@ -4653,7 +4635,6 @@ mod tests {
         let mut map1 = StdHashMap::new();
         map1.insert("body".to_string(), Value::Json(body1));
         insert_raw_document_entity(&runtime, "collide_docs", 1, map1);
-
         let mut body2 = Vec::new();
         document_body_codec::encode(
             &[
@@ -4755,7 +4736,6 @@ mod tests {
             decode_borrowed_value_at_offset(&dict_body, offsets[2].unwrap()),
             Ok(BorrowedDocValue::Text("second"))
         );
-
         let _lock = borrowed_doc_scan_override_lock();
         let _bmp_lock = doc_bitmap_override_lock();
         let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
@@ -4836,7 +4816,6 @@ mod tests {
             insert_raw_document_entity(&runtime, "nested_docs", i, map);
         }
         runtime.checkpoint().expect("checkpoint");
-
         let mut upd_body = Vec::new();
         document_body_codec::encode(
             &[
@@ -4986,7 +4965,6 @@ mod tests {
             insert_raw_document_entity(&runtime, "masked_docs", i, map);
         }
         runtime.checkpoint().expect("checkpoint");
-
         let mut contract = runtime
             .db()
             .collection_contract("masked_docs")
@@ -5096,9 +5074,7 @@ mod tests {
         let sql_group = "SELECT tenant, COUNT(*) AS cnt, COUNT(balance) AS nn, SUM(balance) AS total FROM wide_docs WHERE score >= 22 AND score < 162 AND risk < 191 GROUP BY tenant ORDER BY tenant";
         let sql_nested =
             "SELECT rid, id, tenant, score FROM wide_docs WHERE meta.org = 'org_3' ORDER BY rid";
-
         let _ = query_records(&runtime, sql_group);
-
         let (stock_group, stock_group_ms, stock_group_clones) = {
             let _off = ScopedBorrowedDocScanOverride::force(false);
             let clones_before = reddb_engine::storage::page_cache::owned_page_clone_hits_total();
@@ -5119,7 +5095,6 @@ mod tests {
                 .saturating_sub(clones_before);
             (res, elapsed, clones)
         };
-
         let (fast_group, fast_group_ms, m_group) = {
             let _on = ScopedBorrowedDocScanOverride::force(true);
             let _ = take_last_borrowed_doc_scan_metrics();
@@ -5154,7 +5129,6 @@ mod tests {
             stock_group_clones > 0,
             "stock cursor scan clones resident pages"
         );
-
         let manager = runtime
             .db()
             .store()
@@ -5345,7 +5319,6 @@ mod tests {
             "SELECT doc_id FROM res_docs WHERE doc_id IN (23, 29, 31) ORDER BY doc_id",
             "SELECT * FROM res_docs WHERE doc_id = 31",
         ];
-
         for forced_workers in [1usize, 4usize] {
             let _w = ScopedResidentDocWorkersOverride::force(forced_workers);
             for sql in queries {
@@ -5376,7 +5349,6 @@ mod tests {
                 );
             }
         }
-
         {
             let _on = ScopedBorrowedDocScanOverride::force(true);
             let _w = ScopedResidentDocWorkersOverride::force(2);
@@ -5393,7 +5365,6 @@ mod tests {
             let after = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
             assert_eq!(after[0].get("cnt"), before[0].get("cnt"));
         }
-
         mgr.force_seal().expect("seal seg 1");
         for i in 321u64..=420 {
             let mut body = Vec::new();
@@ -5461,7 +5432,6 @@ mod tests {
             assert!(metrics.borrowed_rows >= 450);
             assert_eq!(metrics.owned_hot_page_clones, 0);
         }
-
         runtime
             .execute_query("CREATE DOCUMENT dup_res_docs")
             .expect("create dup_res_docs");
@@ -5495,7 +5465,6 @@ mod tests {
             assert_eq!(gt50.len(), 1);
             assert_eq!(gt50[0].get("score"), Some(&Value::Integer(88)));
         }
-
         runtime
             .execute_query("CREATE DOCUMENT secret_res_docs")
             .expect("create secret_res_docs");
@@ -5531,7 +5500,6 @@ mod tests {
 
         let (_dir, runtime) = make_resident_runtime();
         let store = runtime.db().store();
-
         let doc_mgr = store.get_or_create_collection("replica_docs");
         assert!(
             runtime.db().collection_contract("replica_docs").is_none(),
@@ -5567,7 +5535,6 @@ mod tests {
                 ))
                 .expect("insert replica doc");
         }
-
         for sql in [
             "SELECT COUNT(*) AS cnt FROM replica_docs WHERE score < 10",
             "SELECT doc_id, region, score FROM replica_docs WHERE score < 10 ORDER BY doc_id",
@@ -5591,7 +5558,6 @@ mod tests {
             assert_eq!(metrics.borrowed_rows, 120);
             assert_eq!(metrics.fallback_entity_rows, 0);
         }
-
         let tbl_mgr = store.get_or_create_collection("replica_tbl");
         for i in 1u64..=40 {
             let mut map = StdHashMap::new();
@@ -5714,7 +5680,6 @@ mod tests {
         for workers in [1usize, 2, 4, 8] {
             let _on = ScopedBorrowedDocScanOverride::force(true);
             let _w = ScopedResidentDocWorkersOverride::force(workers);
-
             let _ = query_records(&runtime, sql_group);
             let mut g_runs = Vec::with_capacity(3);
             let mut g_res = Vec::new();
@@ -5766,7 +5731,6 @@ mod tests {
             assert_eq!(n_m.workers_used, workers);
             nested_timings.push((workers, n_runs[1]));
         }
-
         {
             let _on = ScopedBorrowedDocScanOverride::force(true);
             let _w = ScopedResidentDocWorkersOverride::force(0);
@@ -5857,7 +5821,6 @@ mod tests {
                 Some(Value::Integer(n)) => *n as u64,
                 other => panic!("expected alpha rid, got {other:?}"),
             };
-
             rt.execute_query("CREATE DOCUMENT docs_with_id").unwrap();
             rt.execute_query(
                 r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":50,"name":"first"})"#,
@@ -5900,7 +5863,6 @@ mod tests {
                     Some(&Value::text("alpha")),
                     "{phase}: plain id name"
                 );
-
                 let _ = take_last_borrowed_doc_scan_metrics();
                 let hit_borrowed = rt
                     .execute_query(&format!(
@@ -5922,7 +5884,6 @@ mod tests {
                     m.borrowed_rows >= 2,
                     "{phase}: expected borrowed scan, got {m:?}"
                 );
-
                 let body_miss = rt
                     .execute_query(&format!(
                         "SELECT name FROM docs_no_id WHERE body.id BETWEEN {alpha_rid} AND {alpha_rid}"
@@ -5933,7 +5894,6 @@ mod tests {
                     0,
                     "{phase}: body.id must not fall back to logical_id"
                 );
-
                 let by_50 = rt
                     .execute_query("SELECT name FROM docs_with_id WHERE id BETWEEN 50 AND 50")
                     .unwrap();
@@ -5942,7 +5902,6 @@ mod tests {
                     by_50.result.records[0].get("name"),
                     Some(&Value::text("first"))
                 );
-
                 for sql in [
                     format!("SELECT name FROM docs_with_id WHERE id = {first_rid}"),
                     format!(
@@ -5960,7 +5919,6 @@ mod tests {
                         Some(&Value::text("second"))
                     );
                 }
-
                 for sql in [
                     format!("SELECT name FROM docs_with_id WHERE id = {null_id_rid}"),
                     format!(
@@ -5981,7 +5939,6 @@ mod tests {
             verify(&rt, "post_checkpoint");
             (alpha_rid, first_rid, null_id_rid)
         };
-
         let reopened = open();
         let _ = take_last_borrowed_doc_scan_metrics();
         let hit = reopened

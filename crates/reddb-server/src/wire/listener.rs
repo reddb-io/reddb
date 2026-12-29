@@ -40,7 +40,6 @@ pub(crate) fn handle_query_or_moved(
         Ok(s) => s,
         Err(_) => return Ok(make_error(b"invalid UTF-8 in query").into()),
     };
-
     if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() {
         if let Some(resp) = super::query_direct::try_handle_query_binary_direct(runtime, sql) {
             return Ok(resp);
@@ -447,7 +446,6 @@ pub(crate) fn handle_prepare(
         Ok(request) => request,
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
-
     let prepared = match stmts
         .registry
         .prepare_auto_parameterized(runtime, &request.sql)
@@ -508,7 +506,6 @@ pub(crate) fn handle_execute_prepared_or_moved(
             Err(err) => return Ok(make_error(err.as_bytes()).into()),
         }
     }
-
     let read_by_key = |params: &[ParamValue]| {
         if runtime.cluster_coordinator().is_some() {
             return None;
@@ -535,7 +532,6 @@ pub(crate) fn handle_execute_prepared_or_moved(
         Ok(bound) => bound,
         Err(err) => return Ok(make_error(err.to_string().as_bytes()).into()),
     };
-
     if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() && !bound.names_a_scope()
     {
         if let Some(reddb_rql::ast::QueryExpr::Table(tq)) = bound.prepared_expr() {
@@ -632,14 +628,11 @@ fn handle_declare_cursor(
         Ok(request) => request,
         Err(err) => return make_error(err.to_string().as_bytes()),
     };
-
     let result = match runtime.execute_query(&request.sql) {
         Ok(r) => r,
         Err(e) => return make_error(e.to_string().as_bytes()),
     };
-
     let bundle = crate::runtime::mvcc::snapshot_bundle();
-
     let records = result.result.records;
     let columns: Vec<std::sync::Arc<str>> = if !result.result.columns.is_empty() {
         result
@@ -698,7 +691,6 @@ fn handle_fetch(
     let has_more = end < state.records.len();
 
     let mut rows: Vec<Vec<reddb_wire::legacy::WireValue>> = Vec::with_capacity(take);
-
     crate::runtime::mvcc::with_snapshot_bundle(&state.bundle, || {
         for record in &state.records[state.pos..end] {
             let mut row = Vec::with_capacity(state.columns.len());
@@ -909,7 +901,6 @@ mod tests {
         let runtime = create_runtime();
         seed_users_table(&runtime);
         let mut stmts = PreparedStatements::default();
-
         let _ = handle_prepare(
             &runtime,
             &prepare_payload(1, "SELECT * FROM users WHERE id = 5"),
@@ -919,7 +910,6 @@ mod tests {
         let prepared_resp =
             handle_execute_prepared(&runtime, &execute_payload(1, &[Value::Integer(5)]), &stmts);
         assert_eq!(prepared_resp.get(4), Some(&MSG_RESULT));
-
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
         assert_eq!(prepared_resp, inline, "prepared result must match inline");
     }
@@ -968,7 +958,6 @@ mod tests {
                 .try_point_read(&runtime, id, &params)
                 .map(|answer| answer.expect("read").result.records.len())
         };
-
         let direct = |statement: u32, key: i64| {
             let (id, _) = stmts.wire_ids[&statement];
             let request = QueryRequest::prepared(id, vec![ParamValue::Int64(key)]);
@@ -986,7 +975,6 @@ mod tests {
             .map(|(statement, key)| direct(statement, key))
             .collect();
         assert_eq!(answers(), expected);
-
         let known = named_rows(&expected[0])[0].clone();
         let values = |answers: Vec<Vec<u8>>| -> Vec<_> {
             let rows = answers.iter().flat_map(|answer| named_rows(answer));
@@ -1198,7 +1186,6 @@ mod tests {
         let runtime = create_runtime();
         seed_users_table(&runtime);
         let mut stmts = PreparedStatements::default();
-
         let _ = handle_prepare(
             &runtime,
             &prepare_payload(101, "SELECT * FROM users WHERE id = 1"),
@@ -1223,7 +1210,6 @@ mod tests {
         );
         assert_eq!(wider.get(4), Some(&MSG_RESULT));
         assert!(String::from_utf8_lossy(&wider[5..]).contains("extra"));
-
         runtime
             .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
             .unwrap();
@@ -1233,7 +1219,6 @@ mod tests {
             &stmts,
         );
         assert_eq!(again.get(4), Some(&MSG_RESULT));
-
         let short = handle_execute_prepared(&runtime, &execute_payload(101, &[]), &stmts);
         assert_eq!(
             decode_error_message(&short),
@@ -1514,7 +1499,6 @@ mod tests {
             &prepare_payload(1, "SELECT * FROM users WHERE id = 5"),
             &mut stmts,
         );
-
         let resp = handle_execute_prepared(&runtime, &execute_payload(1, &[]), &stmts);
         assert_eq!(decode_error_message(&resp), "prepared param count mismatch");
     }
@@ -1564,7 +1548,6 @@ mod tests {
             message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "listener write should report the resolved commit policy, got {message}"
         );
-
         let read = handle_query(&runtime, b"SELECT id FROM wire_request_policy");
         assert_eq!(read.get(4), Some(&MSG_RESULT));
 
@@ -1647,7 +1630,6 @@ mod tests {
             &declare_cursor_payload(1, "SELECT id, name FROM users"),
             &mut cursors,
         );
-
         let r1 = handle_fetch(&fetch_payload(1, 7), &mut cursors);
         let (n1, more1) = decode_batch_header(&r1);
         assert_eq!(n1, 7);
@@ -1688,7 +1670,6 @@ mod tests {
         let resp = handle_close_cursor(&close_cursor_payload(5), &mut cursors);
         assert!(resp.is_empty());
         assert!(!cursors.contains_key(&5));
-
         let resp2 = handle_close_cursor(&close_cursor_payload(5), &mut cursors);
         assert_eq!(decode_error_message(&resp2), "unknown cursor_id");
     }
@@ -1843,9 +1824,7 @@ mod tests {
     fn bounded_stream_flushes_on_row_threshold() {
         let runtime = create_runtime();
         seed_target_table(&runtime);
-
         let mut session = with_test_session(3, 0);
-
         let rows: Vec<(i64, &str)> = (0..7).map(|i| (i, "x")).collect();
         let resp = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
         assert!(resp.is_empty(), "success path emits no ack");
@@ -1859,7 +1838,6 @@ mod tests {
     fn bounded_stream_commit_reports_total_and_persists() {
         let runtime = create_runtime();
         seed_target_table(&runtime);
-
         let mut session = with_test_session(3, 0);
         let rows: Vec<(i64, &str)> = (0..10).map(|i| (i, "x")).collect();
         let _ = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
@@ -1871,7 +1849,6 @@ mod tests {
             body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
         ]);
         assert_eq!(count, 10);
-
         let got = runtime.execute_query("SELECT id FROM target").unwrap();
         assert_eq!(got.result.records.len(), 10);
     }
@@ -1880,7 +1857,6 @@ mod tests {
     fn bounded_stream_byte_threshold_triggers_flush() {
         let runtime = create_runtime();
         seed_target_table(&runtime);
-
         let mut session = with_test_session(0, 40);
         let rows: Vec<(i64, &str)> = (0..9).map(|i| (i, "x")).collect();
         let _ = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);
@@ -1893,7 +1869,6 @@ mod tests {
     fn bounded_stream_disabled_thresholds_behave_as_legacy() {
         let runtime = create_runtime();
         seed_target_table(&runtime);
-
         let mut session = with_test_session(0, 0);
         let rows: Vec<(i64, &str)> = (0..25).map(|i| (i, "x")).collect();
         let _ = handle_stream_rows(&runtime, &stream_rows_payload(&rows), &mut session);

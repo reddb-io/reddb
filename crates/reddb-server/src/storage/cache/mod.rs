@@ -90,7 +90,6 @@ mod backup_helpers_tests {
         }
         std::fs::write(path, bytes).unwrap();
     }
-
     static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
     fn scratch(label: &str) -> std::path::PathBuf {
         let pid = reddb_file::host::instance_id();
@@ -172,7 +171,6 @@ mod backup_helpers_tests {
         let l2_src = src_dir.join("blob-cache.rdb");
         let l2_dst = dst_dir.join("blob-cache.rdb");
         let prefix = format!("{}/blob_cache/", backend_root.display());
-
         {
             let cache = BlobCache::open_with_l2(
                 BlobCacheConfig::default()
@@ -194,13 +192,10 @@ mod backup_helpers_tests {
                 .expect("put k2");
             assert_eq!(cache.l2_path(), Some(l2_src.as_path()));
         }
-
         let uploaded = archive_blob_cache_l2(&LocalBackend, &l2_src, &prefix).expect("archive l2");
         assert_eq!(uploaded, 2, "pager + control uploaded");
-
         let restored = restore_blob_cache_l2(&LocalBackend, &prefix, &l2_dst).expect("restore l2");
         assert_eq!(restored, 2, "pager + control downloaded");
-
         let restored_cache = BlobCache::open_with_l2(
             BlobCacheConfig::default()
                 .with_l1_bytes_max(64 * 1024)
@@ -239,7 +234,6 @@ mod backup_helpers_tests {
                 .put("ns", "k", BlobCachePut::new(b"value".to_vec()))
                 .expect("put k");
         }
-
         let cold_cache = BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(&l2_dst))
             .expect("open l2 dst");
         assert!(

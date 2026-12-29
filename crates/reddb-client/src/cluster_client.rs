@@ -415,7 +415,6 @@ impl ClusterHttpClient {
                 format!("HTTP 421 without decodable MOVED payload: {text}"),
             ));
         }
-
         if status == 400 {
             if let Ok(body) = serde_json::from_str::<SerdeValue>(&text) {
                 let msg = body["error"].as_str().unwrap_or_default();
@@ -561,7 +560,6 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let dead_addr = format!("http://127.0.0.1:{dead_port}");
-
         let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let live_port = live_listener.local_addr().unwrap().port();
         let live_addr = format!("http://127.0.0.1:{live_port}");
@@ -666,19 +664,16 @@ mod tests {
             .with_failover_retry_budget(Duration::from_millis(1_500));
         assert_eq!(client.refresh_topology().unwrap(), 1);
         assert_eq!(client.target_owner_for("kv", b"k1").unwrap(), dead_addr);
-
         let ok = client
             .query_for_key("kv", b"k1", "INSERT INTO kv VALUES (1)", Some("quorum"))
             .expect("failover retry should succeed");
         assert_eq!(ok["ok"], SerdeValue::Bool(true));
         assert!(topo_polls.load(Ordering::SeqCst) >= 2);
-
         let err = client
             .query_for_key("kv", b"k1", "SYNTAX_BROKEN", None)
             .expect_err("syntax error must fail immediately");
         assert_eq!(err.code, ErrorCode::QueryError);
         assert_eq!(bad_queries.load(Ordering::SeqCst), 1);
-
         client
             .query_for_key("kv", b"k1", "LOST_REPLY", None)
             .unwrap_err();

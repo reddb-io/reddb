@@ -123,7 +123,6 @@ pub fn render_ai_metrics(body: &mut String) {
     );
     let _ = writeln!(body, "# TYPE reddb_ai_embedding_chunked_total counter");
     let _ = writeln!(body, "reddb_ai_embedding_chunked_total {chunked}");
-
     {
         let m = provider_requests().lock();
         if !m.is_empty() {
@@ -142,7 +141,6 @@ pub fn render_ai_metrics(body: &mut String) {
             }
         }
     }
-
     {
         let m = provider_duration().lock();
         if !m.is_empty() {
@@ -189,7 +187,6 @@ pub fn render_ai_metrics(body: &mut String) {
             }
         }
     }
-
     {
         let m = provider_retries().lock();
         if !m.is_empty() {
@@ -210,7 +207,6 @@ pub fn render_ai_metrics(body: &mut String) {
             }
         }
     }
-
     {
         let m = batch_size_hist().lock();
         if !m.is_empty() {
@@ -252,7 +248,6 @@ pub fn render_ai_metrics(body: &mut String) {
             }
         }
     }
-
     {
         let m = tokens_total().lock();
         if !m.is_empty() {

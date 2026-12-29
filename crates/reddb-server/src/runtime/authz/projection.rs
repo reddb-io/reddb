@@ -27,7 +27,6 @@ impl RedDBRuntime {
             table.source = Some(TableSource::Subquery(Box::new(authorized_inner)));
             return Ok(Some(table));
         }
-
         if frame.identity().is_some() {
             collect_clause_columns(&table, &mut columns);
         }
@@ -133,7 +132,6 @@ impl RedDBRuntime {
             return Ok(());
         };
         let account = (frame.auth_principal().cloned()).unwrap_or_else(|| caller_account(username));
-
         match self.resolved_table_projection_columns(table) {
             Ok(projected) => {
                 columns.extend(projected);

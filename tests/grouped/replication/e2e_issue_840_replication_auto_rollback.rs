@@ -121,14 +121,12 @@ fn last_audit_line(path: &std::path::Path) -> reddb::json::Value {
 fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
     let (_dir, audit, audit_path) = make_audit();
     let rollback_dir = audit_path.parent().unwrap().join("rollback");
-
     let mut node = DeposedPrimary::new(
         vec![(180, 7), (200, 7), (210, 7), (220, 7), (230, 7)],
         rollback_dir.clone(),
         audit,
     );
     assert_eq!(node.frontier(), 230);
-
     let req = RollbackRequest {
         local_frontier: node.frontier(),
         common_point: 200,
@@ -138,7 +136,6 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
     };
 
     let outcome = RollbackCoordinator::run(&req, &mut node).expect("auto-rollback succeeds");
-
     assert_eq!(outcome.recovered_to_lsn, 200);
     assert_eq!(
         node.role,
@@ -147,7 +144,6 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
             term: 8,
         }),
     );
-
     assert_eq!(
         node.timeline,
         vec![180, 200],
@@ -155,7 +151,6 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
     );
     assert_eq!(node.frontier(), 200);
     assert_eq!(outcome.tail_lsns, 30);
-
     let file = outcome.rollback_file.expect("rollback file written");
     let saved = std::fs::read_to_string(&file).expect("rollback file readable");
     assert!(saved.contains("lsn=210"));
@@ -165,7 +160,6 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
         !saved.contains("lsn=200"),
         "committed LSN must not be in the rollback file"
     );
-
     assert!(outcome.event_fired);
     assert!(
         node.audit.wait_idle(Duration::from_secs(2)),
@@ -204,7 +198,6 @@ fn rollback_refuses_to_cross_the_commit_watermark() {
 
     let err = RollbackCoordinator::run(&req, &mut node).expect_err("must refuse");
     assert!(matches!(err, RollbackError::WatermarkViolation { .. }));
-
     assert_eq!(node.timeline, vec![150, 200, 250]);
     assert!(node.role.is_none());
     assert!(

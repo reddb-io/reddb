@@ -8,7 +8,6 @@ use reddb::RedDBRuntime;
 #[test]
 fn session_clause_persists_across_restart() {
     let path = support::PersistentDbPath::new("timeseries-session");
-
     let rt = {
         let rt = path.open_runtime();
         let q = &rt;
@@ -25,10 +24,8 @@ fn session_clause_persists_across_restart() {
             .expect("events descriptor present after create");
         assert_eq!(descriptor.session_key.as_deref(), Some("user_id"));
         assert_eq!(descriptor.session_gap_ms, Some(30 * 60_000));
-
         rt
     };
-
     {
         let rt = support::checkpoint_and_reopen(&path, rt);
         let snapshot = rt.db().catalog_model_snapshot();
@@ -39,7 +36,6 @@ fn session_clause_persists_across_restart() {
             .expect("events descriptor present after restart");
         assert_eq!(descriptor.session_key.as_deref(), Some("user_id"));
         assert_eq!(descriptor.session_gap_ms, Some(30 * 60_000));
-
         let q = &rt;
         let result = q
             .execute(ExecuteQueryInput {

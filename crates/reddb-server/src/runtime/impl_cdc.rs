@@ -243,7 +243,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<u64> {
         self.note_deleted_tenants(operation, collection, &[EntityId::new(entity_id)]);
         let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
-
         if self.primary_replication().is_some() {
             let store = self.inner.db.snapshot().store();
             let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
@@ -313,7 +312,6 @@ impl RedDBRuntime {
         if self.primary_replication().is_none() {
             return Ok(lsns);
         }
-
         let store = self.inner.db.snapshot().store();
         let format_version = store.format_version();
         let term = self.current_replication_term();
@@ -395,7 +393,6 @@ impl RedDBRuntime {
         self.note_deleted_tenants(operation, collection, &[EntityId::new(entity_id)]);
         let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
         self.invalidate_result_cache_for_table(collection);
-
         if self.primary_replication().is_some() {
             let store = self.inner.db.snapshot().store();
             let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
@@ -580,7 +577,6 @@ impl RedDBRuntime {
 
         Ok(lsn)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prebuilt_record(
         &self,
@@ -696,7 +692,6 @@ impl RedDBRuntime {
             }
             return Ok(());
         }
-
         let store = self.inner.db.snapshot().store();
         let format_version = store.format_version();
         let term = self.current_replication_term();
@@ -929,7 +924,6 @@ mod hidden_rows_tests {
         assert_eq!(inserted(&runtime), 5);
         assert_eq!(as_tenant("acme", || inserted(&runtime)), 2);
         assert_eq!(as_tenant("globex", || inserted(&runtime)), 3);
-
         let sql = "UPDATE notes SET n = 20 WHERE n = 2";
         let answer = as_tenant("acme", || runtime.execute_query(sql)).expect(sql);
         assert_eq!(answer.affected_rows, 1);
@@ -953,7 +947,6 @@ mod hidden_rows_tests {
         assert_eq!(as_tenant("acme", || deleted(&runtime)), 1);
         assert_eq!(as_tenant("globex", || deleted(&runtime)), 2);
         assert_eq!(as_tenant("other", || deleted(&runtime)), 0);
-
         runtime
             .execute_query("CREATE POLICY small ON notes FOR SELECT USING (n < 2)")
             .expect("policy");

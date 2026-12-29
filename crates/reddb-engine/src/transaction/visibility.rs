@@ -23,7 +23,6 @@ pub fn is_visible(
             return false;
         }
     }
-
     if xmax != XID_NONE
         && xmax <= snapshot_xid
         && !in_progress.contains(&xmax)

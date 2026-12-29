@@ -114,7 +114,6 @@ impl RedDBRuntime {
             )
             .map_err(RedDBError::Internal)?;
         prepared.register(descriptor.clone());
-
         let mut ids = Vec::new();
         let mut admitted = true;
         manager.for_each_entity(|row| {
@@ -227,7 +226,6 @@ impl RedDBRuntime {
                     .map_err(RedDBError::Internal)?;
             }
         }
-
         self.append_runtime_index_descriptor(&descriptor)?;
         live.bind_uuid_columns(table, &self.db());
         self.snapshot_manager().index_built(table);

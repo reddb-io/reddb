@@ -666,7 +666,6 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             };
         }
         let expiry_limit = hard_limit.saturating_sub(rebuild_scanned);
-
         let mut candidates = manager.expired_metadata_ids(now_ms, expiry_limit.saturating_add(1));
         let mut truncated = candidates.len() > expiry_limit;
         candidates.truncate(expiry_limit);

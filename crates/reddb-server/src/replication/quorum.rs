@@ -148,7 +148,6 @@ impl QuorumCoordinator {
         if self.config.is_async() {
             return Ok(());
         }
-
         self.validate_preconditions()?;
 
         let timeout = self.config.timeout;
@@ -339,10 +338,8 @@ mod tests {
         );
         q.bind_replica_region("us_a", "us");
         q.bind_replica_region("eu_a", "eu");
-
         p.ack_replica("us_a", 50);
         assert!(!q.has_quorum(50));
-
         p.ack_replica("eu_a", 50);
         assert!(q.has_quorum(50));
     }

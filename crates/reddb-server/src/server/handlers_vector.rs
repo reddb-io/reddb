@@ -29,7 +29,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
     let collection = str_field(obj, "collection").unwrap_or_default();
     let field = str_field(obj, "field").unwrap_or_else(|| "embedding".to_string());
     let algorithm = str_field(obj, "algorithm").unwrap_or_else(|| "kmeans".to_string());
-
     if let Err(error) = runtime.check_collection_privilege(PolicyAction::Select, &collection) {
         return json_response(403, err(&error.to_string()));
     }
@@ -217,7 +216,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
             clustering::kmeans(&vecs, k, max_iter, 0.001)
         }
     };
-
     let mut out = Map::new();
     out.insert("ok".to_string(), JsonValue::Bool(true));
     out.insert("algorithm".to_string(), JsonValue::String(algorithm));
@@ -237,7 +235,6 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
                 .collect(),
         ),
     );
-
     let assignments: Vec<JsonValue> = vectors
         .iter()
         .zip(result.assignments.iter())

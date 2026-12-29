@@ -380,7 +380,6 @@ impl RedDBRuntime {
         let disjoint = chunks
             .windows(2)
             .all(|pair| pair[0].end_ns_exclusive <= pair[1].id.start_ns);
-
         let mut proof = (analytical.as_ref().is_some_and(|cfg| cfg.columnar)
             && !manager.has_backing()
             && chunks.len() <= max_chunks
@@ -754,7 +753,6 @@ impl RedDBRuntime {
         let db = self.db();
         let registry = db.hypertables();
         let spec = registry.get(collection);
-
         if self.vcs_is_versioned(collection)? {
             let mut points: Vec<_> = self
                 .scan_collection(collection, None, usize::MAX)?
@@ -1233,7 +1231,6 @@ pub(super) fn intern_timeseries_insert(
         encoded = canonical_timeseries_tags(tags);
         &encoded
     };
-
     if let Some(manager) = store.get_collection(TIMESERIES_SERIES_COLLECTION) {
         let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
         if let Some(cache) = store.timeseries_series_cache.read().as_ref() {
@@ -1265,10 +1262,8 @@ pub(super) fn intern_timeseries_insert(
     let manager = store
         .get_collection(TIMESERIES_SERIES_COLLECTION)
         .ok_or_else(|| RedDBError::Internal("timeseries series dictionary missing".to_string()))?;
-
     let _publication = store.vault_publication_lock.lock();
     let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
-
     let (next_id, current_count) = {
         let mut cache_guard = store.timeseries_series_cache.write();
         let needs_rebuild = cache_guard
@@ -1333,7 +1328,6 @@ pub(super) fn intern_timeseries_insert(
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
 
     maintain_timeseries_tag_index(store, collection, series_id, tags)?;
-
     let post_stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
     let mut cache_guard = store.timeseries_series_cache.write();
     if let Some(cache) = cache_guard.as_mut() {
@@ -2580,7 +2574,6 @@ pub(crate) mod hypertable_block_cache {
     const MIN_BLOCKS_FOR_SKIP: usize = 4;
     const TOPK_AUTO_DISABLE_MIN_BLOCKS: usize = 8;
     const TOPK_AUTO_DISABLE_STREAK: u32 = 2;
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct PhysicalTimeBlock {
         pub first_id: EntityId,
@@ -2680,7 +2673,6 @@ pub(crate) mod hypertable_block_cache {
             false
         }
     }
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct HypertableFenceKey {
         source_addr: usize,
@@ -2898,7 +2890,6 @@ pub(crate) mod hypertable_block_cache {
         let hi = high.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         Some(Some((lo, hi)))
     }
-
     #[inline]
     pub(crate) fn extract_exact_i64_timestamp(
         entity: &UnifiedEntity,
@@ -2966,7 +2957,6 @@ pub(crate) mod hypertable_block_cache {
                 writers: None,
             }
         }
-
         #[inline]
         pub(crate) fn observe(&mut self, entity: &UnifiedEntity) {
             if !self.valid {
@@ -3604,7 +3594,6 @@ mod hydration_tests {
             0
         );
         assert!(store.timeseries_series_cache.read().is_some());
-
         let mut batch = TimeseriesBatchInterner::default();
         let id_b = batch.intern(&store, "cpu", "usage", &tags_b).unwrap();
         assert_eq!(id_b, 1);
@@ -3612,7 +3601,6 @@ mod hydration_tests {
             intern_timeseries_series(&store, "cpu", "usage", &tags_b).unwrap(),
             1
         );
-
         remove_timeseries_series_dictionary(&store, "cpu");
         assert!(store.timeseries_series_cache.read().is_none());
         let id_after_drop = intern_timeseries_series(&store, "cpu", "usage", &tags_b).unwrap();
@@ -3792,7 +3780,6 @@ mod hydration_tests {
             seed ^= seed << 17;
             (seed % 41) as i64 - 20
         };
-
         for chunk_idx in 0..2u64 {
             let chunk_base = BASE_NS + chunk_idx * CHUNK_NS + 10 * PERIOD_NS;
             for i in 0..200u64 {
@@ -3819,7 +3806,6 @@ mod hydration_tests {
                 .map(|&(_, v)| v)
                 .sum()
         };
-
         {
             let rt = RedDBRuntime::with_options(opts.clone()).expect("open runtime");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -3848,7 +3834,6 @@ mod hydration_tests {
                     .is_some(),
                 "expected active SqlProjection after sealing all chunks"
             );
-
             let proof_bytes = rt.db().hypertables().clock_proof_bytes_in_use();
             assert!(
                 proof_bytes > 0,
@@ -3861,7 +3846,6 @@ mod hydration_tests {
             );
 
             let before = ts_clock_count_stats_snapshot();
-
             let windows = [
                 (BASE_NS + 10 * PERIOD_NS, BASE_NS + 90 * PERIOD_NS - 1),
                 (
@@ -3888,7 +3872,6 @@ mod hydration_tests {
                 after_clock.resolved_total > before.resolved_total,
                 "expected One-Bit Clock proof to resolve SQL COUNT(*) without LZ4 decode: before={before:?} after={after_clock:?}"
             );
-
             let (sum_lo, sum_hi) = (BASE_NS + 10 * PERIOD_NS, BASE_NS + 90 * PERIOD_NS - 1);
             let sum_res = rt
                 .execute_query(&format!(
@@ -3909,7 +3892,6 @@ mod hydration_tests {
                 "SUM mismatch: actual={actual_sum} expected={}",
                 oracle_sum(sum_lo, sum_hi)
             );
-
             {
                 let _disabled = ScopedTsClockCountOverride::force(false);
                 let snap_pre = ts_clock_count_stats_snapshot();
@@ -3934,7 +3916,6 @@ mod hydration_tests {
                     "rollback switch must bypass One-Bit Clock resolution"
                 );
             }
-
             let evict_before = ts_clock_count_stats_snapshot();
             let freed = rt.db().hypertables().evict_clock_proofs();
             assert_eq!(freed as u64, proof_bytes);
@@ -3948,7 +3929,6 @@ mod hydration_tests {
                     .is_some(),
                 "evicting derived clock proofs must keep SqlProjection intact"
             );
-
             let res_after_evict = rt
                 .execute_query(&format!(
                     "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {} AND ts <= {}",
@@ -3966,7 +3946,6 @@ mod hydration_tests {
 
             rt.checkpoint().expect("checkpoint sealed hypertable");
         }
-
         {
             let reopened = RedDBRuntime::with_options(opts).expect("reopen sealed hypertable");
             reopened
@@ -4084,7 +4063,6 @@ mod hydration_tests {
                     scan.decoded
                 );
             }
-
             let res_tail = rt
                 .execute_query(&format!(
                     "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {tail_lo} AND ts <= {tail_hi}"
@@ -4099,7 +4077,6 @@ mod hydration_tests {
                 res_tail.result.records[0].get("n"),
                 Some(&Value::Integer(expected_tail))
             );
-
             let res_group = rt
                 .execute_query(&format!(
                     "SELECT device_id, COUNT(*) AS cnt, AVG(val) AS avg_v FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi} GROUP BY device_id ORDER BY device_id"
@@ -4129,7 +4106,6 @@ mod hydration_tests {
                     );
                 }
             }
-
             let max_ts = BASE_NS + (CHUNKS - 1) * CHUNK_NS + (TICKS_PER_CHUNK - 1) * PERIOD_NS;
             let res_desc = rt
                 .execute_query("SELECT ts, device_id, val FROM bench_ts ORDER BY ts DESC LIMIT 10")
@@ -4160,7 +4136,6 @@ mod hydration_tests {
                 assert_eq!(rec.get("ts"), Some(&Value::Integer(BASE_NS as i64)));
             }
         };
-
         {
             let rt = RedDBRuntime::with_options(opts.clone()).expect("open phase 1");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -4182,7 +4157,6 @@ mod hydration_tests {
             let before_ckpt = ts_clock_count_stats_snapshot();
             rt.checkpoint().expect("checkpoint seals 9 non-tail chunks");
             let after_ckpt = ts_clock_count_stats_snapshot();
-
             assert_eq!(rt.columnar_chunk_count("bench_ts"), 9);
             assert!(
                 after_ckpt.proofs_built_total >= before_ckpt.proofs_built_total + 9,
@@ -4207,7 +4181,6 @@ mod hydration_tests {
                 "expected multi-device clock proofs to resolve COUNT(*) on live checkpointed runtime: before={before_q:?} after={after_q:?}"
             );
         }
-
         {
             let (rt, boot_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
                 RedDBRuntime::with_options(opts.clone()).expect("cold reopen phase 2")
@@ -4238,7 +4211,6 @@ mod hydration_tests {
                 after_warm.resolved_total > before_warm.resolved_total,
                 "cold reopen query #2 must resolve COUNT(*) via multi-device clock proof: before={before_warm:?} after={after_warm:?}"
             );
-
             let late_ts = BASE_NS + 2 * CHUNK_NS + 5 * PERIOD_NS;
             rt.execute_query(&format!(
                 "INSERT INTO bench_ts (ts, device_id, val) VALUES ({late_ts}, 'dev_00', 42.0)"
@@ -4255,7 +4227,6 @@ mod hydration_tests {
             );
             rt.checkpoint().expect("checkpoint with stale sealed chunk");
         }
-
         {
             let rt = RedDBRuntime::with_options(opts).expect("reopen phase 3");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -4681,7 +4652,6 @@ mod hydration_tests {
         assert_eq!(stats["bytes_used"].as_u64(), Some(0));
         assert_eq!(stats["shadow_checks"].as_u64(), Some(0));
         assert_eq!(stats["hits"].as_u64(), Some(0));
-
         let cd = rt
             .execute_query(&format!(
                 "SELECT COUNT(DISTINCT user_id) AS d FROM ts_ref WHERE series = 0 AND ts >= {BASE} AND ts < {}",
@@ -4715,7 +4685,6 @@ mod hydration_tests {
                 .expect("seed");
             }
         }
-
         for step in 0u64..8 {
             let pair = ((step / 2) * 2) as i64;
             let lo = BASE + step * 15_000_000_000;
@@ -4737,7 +4706,6 @@ mod hydration_tests {
         let pair_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
         assert_eq!(pair_stats["admissions"].as_u64(), Some(0));
         assert_eq!(pair_stats["hits"].as_u64(), Some(0));
-
         rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
             .expect("reset");
         for step in 0u64..8 {
@@ -4782,7 +4750,6 @@ mod hydration_tests {
         let rt = RedDBRuntime::in_memory().expect("in_memory");
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable cache");
-
         rt.execute_query("CREATE TIMESERIES ts_native")
             .expect("ts_native");
         rt.execute_query("CREATE HYPERTABLE ts_hyper TIME_COLUMN ts CHUNK_INTERVAL '1h'")
@@ -4791,7 +4758,6 @@ mod hydration_tests {
             "CREATE TABLE ts_mutable (id INT PRIMARY KEY, series INT, ts BIGINT, val BIGINT)",
         )
         .expect("ts_mutable");
-
         let mut id = 1i64;
         for m in 0u64..6 {
             for q in 0u64..4 {
@@ -4814,7 +4780,6 @@ mod hydration_tests {
                 }
             }
         }
-
         for mode in ["shadow", "opt_in"] {
             rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
                 .expect("reset");
@@ -4828,7 +4793,6 @@ mod hydration_tests {
             for step in 0u64..8 {
                 let lo = BASE + step * STEP;
                 let hi = lo + WIN;
-
                 if step == 4 {
                     let late_ts = BASE + 2 * MIN + 3_000_000_000;
                     rt.execute_query(&format!(
@@ -4845,7 +4809,6 @@ mod hydration_tests {
                     .expect("late mutable");
                     id += 1;
                 }
-
                 if step == 6 && mode == "shadow" {
                     rt.execute_query("UPDATE ts_mutable SET val = val + 50 WHERE id = 17")
                         .expect("update mutable");
@@ -4934,7 +4897,6 @@ mod hydration_tests {
                 );
             }
         }
-
         let final_lo = BASE + 7 * STEP;
         let final_hi = final_lo + WIN;
         let check_sql = format!(
@@ -4976,7 +4938,6 @@ mod hydration_tests {
             .expect("opt_in");
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2")
             .expect("slots=2");
-
         rt.execute_query("CREATE TIMESERIES ts_ttl RETENTION 1h")
             .expect("create ts_ttl");
         rt.execute_query(&format!(
@@ -4996,7 +4957,6 @@ mod hydration_tests {
             assert_eq!(out["fallback"].as_bool(), Some(true));
             assert_eq!(out["source_revision_confirmed"].as_bool(), Some(false));
         }
-
         rt.execute_query("CREATE TABLE ts_tx (series INT, ts BIGINT, val BIGINT)")
             .expect("create ts_tx");
         for s in 0..3i64 {
@@ -5020,7 +4980,6 @@ mod hydration_tests {
         assert_eq!(tx_out["served"].as_str(), Some("raw"));
         assert_eq!(tx_out["fallback"].as_bool(), Some(true));
         rt.execute_query("ROLLBACK").expect("rollback");
-
         rt.execute_query("CREATE TABLE ts_float (series INT, ts BIGINT, val DOUBLE)")
             .expect("create float");
         rt.execute_query(&format!(
@@ -5039,7 +4998,6 @@ mod hydration_tests {
             flt_res.result.records[0].get("s"),
             Some(&Value::Float(3.75))
         );
-
         rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
             .expect("reset");
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2")
@@ -5059,7 +5017,6 @@ mod hydration_tests {
         let st2 = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
         assert!(st2["active_slots"].as_u64().unwrap() <= 2);
         assert!(st2["evictions"].as_u64().unwrap() >= 1);
-
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 1")
             .expect("slots=1");
         let _ = b78_parse_json_scalar(
@@ -5082,7 +5039,6 @@ mod hydration_tests {
         let rt = RedDBRuntime::in_memory().expect("in_memory");
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable cache");
-
         for p in 4u8..=18u8 {
             let out = b78_parse_json_scalar(
                 &rt,
@@ -5106,7 +5062,6 @@ mod hydration_tests {
             );
             assert_eq!(out["estimate"].as_u64(), Some(expected.count()));
         }
-
         rt.execute_query("CREATE TABLE ts_hll (series INT, ts BIGINT, user_id BIGINT)")
             .expect("create ts_hll");
         for m in 0u64..3 {
@@ -5121,7 +5076,6 @@ mod hydration_tests {
             ))
             .expect("seed sparse hll");
         }
-
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'")
             .expect("opt_in");
         let disabled_out = b78_parse_json_scalar(
@@ -5133,7 +5087,6 @@ mod hydration_tests {
         );
         assert_eq!(disabled_out["served"].as_str(), Some("raw"));
         assert_eq!(disabled_out["fallback"].as_bool(), Some(true));
-
         rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
             .expect("reset");
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.hll_enabled = true")
@@ -5156,7 +5109,6 @@ mod hydration_tests {
         let sparse_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
         assert!(sparse_stats["hll_sparse_skips"].as_u64().unwrap() >= 1);
         assert_eq!(sparse_stats["hll_hits"].as_u64(), Some(0));
-
         rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
             .expect("reset");
         rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.hll_min_rows = 20")
@@ -5253,7 +5205,6 @@ mod hydration_tests {
                 })
                 .collect()
         };
-
         let mut chrono_rows: Vec<(i64, u32, i64)> = Vec::new();
         let mut late_rows: Vec<(i64, u32, i64)> = Vec::new();
         let mut shuffle_rows: Vec<(i64, u32, i64)> = Vec::new();
@@ -5297,7 +5248,6 @@ mod hydration_tests {
                 .expect("bulk insert hypertable");
             }
         };
-
         {
             let rt = RedDBRuntime::with_options(make_opts()).expect("open");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -5305,7 +5255,6 @@ mod hydration_tests {
             seed_ht(&rt, "ht_chrono", &chrono_rows);
             seed_ht(&rt, "ht_late", &late_rows);
             seed_ht(&rt, "ht_shuf", &shuffle_rows);
-
             let mut tie_rows = Vec::new();
             for i in 0..1_200usize {
                 let ts = if i >= 900 {
@@ -5316,7 +5265,6 @@ mod hydration_tests {
                 tie_rows.push((ts, (i % 4) as u32, i as i64));
             }
             seed_ht(&rt, "ht_ties", &tie_rows);
-
             rt.checkpoint().expect("checkpoint");
             assert!(
                 rt.db()
@@ -5326,7 +5274,6 @@ mod hydration_tests {
                     .has_backing(),
                 "ht_chrono must be backed after checkpoint"
             );
-
             let before = ht_cache::telemetry_snapshot();
             for dev in 0..16u32 {
                 let res = rt
@@ -5349,7 +5296,6 @@ mod hydration_tests {
                 after_chrono.topk_early_stops > before.topk_early_stops,
                 "chronological Top-10 must prefix early-stop"
             );
-
             for dev in 0..16u32 {
                 let res = rt
                     .execute_query(&format!(
@@ -5358,7 +5304,6 @@ mod hydration_tests {
                     .expect("late top10");
                 assert_eq!(extract_pairs(&res), run_oracle(&late_rows, dev, 10));
             }
-
             let before_shuf = ht_cache::telemetry_snapshot();
             for dev in 0..6u32 {
                 let res = rt
@@ -5373,7 +5318,6 @@ mod hydration_tests {
                 after_shuf.topk_auto_disabled > before_shuf.topk_auto_disabled,
                 "uniform shuffle must trigger Top-K auto-disable"
             );
-
             let tie_res = rt
                 .execute_query(
                     "SELECT ts, metric_val FROM ht_ties WHERE device_id = 1 ORDER BY ts DESC, metric_val ASC LIMIT 10",
@@ -5387,7 +5331,6 @@ mod hydration_tests {
             expected_ties.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             expected_ties.truncate(10);
             assert_eq!(extract_pairs(&tie_res), expected_ties);
-
             let sparse_res = rt
                 .execute_query(&format!(
                     "SELECT ts, metric_val FROM ht_chrono WHERE device_id = 3 AND ts >= {} ORDER BY ts DESC LIMIT 10",
@@ -5402,7 +5345,6 @@ mod hydration_tests {
                 .collect();
             assert!(expected_sparse.len() < 10);
             assert_eq!(extract_pairs(&sparse_res), expected_sparse);
-
             let overlay_ts = BASE_NS + 9_999_000_000;
             rt.execute_query(&format!(
                 "INSERT INTO ht_chrono (ts, device_id, metric_val) VALUES ({overlay_ts}, 7, 999999)"
@@ -5419,7 +5361,6 @@ mod hydration_tests {
 
             rt.checkpoint().expect("checkpoint before reopen");
         }
-
         let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable result cache");
@@ -5464,7 +5405,6 @@ mod hydration_tests {
             .expect("insert pair");
         }
         rt.checkpoint().expect("checkpoint");
-
         let t1 = base + 20 * 1_000_000_000;
         let t2 = base + 40 * 1_000_000_000;
         let res = rt
@@ -5522,7 +5462,6 @@ mod hydration_tests {
                 out.sort_by_key(|t| t.0);
                 out
             };
-
         let t_lo = BASE_NS + 1_000_000_000;
         let t_hi = BASE_NS + 1_800_000_000;
         let mut rows: Vec<(i64, i64, i64)> = Vec::new();
@@ -5568,7 +5507,6 @@ mod hydration_tests {
             "SELECT device_id, COUNT(*) AS n, AVG(metric_val) AS avg_v, MIN(metric_val) AS min_v, MAX(metric_val) AS max_v \
              FROM ht_agg WHERE ts >= {wide_lo} AND ts <= {wide_hi} GROUP BY device_id"
         );
-
         {
             let mut rt = RedDBRuntime::with_options(make_opts()).expect("open");
             rt.stop_background_tasks_for_test();
@@ -5594,7 +5532,6 @@ mod hydration_tests {
             ))
             .expect("delete one boundary row");
             rows.retain(|&(ts, d, v)| !(ts == t_lo && d == 0 && v == 111));
-
             rt.execute_query("CREATE HYPERTABLE ht_mixed TIME_COLUMN ts CHUNK_INTERVAL '10s'")
                 .expect("create mixed");
             rt.execute_query(&format!(
@@ -5606,7 +5543,6 @@ mod hydration_tests {
 
             let expected_narrow = compute_oracle(&rows, t_lo, t_hi);
             let expected_wide = compute_oracle(&rows, wide_lo, wide_hi);
-
             let t0 = ht_cache::telemetry_snapshot();
             let r1 = rt.execute_query(&narrow_sql).expect("agg read 1");
             let t1 = ht_cache::telemetry_snapshot();
@@ -5619,7 +5555,6 @@ mod hydration_tests {
                 t1.agg_fences_learned > t0.agg_fences_learned,
                 "first eligible windowed GROUP BY must learn block fence inline"
             );
-
             let r2 = rt.execute_query(&narrow_sql).expect("agg read 2");
             let t2 = ht_cache::telemetry_snapshot();
             assert_eq!(
@@ -5635,7 +5570,6 @@ mod hydration_tests {
                 t2.agg_blocks_skipped > t1.agg_blocks_skipped,
                 "narrow window must skip out-of-window blocks"
             );
-
             let r_wide = rt.execute_query(&wide_sql).expect("agg wide");
             let t3 = ht_cache::telemetry_snapshot();
             assert_eq!(
@@ -5647,7 +5581,6 @@ mod hydration_tests {
                 t3.agg_fence_rejected_selectivity > t2.agg_fence_rejected_selectivity,
                 "wide window > 75% blocks must be rejected by pre-committed selectivity gate"
             );
-
             let overlay_ts = t_lo + 123_456;
             rt.execute_query(&format!(
                 "INSERT INTO ht_agg (ts, device_id, metric_val) VALUES ({overlay_ts}, 5, 4242)"
@@ -5667,13 +5600,11 @@ mod hydration_tests {
                 "post-checkpoint overlay write must still admit block skipping"
             );
             rt.checkpoint().expect("checkpoint before reopen");
-
             let mixed = rt
                 .execute_query("SELECT COUNT(*) AS n FROM ht_mixed")
                 .expect("mixed count");
             assert_eq!(mixed.result.records[0].get("n"), Some(&Value::Integer(2)));
         }
-
         let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable result cache");
@@ -5756,7 +5687,6 @@ mod hydration_tests {
         let before_hits = scrape_metric(&rt, "reddb_hypertable_projection_hits_total");
         let before_total_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_total");
         let before_cand_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_candidate_total");
-
         let r1 = rt.execute_query(&narrow_agg).expect("narrow agg 1");
         assert_eq!(r1.result.records[0].get("n"), Some(&Value::Integer(127)));
         let after1_rebuilds = scrape_metric(&rt, "reddb_hypertable_projection_rebuilds_total");
@@ -5764,7 +5694,6 @@ mod hydration_tests {
             after1_rebuilds > before_rebuilds,
             "first query must increment reddb_hypertable_projection_rebuilds_total (before={before_rebuilds}, after={after1_rebuilds})"
         );
-
         let r2 = rt.execute_query(&narrow_agg).expect("narrow agg 2");
         assert_eq!(r2.result.records[0].get("n"), Some(&Value::Integer(127)));
         let after2_hits = scrape_metric(&rt, "reddb_hypertable_projection_hits_total");

@@ -286,7 +286,6 @@ mod tests {
             )))),
         ]);
         let c = CompiledFilter::compile(&f, &s).unwrap();
-
         assert!(c.evaluate(&slot(vec![
             Value::Integer(1),
             Value::Integer(2),
@@ -307,7 +306,6 @@ mod tests {
     #[test]
     fn compiled_matches_legacy_for_simple_filters() {
         let s = schema(&["a", "b"]);
-
         let f = Filter::Or(vec![
             Filter::And(vec![
                 Filter::Predicate(Predicate::eq("a", Value::Integer(1))),

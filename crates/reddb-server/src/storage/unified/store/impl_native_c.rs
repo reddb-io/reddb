@@ -183,7 +183,6 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok((0, 0, Vec::new()));
         };
-
         let existing = existing_page
             .map(|page| {
                 self.read_native_vector_artifact_store(page)

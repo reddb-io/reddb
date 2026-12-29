@@ -298,7 +298,6 @@ impl MetadataFilter {
     pub fn or(filters: Vec<MetadataFilter>) -> Self {
         MetadataFilter::Or(filters)
     }
-
     #[allow(clippy::should_implement_trait)]
     pub fn not(filter: MetadataFilter) -> Self {
         MetadataFilter::Not(Box::new(filter))

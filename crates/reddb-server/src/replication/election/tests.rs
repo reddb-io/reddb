@@ -125,7 +125,6 @@ fn file_store_round_trips_and_defaults_to_empty() {
     ));
     let path = dir.join("node.lastvote.json");
     let store = FileLastVoteStore::new(&path);
-
     assert_eq!(store.load().unwrap(), LastVote::default());
 
     store
@@ -153,7 +152,6 @@ fn restarted_voter_does_not_double_vote_in_a_term() {
         crate::utils::now_unix_nanos()
     ));
     let path = dir.join("node.lastvote.json");
-
     {
         let voter = Voter::new("v", FileLastVoteStore::new(&path));
         assert!(voter
@@ -161,7 +159,6 @@ fn restarted_voter_does_not_double_vote_in_a_term() {
             .unwrap()
             .is_granted());
     }
-
     {
         let voter = Voter::new("v", FileLastVoteStore::new(&path));
         assert_eq!(
@@ -185,14 +182,12 @@ fn quorum_threshold_is_strict_majority_of_voting_members() {
         Member::data_voting("c"),
     ];
     assert_eq!(quorum_threshold(&three), 2);
-
     let two_plus_witness = vec![
         Member::data_voting("a"),
         Member::data_voting("b"),
         Member::witness("w"),
     ];
     assert_eq!(quorum_threshold(&two_plus_witness), 2);
-
     let with_catch_up = vec![
         Member::data_voting("a"),
         Member::data_voting("b"),
@@ -370,7 +365,6 @@ fn covering_candidate_is_elected_by_majority() {
     let req = candidate_request("a", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
-
     assert_eq!(
         outcome,
         ElectionOutcome::Elected {
@@ -414,7 +408,6 @@ fn voters_below_watermark_refuse_so_lagging_candidate_loses() {
     let req = candidate_request("a", 4, 120, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
-
     assert_eq!(
         outcome,
         ElectionOutcome::ProbeFailed {
@@ -441,7 +434,6 @@ fn dry_run_probe_does_not_bump_term_when_it_fails() {
     let req = candidate_request("a", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
-
     assert_eq!(
         outcome,
         ElectionOutcome::ProbeFailed {
@@ -468,7 +460,6 @@ fn witness_vote_counts_toward_quorum() {
     let req = candidate_request("a", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
-
     assert_eq!(
         outcome,
         ElectionOutcome::Elected {
@@ -491,7 +482,6 @@ fn catching_up_replica_neither_votes_nor_enlarges_quorum() {
     let req = candidate_request("a", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
-
     assert_eq!(
         outcome,
         ElectionOutcome::Elected {
@@ -536,7 +526,6 @@ fn partition_minority_candidate_cannot_win() {
     let req = candidate_request("a", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut tx, LONG);
-
     assert_eq!(
         outcome,
         ElectionOutcome::ProbeFailed {
@@ -551,12 +540,10 @@ fn partition_minority_candidate_cannot_win() {
 fn partition_majority_candidate_wins_and_minority_cannot_take_same_term() {
     let ids = ["a", "b", "c", "d", "e"];
     let members: Vec<Member> = ids.iter().map(|id| Member::data_voting(*id)).collect();
-
     let stores: HashMap<&str, Rc<MemoryLastVoteStore>> = ids
         .iter()
         .map(|id| (*id, Rc::new(MemoryLastVoteStore::new())))
         .collect();
-
     let mut majority = ClusterTransport::new(members.clone()).with_watermark(100);
     for id in &ids {
         majority.share_store(id, Rc::clone(&stores[id]));
@@ -575,7 +562,6 @@ fn partition_majority_candidate_wins_and_minority_cannot_take_same_term() {
         "majority side elects c for term 5",
     );
     assert_eq!(majority.promoted_term, Some(5));
-
     let mut minority = ClusterTransport::new(members).with_watermark(100);
     for id in &ids {
         minority.share_store(id, Rc::clone(&stores[id]));
@@ -585,13 +571,11 @@ fn partition_majority_candidate_wins_and_minority_cannot_take_same_term() {
     minority.partition_away("e");
     let a_req = candidate_request("a", 4, 150, 100);
     let a_outcome = ElectionCoordinator::run(&a_req, &mut minority, LONG);
-
     assert!(
         !a_outcome.is_elected(),
         "minority candidate must not also win term 5, got {a_outcome:?}",
     );
     assert_eq!(minority.promoted_term, None, "no second primary for term 5");
-
     let shared_voter = Voter::new("d", RcStore(Rc::clone(&stores["d"])));
     assert_eq!(
         shared_voter

@@ -605,7 +605,6 @@ impl RedDBRuntime {
                 delivered.into_iter().map(delivered_message_json).collect(),
             )
         };
-
         if let Some(probed) = self.redwire_wait_blocking(deadline, read(&probe)).await? {
             let (delivered, _) = probed?;
             if !delivered.is_empty() {
@@ -854,7 +853,6 @@ impl RedDBRuntime {
         }
 
         let config = load_queue_config(store.as_ref(), queue);
-
         if let Some(max_size) = config.max_size {
             let near_capacity = max_size.saturating_mul(8).div_ceil(10);
             if self.event_queue_holds(store.as_ref(), queue, near_capacity)? {
@@ -2369,7 +2367,6 @@ impl RedDBRuntime {
                 let group_ref = group_owned.as_str();
                 let delivered = self
                     .group_read_with_optional_wait(queue, group_ref, consumer, *count, *wait_ms)?;
-
                 {
                     let lease_count = u32::try_from(delivered.len()).unwrap_or(u32::MAX);
                     let now_ns = std::time::SystemTime::now()
@@ -3378,7 +3375,6 @@ impl RedDBRuntime {
                 )));
             }
         }
-
         let locks = selected
             .iter()
             .map(|message| queue_message_lock_handle(self, source, message.id))
@@ -3635,7 +3631,6 @@ impl RedDBRuntime {
             self.prepare_entity_policies(queue, &[reddb_rql::ast::PolicyAction::Select])?;
         let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), queue)?;
-
         let config = load_queue_config(store.as_ref(), queue);
         if config.mode != QueueMode::Work {
             return Err(RedDBError::InvalidOperation(format!(
@@ -3643,7 +3638,6 @@ impl RedDBRuntime {
                  must be consumed through GROUP READ, not a queue-shaped CLAIM"
             )));
         }
-
         let group = self.cached_resolve_read_group(store.as_ref(), queue, None, "", &config)?;
         let count = query.claim_limit.unwrap_or(0) as usize;
         let (lifecycle, _ps, txn) = runtime_lifecycle(self, queue);
@@ -5971,7 +5965,6 @@ mod redwire_wait_async_tests {
         legacy_fields.insert("delivered_at_ns".to_string(), Value::UnsignedInteger(1));
         legacy_fields.insert("delivery_count".to_string(), Value::UnsignedInteger(1));
         let legacy_row_id = insert_meta_row(store.as_ref(), legacy_fields).unwrap();
-
         let mut dup_fields = HashMap::new();
         dup_fields.insert("kind".to_string(), Value::text("queue_pending".to_string()));
         dup_fields.insert(
@@ -5984,7 +5977,6 @@ mod redwire_wait_async_tests {
         dup_fields.insert("delivered_at_ns".to_string(), Value::UnsignedInteger(1));
         dup_fields.insert("delivery_count".to_string(), Value::UnsignedInteger(1));
         let dup_row_id = insert_meta_row(store.as_ref(), dup_fields).unwrap();
-
         let mut dead_fields = HashMap::new();
         dead_fields.insert("kind".to_string(), Value::text("queue_pending".to_string()));
         dead_fields.insert(
@@ -6078,11 +6070,9 @@ mod redwire_wait_async_tests {
 
             rt.execute_query("CREATE QUEUE q_work").unwrap();
             rt.execute_query("QUEUE PUSH q_work 'w1'").unwrap();
-
             assert_tx_fails_closed(&rt, 86_401, "QUEUE GROUP CREATE q_dur_fan third", false);
             assert_tx_fails_closed(&rt, 86_402, "QUEUE GROUP CREATE q_vol_fan third", false);
             assert_tx_fails_closed(&rt, 86_403, "QUEUE GROUP CREATE q_work third", false);
-
             assert_tx_fails_closed(
                 &rt,
                 86_404,
@@ -6119,7 +6109,6 @@ mod redwire_wait_async_tests {
                 "QUEUE READ q_vol_fan CONSUMER auto_vol COUNT 1",
                 false,
             );
-
             set_current_connection_id(86_410);
             rt.execute_query("BEGIN").expect("begin inspect");
             assert_eq!(
@@ -6143,7 +6132,6 @@ mod redwire_wait_async_tests {
 
             rt.checkpoint().expect("checkpoint");
         }
-
         let rt = open_primary();
         let store = rt.db().store();
         for (q, grp) in [
@@ -6164,7 +6152,6 @@ mod redwire_wait_async_tests {
                 .all(|(q, _)| q != "q_dur_fan" && q != "q_vol_fan"),
             "zero FANOUT pending leases may leak across aborted BEGIN/ROLLBACK/COMMIT"
         );
-
         rt.execute_query("QUEUE GROUP CREATE q_dur_fan third")
             .expect("autocommit group create");
         assert!(queue_group_exists(store.as_ref(), "q_dur_fan", "third").unwrap());

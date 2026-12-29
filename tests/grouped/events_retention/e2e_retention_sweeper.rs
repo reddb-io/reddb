@@ -21,7 +21,6 @@ fn sweeper_drains_expired_rows_in_batches_and_leaves_fresh_rows() {
         query: "CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true".into(),
     })
     .expect("create events");
-
     for i in 0..5 {
         q.execute(ExecuteQueryInput {
             query: format!("INSERT INTO events (id, msg) VALUES ({i}, 'old-{i}')"),
@@ -40,11 +39,9 @@ fn sweeper_drains_expired_rows_in_batches_and_leaves_fresh_rows() {
         query: "INSERT INTO events (id, msg) VALUES (99, 'fresh')".into(),
     })
     .expect("insert fresh row");
-
     rt.sweep_retention_tick(2);
     rt.sweep_retention_tick(2);
     rt.sweep_retention_tick(2);
-
     q.execute(ExecuteQueryInput {
         query: "ALTER COLLECTION events UNSET RETENTION".into(),
     })
@@ -97,7 +94,6 @@ fn red_retention_exposes_sweeper_state_columns() {
     })
     .expect("set retention");
     std::thread::sleep(std::time::Duration::from_millis(1_200));
-
     rt.sweep_retention_tick(1_000);
 
     let result = q
@@ -114,7 +110,6 @@ fn red_retention_exposes_sweeper_state_columns() {
         .records
         .first()
         .expect("events row in red.retention");
-
     assert!(
         row.get("last_sweep_at").is_some(),
         "last_sweep_at column missing"
@@ -146,7 +141,6 @@ fn red_retention_exposes_sweeper_state_columns() {
 fn sweeper_after_restart_continues_to_reclaim_via_wal() {
     let dir = unique_dir("retention-sweeper-restart");
     let data_path = dir.join("data.rdb");
-
     {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("open primary");
@@ -167,7 +161,6 @@ fn sweeper_after_restart_continues_to_reclaim_via_wal() {
         .expect("set retention");
         std::thread::sleep(std::time::Duration::from_millis(1_200));
         rt.sweep_retention_tick(1_000);
-
         q.execute(ExecuteQueryInput {
             query: "ALTER COLLECTION events UNSET RETENTION".into(),
         })
@@ -183,7 +176,6 @@ fn sweeper_after_restart_continues_to_reclaim_via_wal() {
             "primary should have physically swept all expired rows"
         );
     }
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen");
         let q = &rt;
@@ -214,7 +206,6 @@ fn create_materialized_view_with_retention_is_accepted() {
             .into(),
     })
     .expect("create materialized view with retention");
-
     let err = q
         .execute(ExecuteQueryInput {
             query: "CREATE VIEW v_bad WITH RETENTION 7 DAYS AS SELECT * FROM base".into(),

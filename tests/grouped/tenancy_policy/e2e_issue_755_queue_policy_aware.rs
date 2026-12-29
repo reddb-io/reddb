@@ -59,7 +59,6 @@ fn setup_queue(rt: &RedDBRuntime, queue: &str) {
 #[test]
 fn catalog_advertises_granular_queue_actions() {
     use reddb::auth::action_catalog::{is_valid_action, lookup};
-
     for action in &[
         "queue:enqueue",
         "queue:read",
@@ -188,7 +187,6 @@ fn ack_and_nack_are_independently_grantable() {
         rt.execute_query("QUEUE PUSH jobs 'a'").unwrap();
         rt.execute_query("QUEUE PUSH jobs 'b'").unwrap();
     });
-
     attach_alice_policy(
         &store,
         "queue-ack-only",
@@ -196,7 +194,6 @@ fn ack_and_nack_are_independently_grantable() {
             {"effect":"allow","actions":["queue:read","queue:ack"],"resources":["queue:jobs"]}
         ]"#,
     );
-
     let ack_err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE ACK jobs GROUP g '1'")
     }));
@@ -204,7 +201,6 @@ fn ack_and_nack_are_independently_grantable() {
         !ack_err.contains("denied by IAM policy"),
         "ack should pass the IAM gate, got {ack_err}"
     );
-
     let nack_err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE NACK jobs GROUP g '1'")
     }));
@@ -229,7 +225,6 @@ fn purge_requires_dedicated_grant() {
         rt.execute_query("QUEUE PURGE jobs")
     }));
     assert!(err.contains("action=`queue:purge`"), "got {err}");
-
     attach_alice_policy(
         &store,
         "queue-purge-jobs",
@@ -248,7 +243,6 @@ fn dlq_move_uses_dedicated_action() {
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");
     setup_queue(&rt, "jobs_dlq");
-
     attach_alice_policy(
         &store,
         "queue-no-dlq",

@@ -146,7 +146,6 @@ fn an_export_leaves_the_server_healthy() {
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-
         for number in 1..=3 {
             let export = runtime
                 .create_export(format!("copy{number}"))

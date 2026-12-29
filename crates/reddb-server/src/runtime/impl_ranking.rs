@@ -214,7 +214,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<(Vec<String>, Vec<RankedHeadEntry>)> {
         let table = &descriptor.table;
         let column = &descriptor.column;
-
         let dir = if descriptor.descending { "DESC" } else { "ASC" };
         let head_sql = format!(
             "SELECT * FROM {table} ORDER BY {column} {dir}, rid ASC LIMIT {}",
@@ -284,7 +283,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<super::score_sketch::ApproxRank>> {
         let table = &descriptor.table;
         let column = &descriptor.column;
-
         let scan_sql = format!("SELECT * FROM {table}");
         let scan = self.execute_query_inner(&scan_sql)?;
         let records = &scan.result.records;

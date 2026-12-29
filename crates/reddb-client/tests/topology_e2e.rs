@@ -188,7 +188,6 @@ impl RedDb for MockServer {
     }
 
     stub_rpc!(create_row_typed, TypedCreateRowRequest, EntityReply);
-
     stub_rpc!(bulk_create_rows, JsonBulkCreateRequest, BulkEntityReply);
     stub_rpc!(health, Empty, HealthReply);
     stub_rpc!(submit_ask_side_effects, JsonPayloadRequest, PayloadReply);
@@ -549,14 +548,11 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
 
     *topology_bytes.lock().unwrap() =
         make_topology_bytes(&primary_addr, &[replica_a_addr, replica_b_addr]);
-
     let primary_url = format!("http://{primary_addr}");
     let client = GrpcClient::connect_cluster(primary_url.clone(), Vec::new(), false)
         .await
         .expect("connect primary-only");
-
     client.refresh_topology().await.expect("refresh_topology");
-
     assert_eq!(
         primary_counters.topology.load(Ordering::Relaxed),
         1,
@@ -564,7 +560,6 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
     );
     let reps = client.replica_endpoints();
     assert_eq!(reps.len(), 2, "client must dial both advertised replicas");
-
     for _ in 0..N_READS {
         client
             .query_with_options("select 1", QueryOptions::local())
@@ -589,14 +584,12 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
     );
     assert_eq!(a + b, N_READS as u64);
     eprintln!("inter-replica spread (informational): a={a} b={b}");
-
     let pre_writes_primary = primary_counters.insert.load(Ordering::Relaxed);
     let pre_writes_a = replica_a_counters.insert.load(Ordering::Relaxed);
     let pre_writes_b = replica_b_counters.insert.load(Ordering::Relaxed);
     assert_eq!(pre_writes_primary, 0);
     assert_eq!(pre_writes_a, 0);
     assert_eq!(pre_writes_b, 0);
-
     for i in 0..10u64 {
         let v =
             reddb_client::JsonValue::object(vec![("v", reddb_client::JsonValue::number(i as f64))]);
@@ -617,7 +610,6 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
         0,
         "writes must never reach replica_b"
     );
-
     let _ = primary_shutdown.send(());
     let _ = replica_a_shutdown.send(());
     let _ = replica_b_shutdown.send(());
@@ -635,13 +627,11 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
 
     *topology_bytes.lock().unwrap() =
         make_topology_bytes(&primary_addr, &[replica_a_addr, replica_b_addr]);
-
     let primary_url = format!("http://{primary_addr}");
     let client = GrpcClient::connect_cluster(primary_url, Vec::new(), false)
         .await
         .expect("connect");
     client.refresh_topology().await.expect("refresh");
-
     #[derive(Debug)]
     struct FakeClock {
         ms: Mutex<u64>,
@@ -671,12 +661,9 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
         Duration::from_secs(30),
         Box::new(FakeClockHandle(clock.clone())),
     );
-
     assert!(scheduler.should_refresh_now());
     scheduler.mark_refreshed();
-
     *topology_bytes.lock().unwrap() = make_topology_bytes(&primary_addr, &[replica_a_addr]);
-
     clock.advance_ms(29_999);
     assert!(
         !scheduler.should_refresh_now(),
@@ -684,7 +671,6 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
     );
     let _ = replica_a_counters.query.swap(0, Ordering::Relaxed);
     let _ = replica_b_counters.query.swap(0, Ordering::Relaxed);
-
     clock.advance_ms(2);
     assert!(
         scheduler.should_refresh_now(),
@@ -692,14 +678,12 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
     );
     client.refresh_topology().await.expect("refresh");
     scheduler.mark_refreshed();
-
     let reps = client.replica_endpoints();
     assert_eq!(reps.len(), 1, "deregistered replica must drop from pool");
     assert!(
         reps[0].contains(&format!("{}", replica_a_addr)),
         "surviving replica should be replica_a, got {reps:?}"
     );
-
     for _ in 0..200 {
         client
             .query_with_options("select 1", QueryOptions::local())
@@ -711,7 +695,6 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
         post_b, 0,
         "deregistered replica_b must receive zero reads after the refresh"
     );
-
     let _ = primary_shutdown.send(());
     let _ = replica_a_shutdown.send(());
     let _ = replica_b_shutdown.send(());
@@ -728,7 +711,6 @@ async fn topology_e2e_force_primary_preserves_pre_prd_baseline() {
         spawn_mock(Role::Replica, topology_bytes.clone()).await;
     *topology_bytes.lock().unwrap() =
         make_topology_bytes(&primary_addr, &[replica_a_addr, replica_b_addr]);
-
     let primary_url = format!("http://{primary_addr}");
     let client = GrpcClient::connect_cluster(primary_url, Vec::new(), true)
         .await

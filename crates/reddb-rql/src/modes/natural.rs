@@ -92,17 +92,11 @@ impl NaturalParser {
                 message: "Empty query".to_string(),
             });
         }
-
         let intent = Self::detect_intent(&tokens);
-
         let entities = Self::extract_entities(&text);
-
         let (primary, secondary) = Self::determine_entity_types(&entities, &text);
-
         let filters = Self::extract_filters(&text);
-
         let relationship = Self::detect_relationship(&text, &primary, &secondary);
-
         let limit = Self::extract_limit(&text);
 
         Ok(NaturalQuery {
@@ -125,7 +119,6 @@ impl NaturalParser {
         } else {
             trimmed
         };
-
         unquoted
             .to_lowercase()
             .chars()
@@ -171,7 +164,6 @@ impl NaturalParser {
     fn extract_entities(text: &str) -> Vec<ExtractedEntity> {
         let mut entities = Vec::new();
         let mut alias_counter = 0;
-
         let entity_patterns: Vec<(EntityType, &[&str], Option<&str>)> = vec![
             (
                 EntityType::Host,
@@ -264,7 +256,6 @@ impl NaturalParser {
                 }
             }
         }
-
         for word in text.split_whitespace() {
             if Self::is_ip_address(word) {
                 let already_has_host = entities
@@ -280,7 +271,6 @@ impl NaturalParser {
                 }
             }
         }
-
         for word in text.split_whitespace() {
             if word.starts_with("cve-") || word.starts_with("cve:") {
                 let cve = word
@@ -369,7 +359,6 @@ impl NaturalParser {
 
     fn extract_filters(text: &str) -> Vec<PropertyFilter> {
         let mut filters = Vec::new();
-
         if text.contains("port") {
             for word in text.split_whitespace() {
                 if let Ok(port) = word.parse::<u16>() {
@@ -383,7 +372,6 @@ impl NaturalParser {
                 }
             }
         }
-
         let services = [
             "ssh", "http", "https", "ftp", "smtp", "mysql", "postgres", "redis", "mongodb", "rdp",
             "vnc",
@@ -397,7 +385,6 @@ impl NaturalParser {
                 });
             }
         }
-
         if text.contains("critical") {
             filters.push(PropertyFilter {
                 property: "severity".to_string(),
@@ -417,7 +404,6 @@ impl NaturalParser {
                 value: "4.0".to_string(),
             });
         }
-
         if text.contains("weak") && (text.contains("password") || text.contains("credential")) {
             filters.push(PropertyFilter {
                 property: "strength".to_string(),
@@ -425,7 +411,6 @@ impl NaturalParser {
                 value: "weak".to_string(),
             });
         }
-
         if text.contains("open") || text.contains("exposed") || text.contains("public") {
             filters.push(PropertyFilter {
                 property: "status".to_string(),
@@ -463,7 +448,6 @@ impl NaturalParser {
         if text.contains("exposes") || text.contains("exposing") {
             return Some(RelationshipType::Exposes);
         }
-
         match (primary, secondary) {
             (Some(EntityType::Host), Some(EntityType::Service)) => {
                 Some(RelationshipType::HasService)
@@ -507,7 +491,6 @@ impl NaturalQuery {
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         let mut filters = Vec::new();
-
         for entity in &self.entities {
             let node_type = match entity.entity_type {
                 EntityType::Host => Some("host".to_string()),
@@ -536,7 +519,6 @@ impl NaturalQuery {
                 properties,
             });
         }
-
         if let Some(ref relationship) = self.relationship {
             if nodes.len() >= 2 {
                 let edge_label = Some(
@@ -567,7 +549,6 @@ impl NaturalQuery {
                 });
             }
         }
-
         let current_alias = nodes
             .first()
             .map(|n| n.alias.clone())
@@ -582,7 +563,6 @@ impl NaturalQuery {
                 value: Value::text(filter.value.clone()),
             });
         }
-
         let projections = match self.intent {
             QueryIntent::Count => vec![Projection::Field(
                 FieldRef::NodeId {
@@ -594,7 +574,6 @@ impl NaturalQuery {
                 alias: current_alias.clone(),
             })],
         };
-
         if nodes.is_empty() {
             if let Some(ref entity_type) = self.primary_entity {
                 let node_label = match entity_type {
@@ -613,7 +592,6 @@ impl NaturalQuery {
                 });
             }
         }
-
         let combined_filter = if filters.is_empty() {
             None
         } else {

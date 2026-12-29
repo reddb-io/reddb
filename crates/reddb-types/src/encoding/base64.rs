@@ -50,7 +50,6 @@ impl Base64 {
             out.push_str(std::str::from_utf8(&block[..len]).expect("base64 alphabet is ASCII"));
         }
     }
-
     #[inline]
     fn encode_into(self, mut input: &[u8], mut out: &mut [u8]) -> usize {
         let table = match self {

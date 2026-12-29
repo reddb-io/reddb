@@ -380,7 +380,6 @@ fn check_insert_uniqueness(
     if rules.is_empty() {
         return Ok(());
     }
-
     let incoming_keys: Vec<HashMap<Vec<String>, usize>> = rules
         .iter()
         .map(|rule| {

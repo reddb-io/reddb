@@ -893,7 +893,6 @@ impl Value {
             Value::Text(arc)
         }
     }
-
     #[inline]
     pub fn text_str(s: &str) -> Self {
         if s.len() <= SHORT_TEXT_INTERN_MAX_LEN {
@@ -902,7 +901,6 @@ impl Value {
             Value::Text(std::sync::Arc::from(s))
         }
     }
-
     #[inline]
     pub fn money(asset_code: impl Into<String>, minor_units: i64, scale: u8) -> Self {
         Value::Money(Box::new(MoneyValue {
@@ -911,7 +909,6 @@ impl Value {
             scale,
         }))
     }
-
     #[inline]
     pub fn key_ref(collection: impl Into<String>, key: impl Into<String>) -> Self {
         Value::KeyRef(Box::new((collection.into(), key.into())))
@@ -1533,9 +1530,7 @@ impl Row {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
-
         write_varint(&mut buf, self.values.len() as u64);
-
         for value in &self.values {
             let value_bytes = value.to_bytes();
             buf.extend_from_slice(&value_bytes);
@@ -1668,7 +1663,6 @@ mod tests {
     #[test]
     fn short_text_collisions_share_storage_until_eviction() {
         use std::sync::Arc;
-
         let keys = ["tag81", "tag146", "tag252", "tag533", "tag829"];
         let shared = keys[..4]
             .iter()
@@ -2031,13 +2025,11 @@ mod tests {
         assert_eq!(DataType::Email.fixed_size(), None);
         assert_eq!(DataType::Url.fixed_size(), None);
         assert_eq!(DataType::Array.fixed_size(), None);
-
         assert!(DataType::Email.is_indexable());
         assert!(DataType::Date.is_indexable());
         assert!(DataType::Decimal.is_indexable());
         assert!(!DataType::Color.is_indexable());
         assert!(!DataType::Array.is_indexable());
-
         assert!(DataType::Date.is_orderable());
         assert!(DataType::Time.is_orderable());
         assert!(DataType::Decimal.is_orderable());
@@ -2259,7 +2251,6 @@ mod tests {
         assert_eq!(DataType::Currency.fixed_size(), Some(3));
         assert_eq!(DataType::ColorAlpha.fixed_size(), Some(4));
         assert_eq!(DataType::BigInt.fixed_size(), Some(8));
-
         assert!(DataType::TimestampMs.is_indexable());
         assert!(DataType::Ipv4.is_indexable());
         assert!(DataType::Ipv6.is_indexable());
@@ -2269,7 +2260,6 @@ mod tests {
         assert!(DataType::BigInt.is_indexable());
         assert!(!DataType::Subnet.is_indexable());
         assert!(!DataType::ColorAlpha.is_indexable());
-
         assert!(DataType::TimestampMs.is_orderable());
         assert!(DataType::Port.is_orderable());
         assert!(DataType::Latitude.is_orderable());

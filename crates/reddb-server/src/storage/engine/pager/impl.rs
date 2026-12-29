@@ -169,7 +169,6 @@ impl Pager {
                 "Database does not exist".into(),
             ));
         }
-
         if exists {
             if let Some(sidecar) = reddb_file::layout::retired::first_present_phase1_sidecar(&path)
             {
@@ -182,7 +181,6 @@ impl Pager {
                 "Cannot create read-only database".into(),
             ));
         }
-
         let file = OpenOptions::new()
             .read(true)
             .write(!config.read_only)
@@ -220,7 +218,6 @@ impl Pager {
         let file = NativePagerFile::new(file);
         #[cfg(test)]
         let faults = file.3.clone();
-
         if exists {
             if let Some(sidecar) =
                 reddb_file::layout::retired::first_present_phase3_dwb_sidecar(&path)
@@ -364,7 +361,6 @@ impl Pager {
         };
         let header = crate::storage::encryption::EncryptionHeader::new(&key);
         let encryptor = crate::storage::encryption::PageEncryptor::new(key);
-
         if self.page_count().unwrap_or(0) > 0 {
             let header_bytes = header.to_bytes();
             self.commit_superblock(|image| {
@@ -448,7 +444,6 @@ impl Pager {
             .map(|s| s.is_some())
             .unwrap_or(false)
     }
-
     #[allow(dead_code)]
     pub(crate) fn install_ownership_recorder(
         &self,
@@ -818,7 +813,6 @@ mod tests {
         writer.write_page(id, versioned(id, 7)).expect("write");
         writer.sync().expect("publish");
         drop(writer);
-
         let pager = Arc::new(
             Pager::open(
                 &path,
@@ -903,7 +897,6 @@ mod tests {
                 })
             })
             .collect();
-
         let epoch = pager.lock_ownership_mutations();
         for round in 1..=40u64 {
             for (at, &id) in ids.iter().enumerate() {
@@ -1178,7 +1171,6 @@ mod tests {
         let path = temp_db_path("future-version");
         let pager = Pager::open_default(&path).expect("open_default() should succeed");
         drop(pager);
-
         let selection = reddb_file::select_paged_superblock(&read_zone(&path))
             .expect("operation should succeed");
         let mut slot = vec![0u8; SUPERBLOCK_SLOT_SIZE];
@@ -1249,7 +1241,6 @@ mod tests {
             "an update must target the stale copy"
         );
         assert!(after.generation > before.generation);
-
         let start = before.copy_index * SUPERBLOCK_SLOT_SIZE;
         assert_eq!(
             reddb_file::paged_superblock_slot_generation(
@@ -1288,12 +1279,10 @@ mod tests {
         pager.sync().unwrap();
         let trunk = pager.header().unwrap().freelist_head;
         assert_ne!(trunk, 0);
-
         let published = pager.physical_header().unwrap();
         let mut staged = published;
         staged.sequence += 1;
         pager.update_physical_header(staged).unwrap();
-
         fail_trunk_write(&pager);
         let error = pager
             .allocate_page(PageType::BTreeLeaf)
@@ -1603,13 +1592,11 @@ mod tests {
         let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             &path,
         ));
-
         {
             let pager = Pager::open_default(&path).expect("reopen should succeed");
             pager.configure_read_stream(reddb_file::read_stream::ReadStreamConfig::new(
                 16, 4, PAGE_SIZE,
             ));
-
             for &id in &page_ids[..6] {
                 pager.prefetch_hint(id);
             }
@@ -1620,10 +1607,8 @@ mod tests {
                 snap_mid.current_distance
             );
             assert!(snap_mid.pages_prefetched >= 6);
-
             pager.set_readahead_ceiling(4);
             assert_eq!(pager.read_stream_snapshot().current_distance, 4);
-
             let batched = pager
                 .read_pages_coalesced(&page_ids)
                 .expect("read_pages_coalesced() should succeed");
@@ -1639,7 +1624,6 @@ mod tests {
                 snap_end.pages_coalesced > 0,
                 "contiguous pages must be coalesced into fewer syscalls"
             );
-
             pager.record_read_stream_hit();
             assert!(pager.read_stream_snapshot().current_distance <= 2);
         }
@@ -1704,7 +1688,6 @@ mod tests {
         let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             &path,
         ));
-
         {
             let cfg = reddb_file::read_stream::ReadStreamConfig::new(24, 8, PAGE_SIZE);
             let pager = Pager::open_with_read_stream(
@@ -1716,12 +1699,10 @@ mod tests {
                 cfg,
             )
             .expect("reopen with explicit read_stream config");
-
             let initial = pager.read_stream_snapshot();
             assert_eq!(initial.max_readahead_distance, 24);
             assert_eq!(initial.effective_combine_pages, 8);
             assert_eq!(initial.current_distance, 1);
-
             for &id in &page_ids[..6] {
                 pager.prefetch_hint(id);
             }
@@ -1737,7 +1718,6 @@ mod tests {
                 ramped.io_uring_submissions > 0 || ramped.fadvise_hits > 0,
                 "expected nonzero io_uring submissions or fadvise hits"
             );
-
             let _ = pager.read_page(page_ids[0]).expect("cold read");
             let before_hit_dist = pager.read_stream_snapshot().current_distance;
             let _ = pager.read_page(page_ids[0]).expect("warm cache hit");
@@ -1751,7 +1731,6 @@ mod tests {
                 "lookahead distance must decay on cache hit ({before_hit_dist} -> {})",
                 after_hit.current_distance
             );
-
             let pages = pager
                 .read_pages_coalesced(&page_ids[..4])
                 .expect("coalesced read");
@@ -1840,7 +1819,6 @@ mod tests {
             after_bulk.bulk_write_pages_total > before_bulk.bulk_write_pages_total,
             "bulk_insert_sorted (>= 64 items) must route writes through BulkWrite ring"
         );
-
         {
             let pager = Arc::new(
                 Pager::open(
@@ -1878,7 +1856,6 @@ mod tests {
                 after_scan.recycled_pages_total > before_scan.recycled_pages_total,
                 "multi-leaf sequential scan must recycle its own BulkRead ring slots"
             );
-
             for &id in &hot_ids {
                 let (_, still_hot) = pager.core.read_page_observed(id).expect("re-read hot");
                 assert!(
@@ -1886,7 +1863,6 @@ mod tests {
                     "hot OLTP page {id} was evicted by sequential scan despite BulkRead ring"
                 );
             }
-
             let before_seek = scan_ring_stats_snapshot();
             let mut seek_cur = tree.cursor_seek(&50u64.to_be_bytes()).expect("cursor_seek");
             let mut seek_seen = 0usize;
@@ -1911,7 +1887,6 @@ mod tests {
 
         let path = temp_db_path("m15-borrowed-page-hits");
         cleanup(&path);
-
         let inline_key = 150u64.to_be_bytes().to_vec();
         let inline_val = vec![0x4Au8; 256];
         let overflow_key = 250u64.to_be_bytes().to_vec();
@@ -1949,7 +1924,6 @@ mod tests {
             sealed_proof = proof;
             pager.sync().expect("sync");
         }
-
         {
             let pager = Arc::new(
                 Pager::open(
@@ -1963,7 +1937,6 @@ mod tests {
             );
             let tree = BTree::with_verified_root(Arc::clone(&pager), root_id, sealed_proof)
                 .expect("open verified");
-
             assert_eq!(
                 tree.get(&inline_key).expect("cold inline"),
                 Some(inline_val.clone())
@@ -1973,7 +1946,6 @@ mod tests {
                 Some(overflow_val.clone())
             );
             assert_eq!(tree.get(&missing_key).expect("cold missing"), None);
-
             let before = borrowed_page_stats_snapshot();
             assert_eq!(
                 tree.get(&inline_key).expect("warm inline"),
@@ -1998,7 +1970,6 @@ mod tests {
                 "expected >= 64 KiB of Page::clone avoided"
             );
         }
-
         {
             let mut staged = Page::new(PageType::Overflow, extra_page_id);
             staged.content_mut()[0] = 0x7E;

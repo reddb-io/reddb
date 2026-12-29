@@ -981,7 +981,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             missed_update.affected_rows, 0,
             "v2 equality candidates remained authoritative for DML"
         );
-
         for query in [LITERAL_QUERY, L2_QUERY] {
             let result = runtime.execute_query(query).expect("cache legacy miss");
             assert!(result.result.records.is_empty(), "{query}");
@@ -998,7 +997,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             before_cached_read.0 + 1,
             "legacy miss must be cached before the lifecycle gate closes"
         );
-
         runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
         runtime.promote_volatile_result_cache_entry();
         runtime.promote_volatile_result_cache_entry();
@@ -1023,7 +1021,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             cache.1.retain(|key| key != &l2_key);
             cache.4.remove(&l2_key);
         }
-
         runtime
             .index_store_ref()
             .mark_collection_non_queryable("database_engine_rollouts");

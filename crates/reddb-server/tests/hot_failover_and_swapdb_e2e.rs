@@ -70,7 +70,6 @@ async fn idle_replica_restores_health_without_waiting_for_a_new_write() {
     .expect("primary");
     let (port, task) = spawn_grpc(primary);
     wait_for_port(port).await;
-
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", proxy.local_addr().unwrap());
     let cut = Arc::new(tokio::sync::Notify::new());
@@ -259,7 +258,6 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
             .expect("insert before failover");
     }
     assert_logged_in_current_timeline(&node_a, 1).await;
-
     wait_until_count(
         &node_b,
         "SELECT id FROM failover_items",
@@ -282,14 +280,12 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
         node_b.execute_query("CHECKPOINT 'on the replica'").is_err(),
         "a replica must not write its own checkpoints"
     );
-
     let promoted = node_b
         .promote_to_primary_in_process("node-b", 2, b_applied)
         .expect("hot promote B");
     assert_eq!(promoted.term, 2);
     assert_eq!(promoted.timeline, reddb_file::TimelineId(2));
     assert!(!node_b.is_replica());
-
     let demoted = node_a
         .demote_to_replica_in_process(format!("http://127.0.0.1:{port_b}"), 2)
         .expect("hot demote A");
@@ -311,7 +307,6 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
             .is_err(),
         "a demoted ex-primary must not write its own checkpoints"
     );
-
     for i in 11..=20 {
         node_b
             .execute_query(&format!(
@@ -320,7 +315,6 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
             .expect("insert on promoted primary B");
     }
     assert_logged_in_current_timeline(&node_b, 2).await;
-
     wait_until_count(
         &node_a,
         "SELECT id FROM failover_items",
@@ -333,7 +327,6 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
         .expect("query phase=after on demoted A");
     assert_eq!(after_rows.result.records.len(), 10);
     assert_eq!(node_a.current_replication_term(), 2);
-
     let applied = node_a.current_durable_logical_lsn();
     let again = node_a
         .promote_to_primary_in_process("node-a", 3, applied)
@@ -345,7 +338,6 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     task_a.abort();
     task_b.abort();
     drop((node_a, node_b));
-
     let node_a = tokio::task::spawn_blocking(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -658,7 +650,6 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
         Duration::from_secs(10),
     )
     .await;
-
     replica
         .demote_to_replica_in_process("http://127.0.0.1:1".into(), 1)
         .expect("park replica briefly");
@@ -674,11 +665,9 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     let head = repl.current_logical_lsn();
     repl.prune_retained_wal_through(head)
         .expect("prune primary wal past lagging slot");
-
     replica
         .demote_to_replica_in_process(format!("http://127.0.0.1:{primary_port}"), 1)
         .expect("reconnect replica to primary");
-
     wait_until_count(
         &replica,
         "SELECT id FROM swap_items",
@@ -686,7 +675,6 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
         Duration::from_secs(20),
     )
     .await;
-
     for i in 21..=25 {
         primary
             .execute_query(&format!(
@@ -733,7 +721,6 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
     })
     .await
     .expect("join replica boot");
-
     for q in [
         "PUT CONFIG preferencias moeda = 'BRL'",
         "PUT CONFIG preferencias idioma = 'pt-BR'",

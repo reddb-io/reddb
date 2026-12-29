@@ -24,9 +24,7 @@ fn overhead_is_28_no_magic_no_version() {
 fn field_order_nonce_then_ciphertext_tag() {
     let plaintext = b"exactly the bytes we expect back";
     let frame = encrypt_page(&key(), 42, plaintext).unwrap();
-
     assert_eq!(frame.len(), NONCE_SIZE + plaintext.len() + TAG_SIZE);
-
     let recovered = decrypt_page(&key(), 42, &frame).unwrap();
     assert_eq!(recovered, plaintext);
 }
@@ -35,10 +33,8 @@ fn field_order_nonce_then_ciphertext_tag() {
 fn aad_is_u32_le_page_id() {
     let plaintext = b"page-bound";
     let frame = encrypt_page(&key(), 1, plaintext).unwrap();
-
     assert!(decrypt_page(&key(), 2, &frame).is_err());
     assert!(decrypt_page(&key(), 1, &frame).is_ok());
-
     let f_low = encrypt_page(&key(), 0x0000_0001, plaintext).unwrap();
     assert!(decrypt_page(&key(), 0x0100_0000, &f_low).is_err());
 }

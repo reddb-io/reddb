@@ -129,7 +129,6 @@ impl<'a> Parser<'a> {
                 .parse_is_predicate(lhs)
                 .map(|expression| crate::sql_lowering::expr_to_filter(&expression));
         }
-
         let negated = if self.check(&Token::Not) {
             match self.peek_next()? {
                 Token::In | Token::Like | Token::Between => true,
@@ -178,7 +177,6 @@ impl<'a> Parser<'a> {
                     ));
                 }
             }
-
             return Ok(negate_if(
                 negated,
                 crate::sql_lowering::expr_to_filter(&Expr::Between {
@@ -190,7 +188,6 @@ impl<'a> Parser<'a> {
                 }),
             ));
         }
-
         if self.consume(&Token::In)? {
             if lhs_field.is_some() {
                 self.expect(Token::LParen)?;
@@ -252,7 +249,6 @@ impl<'a> Parser<'a> {
             let predicate = self.parse_like_predicate("ILIKE", lhs, negated)?;
             return Ok(crate::sql_lowering::expr_to_filter(&predicate));
         }
-
         if self.consume(&Token::Like)? {
             if matches!(self.peek(), Token::Integer(_) | Token::Float(_)) {
                 return Err(ParseError::expected(
@@ -264,7 +260,6 @@ impl<'a> Parser<'a> {
             let predicate = self.parse_like_predicate("LIKE", lhs, negated)?;
             return Ok(crate::sql_lowering::expr_to_filter(&predicate));
         }
-
         if self.consume(&Token::Starts)? {
             let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
@@ -276,7 +271,6 @@ impl<'a> Parser<'a> {
             let prefix = self.parse_string()?;
             return Ok(Filter::StartsWith { field, prefix });
         }
-
         if self.consume(&Token::Ends)? {
             let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
@@ -288,7 +282,6 @@ impl<'a> Parser<'a> {
             let suffix = self.parse_string()?;
             return Ok(Filter::EndsWith { field, suffix });
         }
-
         if self.consume(&Token::Contains)? {
             let Some(field) = lhs_field.cloned() else {
                 return Err(ParseError::new(
@@ -299,7 +292,6 @@ impl<'a> Parser<'a> {
             let substring = self.parse_string()?;
             return Ok(Filter::Contains { field, substring });
         }
-
         let compared = matches!(
             self.peek(),
             Token::Eq | Token::Ne | Token::Lt | Token::Le | Token::Gt | Token::Ge
@@ -328,7 +320,6 @@ impl<'a> Parser<'a> {
                 },
             });
         }
-
         let op = self.parse_compare_op()?;
         if let Some(field) = lhs_field {
             if self.rhs_looks_like_bare_field_ref()? {
@@ -1065,7 +1056,6 @@ mod tests {
             panic!("expected NOT LIKE filter");
         };
         assert!(matches!(*inner, Filter::Like { .. }));
-
         for input in [
             "LOWER(name) LIKE 'a%'",
             "name LIKE $1",

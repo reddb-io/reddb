@@ -81,7 +81,6 @@ fn red_queues_exposes_queue_shaped_columns() {
     );
 
     let result = exec(&rt, "SELECT * FROM red.queues");
-
     let expected: std::collections::HashSet<&str> = [
         "name",
         "mode",
@@ -100,14 +99,11 @@ fn red_queues_exposes_queue_shaped_columns() {
         actual, expected,
         "red.queues column set must match the slice 8 contract"
     );
-
     let jobs = find_row(&result, &jobs_name).expect("jobs row should be present");
     assert_eq!(text(jobs, "mode"), "WORK");
     assert!(matches!(jobs.get("dlq_target"), Some(Value::Null)));
-
     let broadcasts = find_row(&result, &broadcasts_name).expect("broadcasts row");
     assert_eq!(text(broadcasts, "mode"), "FANOUT");
-
     let tasks = find_row(&result, &tasks_name).expect("tasks row");
     assert_eq!(text(tasks, "dlq_target"), failed_tasks_name);
 }
@@ -123,7 +119,6 @@ fn show_queues_desugar_repointed_and_hides_internal_dlq() {
         &rt,
         &format!("CREATE QUEUE {tasks_name} WITH DLQ {failed_tasks_name} MAX_ATTEMPTS 2"),
     );
-
     let visible = exec(&rt, "SHOW QUEUES");
     assert!(
         find_row(&visible, &tasks_name).is_some(),
@@ -135,7 +130,6 @@ fn show_queues_desugar_repointed_and_hides_internal_dlq() {
         "DLQ-target queue must be hidden by default: {:?}",
         rows(&visible)
     );
-
     let with_internal = exec(&rt, "SHOW QUEUES INCLUDING INTERNAL");
     assert!(
         find_row(&with_internal, &tasks_name).is_some(),
@@ -161,7 +155,6 @@ fn total_pending_and_oldest_age_reflect_live_meta_state() {
         &rt,
         &format!("QUEUE GROUP CREATE {jobs_name} {workers_name}"),
     );
-
     let initial = exec(
         &rt,
         &format!("SELECT * FROM red.queues WHERE name = '{jobs_name}'"),
@@ -169,7 +162,6 @@ fn total_pending_and_oldest_age_reflect_live_meta_state() {
     let row = find_row(&initial, &jobs_name).expect("jobs row");
     assert_eq!(uint(row, "total_pending"), 0);
     assert!(matches!(row.get("oldest_pending_age"), Some(Value::Null)));
-
     exec(&rt, &format!("QUEUE PUSH {jobs_name} 'first-job'"));
     let read = exec(
         &rt,
@@ -211,7 +203,6 @@ fn show_queues_response_uses_red_queues_column_set() {
     let result = exec(&rt, "SHOW QUEUES");
     let cols: std::collections::HashSet<&str> =
         result.result.columns.iter().map(String::as_str).collect();
-
     assert!(cols.contains("mode"), "must include `mode`");
     assert!(cols.contains("depth"), "must include `depth`");
     assert!(cols.contains("dlq_target"), "must include `dlq_target`");
@@ -223,7 +214,6 @@ fn show_queues_response_uses_red_queues_column_set() {
         !cols.contains("vector_dimension"),
         "`vector_dimension` is a red.collections column and must not leak"
     );
-
     let jobs = find_row(&result, &jobs_name).expect("jobs row in SHOW QUEUES");
     assert_eq!(text(jobs, "mode"), "WORK");
     let _ = message_id_of;

@@ -573,7 +573,6 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
     layout: Option<&RecordLayout>,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::write_quoted_string;
-
     out.write_str("{\"edges\":{")?;
     if !record.edges.is_empty() {
         let mut keys: Vec<(&String, &MatchedEdge)> = record.edges.iter().collect();
@@ -588,7 +587,6 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
         }
     }
     out.write_str("}")?;
-
     let mut meta_fields: Vec<(&str, &Value)> = Vec::new();
     if let Some(layout) = layout {
         if !layout.metadata.is_empty() {

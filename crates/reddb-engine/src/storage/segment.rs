@@ -477,7 +477,6 @@ pub struct GrowingSegment {
     state: SegmentState,
     created_at: u64,
     last_write_at: u64,
-
     entities: HashMap<EntityId, UnifiedEntity>,
     hash_scan_ids: Vec<EntityId>,
     flat_entities: Vec<UnifiedEntity>,
@@ -490,7 +489,6 @@ pub struct GrowingSegment {
     layout: u64,
     deleted: HashMap<EntityId, usize>,
     metadata: MetadataStorage,
-
     unique_key_lookup: parking_lot::RwLock<Vec<SegmentUniqueKey>>,
     unique_key_lookup_bytes: AtomicU64,
     key_lookup: Option<SegmentKeyLookup>,
@@ -503,11 +501,9 @@ pub struct GrowingSegment {
     graph_read_index_bytes: AtomicU64,
     cross_ref_forward: HashMap<EntityId, Vec<(EntityId, RefType)>>,
     cross_ref_reverse: HashMap<EntityId, Vec<(EntityId, RefType)>>,
-
     col_zones: HashMap<String, ColZone>,
     zone_payload_bytes: usize,
     sealed_col_zones: HashMap<String, MultiColZone>,
-
     sequence: AtomicU64,
     row_count: RowCount,
     count_owner: Option<std::sync::Arc<parking_lot::Mutex<SealedRowCount>>>,
@@ -520,7 +516,6 @@ pub struct GrowingSegment {
     memory_bytes: AtomicU64,
     dead_entity_bytes: u64,
     dead_resident_count: usize,
-
     max_observed_xid: u64,
     published_flat_len: AtomicUsize,
 }
@@ -674,12 +669,10 @@ impl GrowingSegment {
         }
         true
     }
-
     #[inline]
     pub fn flat_headers(&self) -> &[FlatRowHeader] {
         &self.flat_headers
     }
-
     #[inline]
     pub fn for_each_fast_filtered<H, F>(&self, mut header_match: H, mut f: F) -> bool
     where
@@ -745,7 +738,6 @@ impl GrowingSegment {
             }
         })
     }
-
     #[inline]
     pub fn for_each_fast<F>(&self, mut f: F) -> bool
     where
@@ -859,24 +851,20 @@ impl GrowingSegment {
     pub(super) fn count_walks_in(&mut self, rows_walked: &std::sync::Arc<AtomicU64>) {
         self.rows_walked = std::sync::Arc::clone(rows_walked);
     }
-
     #[inline]
     fn note_walk(&self, rows: usize) {
         if rows != 0 {
             self.rows_walked.fetch_add(rows as u64, Ordering::Relaxed);
         }
     }
-
     #[inline]
     fn note_full_walk(&self) {
         self.note_walk(self.flat_entities.len() + self.entities.len());
     }
-
     #[inline]
     pub fn max_observed_xid(&self) -> u64 {
         self.max_observed_xid
     }
-
     #[inline]
     fn observe_entity_xid(&mut self, entity: &UnifiedEntity) {
         self.max_observed_xid = self.max_observed_xid.max(entity.xmin).max(entity.xmax);
@@ -976,7 +964,6 @@ impl GrowingSegment {
             + self.checkpoint_latest_mutations.capacity()
                 * (std::mem::size_of::<(EntityId, u64)>() + 16)
     }
-
     #[inline]
     fn flat_index(&self, id: EntityId) -> Option<usize> {
         if !self.use_flat {
@@ -1245,7 +1232,6 @@ impl GrowingSegment {
         self.checkpoint_latest_mutations.clear();
         self.checkpoint_mutations.clear();
     }
-
     #[inline]
     pub fn get_ref(&self, id: EntityId) -> Option<&UnifiedEntity> {
         <Self as UnifiedSegment>::get(self, id)
@@ -1573,7 +1559,6 @@ impl GrowingSegment {
         let has_deleted = !self.deleted.is_empty();
         let fresh_segment =
             self.flat_entities.is_empty() && self.entities.is_empty() && !has_deleted;
-
         let primary_schema = match &entities[0].data {
             EntityData::Row(row) if row.named.is_none() => row.schema.clone(),
             _ => None,
@@ -1656,7 +1641,6 @@ impl GrowingSegment {
             self.record_kind_batch(kind, run, &entities[..indexed]);
             indexed += run.len();
         }
-
         let can_adopt_flat = fresh_segment && {
             let mut prev = entities[0].id.raw();
             let mut gaps = 0usize;
@@ -1855,7 +1839,6 @@ impl GrowingSegment {
         if self.sequence.load(Ordering::Relaxed) < next_seq {
             self.sequence.store(next_seq, Ordering::Relaxed);
         }
-
         if !columnar_zones.is_empty() {
             let schema = columnar_schema.as_ref();
             for (ci, maybe_zone) in columnar_zones.into_iter().enumerate() {
@@ -1914,7 +1897,6 @@ impl GrowingSegment {
 
     pub fn adopt_entity(&mut self, entity: UnifiedEntity, metadata: Option<Metadata>) {
         let id = entity.id;
-
         let next = entity.sequence_id.saturating_add(1);
         if self.sequence.load(Ordering::Relaxed) < next {
             self.sequence.store(next, Ordering::Relaxed);
@@ -2183,7 +2165,6 @@ impl GrowingSegment {
             Ordering::Relaxed,
         );
         self.record_kind_one(entity.kind.storage_type(), entity.id);
-
         for cross_ref in entity.cross_refs() {
             self.cross_ref_forward
                 .entry(cross_ref.source)
@@ -2575,7 +2556,6 @@ impl GrowingSegment {
                 set.remove(&entity.id);
             }
         }
-
         self.cross_ref_forward.remove(&entity.id);
     }
 
@@ -2737,7 +2717,6 @@ impl GrowingSegment {
         if entities.is_empty() {
             return Ok(Vec::new());
         }
-
         let mut indexed = 0;
         for run in
             entities.chunk_by(|left, right| left.kind.storage_type() == right.kind.storage_type())
@@ -2773,7 +2752,6 @@ impl GrowingSegment {
         };
 
         let mut ids = Vec::with_capacity(n);
-
         if self.flat_entities.is_empty() && self.entities.is_empty() {
             self.base_entity_id = entities.first().map(|e| e.id.raw()).unwrap_or(0);
             self.flat_main_len = 0;
@@ -2781,11 +2759,9 @@ impl GrowingSegment {
             self.flat_tail_run_idx = None;
             self.use_flat = true;
         }
-
         let mut columnar_zones: Vec<Option<ColZone>> = Vec::new();
         let mut columnar_schema: Option<std::sync::Arc<Vec<String>>> = None;
         let mut named_zones: HashMap<String, ColZone> = HashMap::new();
-
         let mut batch_bytes: usize = 0;
 
         if self.use_flat {
@@ -2981,7 +2957,6 @@ impl GrowingSegment {
             }
             self.entities.extend(pairs);
         }
-
         if !columnar_zones.is_empty() {
             let schema = columnar_schema.as_ref();
             for (ci, maybe_zone) in columnar_zones.into_iter().enumerate() {
@@ -3030,7 +3005,6 @@ impl GrowingSegment {
 
         self.add_memory(batch_bytes);
         self.last_write_at = now;
-
         if self.use_flat {
             self.published_flat_len
                 .store(self.flat_entities.len(), Ordering::Release);
@@ -3369,7 +3343,6 @@ impl UnifiedSegment for GrowingSegment {
         if !was_deleted && self.entities.contains_key(&id) {
             return Err(SegmentError::AlreadyExists(id));
         }
-
         if let Some(idx) = self.flat_index(id) {
             if !was_deleted {
                 return Err(SegmentError::AlreadyExists(id));
@@ -3397,12 +3370,9 @@ impl UnifiedSegment for GrowingSegment {
             self.invalidate_unique_key_lookup();
             self.mark_checkpoint_entity_dirty(id);
         }
-
         entity.sequence_id = self.next_sequence();
-
         let size = Self::estimate_entity_size(&entity);
         self.add_memory(size);
-
         let append_primary = self.use_flat
             && self.flat_runs.is_empty()
             && entity.id.raw() == self.base_entity_id + self.flat_entities.len() as u64
@@ -3429,11 +3399,8 @@ impl UnifiedSegment for GrowingSegment {
                 None
             };
         let append_flat = append_primary || append_tail_run.is_some();
-
         self.index_entity(&entity, !append_flat);
-
         self.update_col_zones_from_entity(&entity);
-
         if append_flat {
             self.reserve_flat_entities(1);
             self.flat_headers.push(FlatRowHeader::from_entity(&entity));
@@ -3449,7 +3416,6 @@ impl UnifiedSegment for GrowingSegment {
             self.entities.insert(id, entity);
         }
         self.publish_count();
-
         self.last_write_at = current_unix_secs();
 
         Ok(id)
@@ -3484,7 +3450,6 @@ impl UnifiedSegment for GrowingSegment {
         if !self.state.is_writable() {
             return Err(SegmentError::NotWritable);
         }
-
         if let Some(idx) = self.flat_index(id) {
             self.tombstone_flat_entity(idx, id);
             return Ok(true);
@@ -3521,7 +3486,6 @@ impl UnifiedSegment for GrowingSegment {
         }
 
         self.state = SegmentState::Sealing;
-
         self.rebuild_sealed_col_zones();
 
         self.state = SegmentState::Sealed;
@@ -3537,11 +3501,9 @@ impl UnifiedSegment for GrowingSegment {
         if live_entities >= config.max_entities {
             return true;
         }
-
         if self.memory_bytes.load(Ordering::Relaxed) as usize >= config.max_bytes {
             return true;
         }
-
         if self.age_secs() >= config.max_age_secs {
             return true;
         }
@@ -4115,7 +4077,6 @@ mod tests {
             })
             .is_none());
         assert_eq!(misses, 0);
-
         let mut collision = SegmentKeyLookup::default();
         collision.insert(&keyed_row(1, "wanted", 1, 0));
         assert!(segment
@@ -4400,7 +4361,6 @@ mod tests {
         );
         let bytes_before = segment.unique_key_lookup_bytes.load(Ordering::Relaxed);
         assert!(bytes_before > 0);
-
         let mut retired = primary_key_row(1, Value::Integer(10));
         retired.xmax = 42;
         segment.update_hot(retired, &[]).expect("mvcc xmax update");
@@ -4582,12 +4542,9 @@ mod tests {
 
         let entity = UnifiedEntity::vector(EntityId::new(1), "embeddings", vec![0.1, 0.2, 0.3]);
         segment.insert(entity).unwrap();
-
         assert!(segment.state().is_writable());
-
         segment.seal().unwrap();
         assert_eq!(segment.state(), SegmentState::Sealed);
-
         let entity2 = UnifiedEntity::vector(EntityId::new(2), "embeddings", vec![0.4, 0.5, 0.6]);
         assert!(segment.insert(entity2).is_err());
     }
@@ -4732,7 +4689,6 @@ mod tests {
         hm.insert(keyed_row(100, "v3", 4, 0)).unwrap();
         assert_eq!(hm.entity_count(), 1);
         assert!(hm.get(EntityId::new(100)).is_some());
-
         let mut flat = GrowingSegment::new(2, "events");
         flat.bulk_insert(vec![
             keyed_row(50, "a", 1, 0),
@@ -4784,7 +4740,6 @@ mod tests {
             .collect();
         seg.bulk_insert(rows).unwrap();
         assert_eq!(seg.flat_headers().len(), 64);
-
         for id in (2..=64u64).step_by(2) {
             assert!(seg.set_xmax_in_place_no_clone(EntityId::new(id), 100, None, false));
         }
@@ -4798,7 +4753,6 @@ mod tests {
         );
         let expected: Vec<u64> = (1..=50u64).step_by(2).collect();
         assert_eq!(live_ids, expected);
-
         seg.delete_batch(&[EntityId::new(1), EntityId::new(2)])
             .unwrap();
         seg.compact_dead_tombstones(false);

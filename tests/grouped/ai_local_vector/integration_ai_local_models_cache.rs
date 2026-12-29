@@ -98,7 +98,6 @@ fn pull_installs_artifact_from_fixture_and_writes_manifest() {
     let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
-
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"missing\""), "{body}");
@@ -119,12 +118,10 @@ fn pull_installs_artifact_from_fixture_and_writes_manifest() {
     );
     assert!(body.contains("\"sha256\""), "{body}");
     assert!(body.contains("\"installed_at_unix_ms\""), "{body}");
-
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"installed\""), "{body}");
     assert!(body.contains("\"footprint_bytes\""), "{body}");
-
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"installed\""), "{body}");
@@ -143,7 +140,6 @@ fn pull_without_fixture_returns_actionable_error() {
     let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
-
     let (status, body) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", "{}");
     assert_eq!(status, 400, "{body}");
     let lower = body.to_ascii_lowercase();
@@ -159,7 +155,6 @@ fn pull_with_missing_fixture_dir_returns_400() {
     let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
-
     let bogus = support::temp_data_dir("ai-bogus").join("does_not_exist");
     let body_json =
         serde_json::json!({"fixture_dir": bogus.to_str().expect("UTF-8 fixture path")}).to_string();
@@ -169,7 +164,6 @@ fn pull_with_missing_fixture_dir_returns_400() {
         body.contains("does not exist") || body.contains("not a directory"),
         "{body}"
     );
-
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"missing\""), "{body}");
@@ -210,17 +204,14 @@ fn cache_drop_removes_artifacts_but_keeps_registration() {
     assert!(body.contains("\"removed\":true"), "{body}");
     assert!(body.contains("\"status\":\"registered\""), "{body}");
     assert!(!model_dir.exists(), "model dir must be gone: {model_dir:?}");
-
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"name\":\"minilm-l6-v2\""), "{body}");
     assert!(body.contains("\"status\":\"registered\""), "{body}");
     assert!(!body.contains("\"installed_at_unix_ms\""), "{body}");
-
     let (status, body) = send(&addr, "GET", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"missing\""), "{body}");
-
     let (status, body) = send(&addr, "DELETE", "/ai/models/minilm-l6-v2/cache", "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"removed\":false"), "{body}");
@@ -239,7 +230,6 @@ fn corrupt_manifest_makes_cache_unhealthy() {
             .to_string();
     let (status, _) = send(&addr, "POST", "/ai/models/minilm-l6-v2/pull", &body_json);
     assert_eq!(status, 200);
-
     let manifest = cache_dir.join("minilm-l6-v2").join("manifest.json");
     fs::write(&manifest, b"not json at all").unwrap();
 
@@ -298,7 +288,6 @@ fn pull_is_idempotent_and_overwrites_existing_install() {
         config.contains("different"),
         "second pull must replace files: {config}"
     );
-
     assert!(!cache_dir
         .join("minilm-l6-v2")
         .join("tokenizer.json")

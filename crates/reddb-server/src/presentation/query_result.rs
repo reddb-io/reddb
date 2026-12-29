@@ -79,7 +79,6 @@ fn proto_reply_view(
     let statement = value.statement;
     let engine = value.engine;
     let affected_rows = value.affected_rows;
-
     let ask = if statement == "ask" {
         ask_json(&value.result.records)
             .or_else(|| value.result.records.is_empty().then(empty_ask_json))
@@ -103,7 +102,6 @@ fn proto_reply_view(
             affected_rows,
         };
     }
-
     if value.result.pre_serialized_json.is_some() {
         let count = value.result.stats.rows_scanned;
         let (columns, pre_serialized_json) = match value {
@@ -152,7 +150,6 @@ fn flat_result_json_string(
     } else {
         "filtered"
     };
-
     let mut buf = String::with_capacity(128 + records.len() * 200);
 
     buf.push_str("{\"columns\":[");

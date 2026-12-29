@@ -30,7 +30,6 @@ impl SplitBlockBloom {
             mask: num_blocks - 1,
         }
     }
-
     #[inline]
     pub fn insert(&mut self, key: u32) {
         let block_idx = (key as usize) & self.mask;
@@ -40,7 +39,6 @@ impl SplitBlockBloom {
             block.words[i] |= 1u32 << bit;
         }
     }
-
     #[inline]
     pub fn insert_bytes(&mut self, key: &[u8]) {
         let h = stable_hash64(key);
@@ -52,7 +50,6 @@ impl SplitBlockBloom {
             block.words[i] |= 1u32 << bit;
         }
     }
-
     #[inline]
     pub fn probe(&self, key: u32) -> bool {
         let block_idx = (key as usize) & self.mask;
@@ -65,7 +62,6 @@ impl SplitBlockBloom {
         }
         true
     }
-
     #[inline]
     pub fn probe_bytes(&self, key: &[u8]) -> bool {
         let h = stable_hash64(key);

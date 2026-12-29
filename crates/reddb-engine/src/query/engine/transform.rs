@@ -471,7 +471,6 @@ impl TransformPushFilter {
         let op_vars = op.vars();
         let mut applicable = Vec::new();
         let mut remaining = Vec::new();
-
         let filters: Vec<_> = self.pending_filters.drain(..).collect();
         for filter in filters {
             if self.filter_uses_only(&filter, &op_vars) {
@@ -899,7 +898,6 @@ mod tests {
 
         let mut copy = TransformCopy::new();
         let result = transform_op(&mut copy, op.clone());
-
         assert!(matches!(result, Op::BGP(_)));
     }
 
@@ -956,7 +954,6 @@ mod tests {
             Pattern::Uri("age".to_string()),
             Pattern::Var(Var::new("age")),
         ));
-
         let filter = FilterExpr::Gt(
             ExprTerm::Var(Var::new("age")),
             ExprTerm::Const(Value::Integer(18)),
@@ -969,7 +966,6 @@ mod tests {
 
         let mut transform = TransformPushFilter::new();
         let result = transform_op(&mut transform, op);
-
         let stats = OpStats::collect(&result);
         assert_eq!(stats.filter_count, 1);
     }

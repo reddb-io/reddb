@@ -502,7 +502,6 @@ pub fn repair_plaintext_secrets(
         .into());
     }
     drop(runtime);
-
     let finished = stage.0.join("finished");
     crate::storage::compact::compact_server_copy(&copy, &source, &finished)?;
     let written = open(&finished.join(name), true)?.count_stored_rows()?;

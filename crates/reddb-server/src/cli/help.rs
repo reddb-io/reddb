@@ -54,7 +54,6 @@ pub fn format_domain_help(domain: &str, resources: &[(String, String, Vec<Route>
         }
     }
     out.push('\n');
-
     out.push_str(&format!(
         "Run 'red {} <resource> help' for more information\n",
         domain
@@ -114,7 +113,6 @@ pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[F
         domain, resource, route.verb, route.summary
     ));
     out.push('\n');
-
     out.push_str(&format!(
         "Usage: red {} {} {} <target>",
         domain, resource, route.verb
@@ -131,7 +129,6 @@ pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[F
     }
     out.push('\n');
     out.push('\n');
-
     if !flags.is_empty() {
         out.push_str("Flags:\n");
         for flag in flags {
@@ -140,7 +137,6 @@ pub fn format_route_help(domain: &str, resource: &str, route: &Route, flags: &[F
         }
         out.push('\n');
     }
-
     out.push_str("Global flags:\n");
     for flag in &global_flag_list() {
         out.push_str(&format_flag(flag));
@@ -163,7 +159,6 @@ fn format_flag(flag: &Flag) -> String {
     };
 
     let label = format!("{}--{}{}", short_part, flag.long, arg_part);
-
     let padding = if label.len() < LABEL_WIDTH {
         LABEL_WIDTH - label.len()
     } else {
@@ -331,7 +326,6 @@ mod tests {
             .with_short('t')
             .with_arg("TYPE");
         let formatted = format_flag(&flag);
-
         assert!(formatted.contains("-t, --type TYPE"));
         assert!(formatted.contains("Record type"));
     }
@@ -353,7 +347,6 @@ mod tests {
             .with_arg("FORMAT")
             .with_default("text");
         let formatted = format_flag(&flag);
-
         assert!(formatted.contains("-f, --format FORMAT"));
         assert!(formatted.contains("Output format"));
         assert!(formatted.contains("(default: text)"));
@@ -363,7 +356,6 @@ mod tests {
     fn test_format_flag_long_only_no_arg() {
         let flag = Flag::new("no-color", "Disable colors");
         let formatted = format_flag(&flag);
-
         assert!(formatted.contains("    --no-color"));
         assert!(formatted.contains("Disable colors"));
     }

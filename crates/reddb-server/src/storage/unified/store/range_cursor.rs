@@ -157,7 +157,6 @@ mod tests {
             RangeCursor::decode_binary(&truncated[..truncated.len() - 1]),
             None
         );
-
         let store = UnifiedStore::new();
         let legacy = cursor(77);
         store

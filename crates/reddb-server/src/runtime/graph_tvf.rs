@@ -318,7 +318,6 @@ impl RedDBRuntime {
                 "analytics output '{output_name}' is not enabled on graph '{graph_name}'; declare it with WITH ANALYTICS (...)"
             )));
         };
-
         let parent_query = TableQuery::new(graph_name);
         if self
             .authorize_relational_table_select(parent_query, frame)?
@@ -431,7 +430,6 @@ impl RedDBRuntime {
                     "table function 'shortest_path' requires named argument 'dst'".to_string(),
                 )
             })?;
-
             let mut result = UnifiedResult::with_columns(vec![
                 "hop".into(),
                 "node_id".into(),
@@ -560,7 +558,6 @@ impl RedDBRuntime {
         let mut edge_properties: crate::storage::query::unified::EdgeProperties = HashMap::new();
         let mut allowed_nodes: HashSet<String> = HashSet::new();
         let mut endpoint_aliases: HashMap<String, Option<String>> = HashMap::new();
-
         let mut node_rls: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
         let mut edge_rls: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
@@ -572,7 +569,6 @@ impl RedDBRuntime {
             projection.and_then(|p| normalize_token_filter_list(p.node_labels.clone()));
         let node_types = projection.and_then(|p| normalize_token_filter_list(p.node_types.clone()));
         let edge_labels = projection.and_then(|p| normalize_edge_filters(p.edge_labels.clone()));
-
         let readable =
             |denied: &Option<super::authz::denied_columns::DeniedColumns>,
              mut properties: HashMap<String, reddb_types::Value>| {
@@ -583,7 +579,6 @@ impl RedDBRuntime {
                 }
                 properties
             };
-
         for collection in &collections {
             let Some(manager) = store.get_collection(collection) else {
                 continue;
@@ -643,7 +638,6 @@ impl RedDBRuntime {
                 },
             )?;
         }
-
         for collection in &collections {
             let Some(manager) = store.get_collection(collection) else {
                 continue;
@@ -721,7 +715,6 @@ impl RedDBRuntime {
                 },
             )?;
         }
-
         let _ = (PolicyAction::Select, PolicyTargetKind::Nodes);
 
         Ok((graph, node_properties, edge_properties))

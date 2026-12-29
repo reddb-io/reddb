@@ -86,7 +86,6 @@ pub fn resolve_ui_bundle(
     let cache_root = ui_bundle_cache_root(reddb_cache_root);
     let version_dir = ui_bundle_version_dir(&cache_root, version);
     let manifest_path = ui_bundle_manifest_path(&version_dir);
-
     if manifest_path.exists() {
         if let Ok(bytes) = fs::read(&manifest_path) {
             if let Ok(manifest) = decode_ui_bundle_manifest_json(&bytes) {
@@ -96,7 +95,6 @@ pub fn resolve_ui_bundle(
             }
         }
     }
-
     let url = release_asset_url(version);
     let tgz_bytes = fetcher.fetch_bytes(&url).map_err(|err| {
         io::Error::new(
@@ -108,7 +106,6 @@ pub fn resolve_ui_bundle(
             ),
         )
     })?;
-
     let actual_sha256 = sha256_hex(&tgz_bytes);
     if actual_sha256 != expected_sha256 {
         return Err(io::Error::new(
@@ -119,7 +116,6 @@ pub fn resolve_ui_bundle(
             ),
         ));
     }
-
     let unique = format!(
         "{:x}",
         SystemTime::now()
@@ -129,13 +125,10 @@ pub fn resolve_ui_bundle(
     );
 
     let staging_dir = ui_bundle_staging_dir(&cache_root, version, &unique);
-
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(&staging_dir);
     }
-
     extract_tgz(&tgz_bytes, &staging_dir)?;
-
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -148,7 +141,6 @@ pub fn resolve_ui_bundle(
     };
     let manifest_bytes = encode_ui_bundle_manifest_json(&manifest)?;
     write_ui_bundle_manifest(&staging_dir, &manifest_bytes)?;
-
     fs::create_dir_all(&cache_root)?;
     promote_ui_bundle_staging(&cache_root, version, &unique, &staging_dir, &version_dir)?;
 
@@ -157,7 +149,6 @@ pub fn resolve_ui_bundle(
 
 fn extract_tgz(tgz_bytes: &[u8], dest: &Path) -> io::Result<()> {
     fs::create_dir_all(dest)?;
-
     let strip_prefix = detect_common_root(tgz_bytes)?;
 
     let cursor = std::io::Cursor::new(tgz_bytes);
@@ -167,17 +158,14 @@ fn extract_tgz(tgz_bytes: &[u8], dest: &Path) -> io::Result<()> {
     for entry in archive.entries()? {
         let mut entry = entry?;
         let raw_path = entry.path()?.into_owned();
-
         let rel: PathBuf = if strip_prefix {
             raw_path.components().skip(1).collect()
         } else {
             raw_path.components().collect()
         };
-
         if rel.as_os_str().is_empty() {
             continue;
         }
-
         if rel
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -230,7 +218,6 @@ fn detect_common_root(tgz_bytes: &[u8]) -> io::Result<bool> {
         };
 
         let component_count = path.components().count();
-
         if component_count == 1 && !is_dir {
             return Ok(false);
         }
@@ -322,7 +309,6 @@ mod tests {
         let cache_root = ui_bundle_cache_root(reddb_cache_root);
         let version_dir = ui_bundle_version_dir(&cache_root, version);
         let manifest_path = ui_bundle_manifest_path(&version_dir);
-
         if manifest_path.exists() {
             if let Ok(bytes) = fs::read(&manifest_path) {
                 if let Ok(manifest) = decode_ui_bundle_manifest_json(&bytes) {
@@ -332,7 +318,6 @@ mod tests {
                 }
             }
         }
-
         let url = release_asset_url(version);
         let tgz_bytes = fetcher.fetch_bytes(&url)?;
 
@@ -350,7 +335,6 @@ mod tests {
             let _ = fs::remove_dir_all(&staging_dir);
         }
         extract_tgz(&tgz_bytes, &staging_dir)?;
-
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -423,10 +407,8 @@ mod tests {
         let tgz = make_tgz(&[("index.html", b"<html></html>")]);
         let sha256 = sha256_hex(&tgz);
         let fetcher = FakeFetcher::new(tgz);
-
         resolve_with_pin(dir.path(), &fetcher, "2.0.0", &sha256).unwrap();
         assert_eq!(fetcher.calls(), 1);
-
         resolve_with_pin(dir.path(), &fetcher, "2.0.0", &sha256).unwrap();
         assert_eq!(fetcher.calls(), 1, "cache hit must not call the fetcher");
     }
@@ -463,7 +445,6 @@ mod tests {
         let fetcher = FakeFetcher::new(tgz);
 
         let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "3.0.0", &sha256).expect("resolve");
-
         assert!(
             bundle_dir.join("index.html").exists(),
             "index.html should be at bundle root after stripping"

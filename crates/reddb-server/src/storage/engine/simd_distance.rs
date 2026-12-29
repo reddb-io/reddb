@@ -33,7 +33,6 @@ impl SimdLevel {
             SimdLevel::Scalar
         }
     }
-
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -87,7 +86,6 @@ unsafe fn l2_squared_sse(a: &[f32], b: &[f32]) -> f32 {
 
     let len = a.len();
     let mut sum = _mm_setzero_ps();
-
     let chunks = len / 4;
     for i in 0..chunks {
         let idx = i * 4;
@@ -97,9 +95,7 @@ unsafe fn l2_squared_sse(a: &[f32], b: &[f32]) -> f32 {
         let sq = _mm_mul_ps(diff, diff);
         sum = _mm_add_ps(sum, sq);
     }
-
     let mut result = horizontal_sum_sse(sum);
-
     for i in (chunks * 4)..len {
         let d = a[i] - b[i];
         result += d * d;
@@ -113,7 +109,6 @@ unsafe fn l2_squared_sse(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 unsafe fn horizontal_sum_sse(v: std::arch::x86_64::__m128) -> f32 {
     use std::arch::x86_64::*;
-
     let shuf = _mm_shuffle_ps::<0b11_11_01_01>(v, v);
     let sums = _mm_add_ps(v, shuf);
     let shuf2 = _mm_movehl_ps(sums, sums);
@@ -128,7 +123,6 @@ unsafe fn l2_squared_avx(a: &[f32], b: &[f32]) -> f32 {
 
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
-
     let chunks = len / 8;
     for i in 0..chunks {
         let idx = i * 8;
@@ -138,9 +132,7 @@ unsafe fn l2_squared_avx(a: &[f32], b: &[f32]) -> f32 {
         let sq = _mm256_mul_ps(diff, diff);
         sum = _mm256_add_ps(sum, sq);
     }
-
     let mut result = horizontal_sum_avx(sum);
-
     for i in (chunks * 8)..len {
         let d = a[i] - b[i];
         result += d * d;
@@ -154,11 +146,9 @@ unsafe fn l2_squared_avx(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 unsafe fn horizontal_sum_avx(v: std::arch::x86_64::__m256) -> f32 {
     use std::arch::x86_64::*;
-
     let high = _mm256_extractf128_ps(v, 1);
     let low = _mm256_castps256_ps128(v);
     let sum128 = _mm_add_ps(high, low);
-
     horizontal_sum_sse(sum128)
 }
 
@@ -169,7 +159,6 @@ unsafe fn l2_squared_avx_fma(a: &[f32], b: &[f32]) -> f32 {
 
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
-
     let chunks = len / 8;
     for i in 0..chunks {
         let idx = i * 8;
@@ -178,9 +167,7 @@ unsafe fn l2_squared_avx_fma(a: &[f32], b: &[f32]) -> f32 {
         let diff = _mm256_sub_ps(va, vb);
         sum = _mm256_fmadd_ps(diff, diff, sum);
     }
-
     let mut result = horizontal_sum_avx(sum);
-
     for i in (chunks * 8)..len {
         let d = a[i] - b[i];
         result += d * d;
@@ -245,7 +232,6 @@ unsafe fn dot_product_sse(a: &[f32], b: &[f32]) -> f32 {
 
     let len = a.len();
     let mut sum = _mm_setzero_ps();
-
     let chunks = len / 4;
     for i in 0..chunks {
         let idx = i * 4;
@@ -254,9 +240,7 @@ unsafe fn dot_product_sse(a: &[f32], b: &[f32]) -> f32 {
         let prod = _mm_mul_ps(va, vb);
         sum = _mm_add_ps(sum, prod);
     }
-
     let mut result = horizontal_sum_sse(sum);
-
     for i in (chunks * 4)..len {
         result += a[i] * b[i];
     }
@@ -271,7 +255,6 @@ unsafe fn dot_product_avx(a: &[f32], b: &[f32]) -> f32 {
 
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
-
     let chunks = len / 8;
     for i in 0..chunks {
         let idx = i * 8;
@@ -280,9 +263,7 @@ unsafe fn dot_product_avx(a: &[f32], b: &[f32]) -> f32 {
         let prod = _mm256_mul_ps(va, vb);
         sum = _mm256_add_ps(sum, prod);
     }
-
     let mut result = horizontal_sum_avx(sum);
-
     for i in (chunks * 8)..len {
         result += a[i] * b[i];
     }
@@ -297,7 +278,6 @@ unsafe fn dot_product_avx_fma(a: &[f32], b: &[f32]) -> f32 {
 
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
-
     let chunks = len / 8;
     for i in 0..chunks {
         let idx = i * 8;
@@ -305,9 +285,7 @@ unsafe fn dot_product_avx_fma(a: &[f32], b: &[f32]) -> f32 {
         let vb = _mm256_loadu_ps(b.as_ptr().add(idx));
         sum = _mm256_fmadd_ps(va, vb, sum);
     }
-
     let mut result = horizontal_sum_avx(sum);
-
     for i in (chunks * 8)..len {
         result += a[i] * b[i];
     }
@@ -375,7 +353,6 @@ impl<'a> PreparedQuery<'a> {
             norm,
         }
     }
-
     #[inline]
     pub(crate) fn distance(&self, target: &[f32]) -> f32 {
         match self.metric {
@@ -392,7 +369,6 @@ impl<'a> PreparedQuery<'a> {
             }
         }
     }
-
     #[inline]
     pub(crate) fn score_tile4(&self, targets: [&[f32]; 4]) -> [f32; 4] {
         for target in targets {
@@ -559,7 +535,6 @@ fn dot_and_squared_norm(a: &[f32], b: &[f32]) -> (f32, f32) {
 #[target_feature(enable = "avx,fma")]
 unsafe fn dot_and_squared_norm_avx_fma(a: &[f32], b: &[f32]) -> (f32, f32) {
     use std::arch::x86_64::*;
-
     let (a_blocks, a_tail) = a.as_chunks::<8>();
     let (b_blocks, b_tail) = b.as_chunks::<8>();
     let mut ab = _mm256_setzero_ps();
@@ -929,7 +904,6 @@ pub fn batch_distances(
 ) -> Vec<(usize, f32)> {
     let query = PreparedQuery::new(query, metric);
     let mut results = query.score_candidates(targets.iter().map(Vec::as_slice).enumerate());
-
     if top_k < results.len() {
         results.select_nth_unstable_by(top_k, |a, b| {
             a.1.partial_cmp(&b.1)

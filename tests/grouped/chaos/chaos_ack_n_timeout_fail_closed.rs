@@ -25,10 +25,8 @@ fn ack_n_times_out_when_no_replica_acks() {
 #[test]
 fn late_ack_does_not_retroactively_unblock_prior_waiter() {
     let w = Arc::new(CommitWaiter::new());
-
     let w1 = Arc::clone(&w);
     let r1 = std::thread::spawn(move || w1.await_acks(50, 1, Duration::from_millis(20)));
-
     let outcome1 = r1.join().expect("waiter thread");
     w.record_replica_ack("late-replica", 50);
     assert!(
@@ -41,7 +39,6 @@ fn late_ack_does_not_retroactively_unblock_prior_waiter() {
         ),
         "first waiter must have timed out before the late ack arrived; got {outcome1:?}"
     );
-
     let outcome2 = w.await_acks(50, 1, Duration::from_millis(20));
     assert_eq!(outcome2, AwaitOutcome::Reached(1));
 

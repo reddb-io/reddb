@@ -84,7 +84,6 @@ fn a_point_read_does_not_wait_for_a_save() {
     ] {
         runtime.execute_query(sql).expect("change rows");
     }
-
     let found = Arc::new(Mutex::new(None));
     let hook = {
         let found = Arc::clone(&found);

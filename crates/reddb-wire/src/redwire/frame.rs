@@ -61,7 +61,6 @@ pub enum MessageKind {
     Prepare = 0x0D,
     PreparedOk = 0x0E,
     ExecutePrepared = 0x0F,
-
     Hello = 0x10,
     HelloAck = 0x11,
     AuthRequest = 0x12,
@@ -74,25 +73,20 @@ pub enum MessageKind {
     Get = 0x19,
     Delete = 0x1A,
     DeleteOk = 0x1B,
-
     Cancel = 0x20,
     Compress = 0x21,
     SetSession = 0x22,
     Notice = 0x23,
-
     RowDescription = 0x24,
     StreamEnd = 0x25,
-
     VectorSearch = 0x26,
     GraphTraverse = 0x27,
     QueryWithParams = 0x28,
-
     OpenStream = 0x29,
     OpenAck = 0x2A,
     StreamChunk = 0x2B,
     StreamError = 0x2C,
     StreamCancel = 0x2D,
-
     QueueWaitOpen = 0x2E,
     QueueEventPush = 0x2F,
     QueueWaitTimeout = 0x30,
@@ -143,7 +137,6 @@ impl MessageKind {
             | Self::QueueAck
             | Self::QueuePush
             | Self::MovedRedirect => MessageClass::DataPlane,
-
             Self::BulkStreamStart
             | Self::BulkStreamRows
             | Self::BulkStreamCommit
@@ -159,7 +152,6 @@ impl MessageKind {
             | Self::QueueEventPush
             | Self::QueueWaitTimeout
             | Self::QueueSubscribe => MessageClass::Streamed,
-
             Self::Hello
             | Self::HelloAck
             | Self::AuthRequest
@@ -169,7 +161,6 @@ impl MessageKind {
             | Self::Bye
             | Self::Ping
             | Self::Pong => MessageClass::Handshake,
-
             Self::Cancel | Self::Compress | Self::SetSession | Self::Notice | Self::Topology => {
                 MessageClass::ControlPlane
             }
@@ -187,7 +178,6 @@ impl MessageKind {
             | Self::Bye
             | Self::Ping
             | Self::Pong => Flags::MORE_FRAMES,
-
             _ => Flags::COMPRESSED.insert(Flags::MORE_FRAMES),
         }
     }
@@ -231,9 +221,7 @@ impl MessageKind {
             | Self::QueueSubscribe
             | Self::QueueAck
             | Self::QueuePush => MessageDirection::ClientToServer,
-
             Self::StreamChunk => MessageDirection::Both,
-
             Self::HelloAck
             | Self::AuthRequest
             | Self::AuthOk
@@ -252,7 +240,6 @@ impl MessageKind {
             | Self::QueueEventPush
             | Self::QueueWaitTimeout
             | Self::MovedRedirect => MessageDirection::ServerToClient,
-
             Self::Bye | Self::Ping | Self::Pong => MessageDirection::Both,
         }
     }
@@ -352,7 +339,6 @@ impl std::ops::BitOr for Flags {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
-
     const ALL_KINDS: &[MessageKind] = &[
         MessageKind::Query,
         MessageKind::Result,
@@ -417,7 +403,6 @@ mod catalog_tests {
         assert_eq!(MessageKind::Bye.class(), MessageClass::Handshake);
         assert_eq!(MessageKind::Ping.class(), MessageClass::Handshake);
         assert_eq!(MessageKind::Pong.class(), MessageClass::Handshake);
-
         assert_eq!(MessageKind::Query.class(), MessageClass::DataPlane);
         assert_eq!(MessageKind::Result.class(), MessageClass::DataPlane);
         assert_eq!(MessageKind::BulkInsert.class(), MessageClass::DataPlane);
@@ -434,7 +419,6 @@ mod catalog_tests {
         assert_eq!(MessageKind::QueueAck.class(), MessageClass::DataPlane);
         assert_eq!(MessageKind::QueuePush.class(), MessageClass::DataPlane);
         assert_eq!(MessageKind::MovedRedirect.class(), MessageClass::DataPlane);
-
         assert_eq!(MessageKind::BulkStreamStart.class(), MessageClass::Streamed);
         assert_eq!(MessageKind::BulkStreamRows.class(), MessageClass::Streamed);
         assert_eq!(
@@ -444,13 +428,11 @@ mod catalog_tests {
         assert_eq!(MessageKind::BulkStreamAck.class(), MessageClass::Streamed);
         assert_eq!(MessageKind::RowDescription.class(), MessageClass::Streamed);
         assert_eq!(MessageKind::StreamEnd.class(), MessageClass::Streamed);
-
         assert_eq!(MessageKind::OpenStream.class(), MessageClass::Streamed);
         assert_eq!(MessageKind::OpenAck.class(), MessageClass::Streamed);
         assert_eq!(MessageKind::StreamChunk.class(), MessageClass::Streamed);
         assert_eq!(MessageKind::StreamError.class(), MessageClass::Streamed);
         assert_eq!(MessageKind::StreamCancel.class(), MessageClass::Streamed);
-
         assert_eq!(MessageKind::QueueWaitOpen.class(), MessageClass::Streamed);
         assert_eq!(MessageKind::QueueEventPush.class(), MessageClass::Streamed);
         assert_eq!(
@@ -458,12 +440,10 @@ mod catalog_tests {
             MessageClass::Streamed
         );
         assert_eq!(MessageKind::QueueSubscribe.class(), MessageClass::Streamed);
-
         assert_eq!(MessageKind::Cancel.class(), MessageClass::ControlPlane);
         assert_eq!(MessageKind::Compress.class(), MessageClass::ControlPlane);
         assert_eq!(MessageKind::SetSession.class(), MessageClass::ControlPlane);
         assert_eq!(MessageKind::Notice.class(), MessageClass::ControlPlane);
-
         for k in ALL_KINDS {
             let _ = k.class();
         }
@@ -493,7 +473,6 @@ mod catalog_tests {
                 "{k:?} must NOT allow COMPRESSED today"
             );
         }
-
         for k in ALL_KINDS {
             if handshake.contains(k) {
                 continue;
@@ -539,7 +518,6 @@ mod catalog_tests {
         assert!(MessageKind::Ping.permits_flags(Flags::empty()));
         assert!(!MessageKind::Ping.permits_flags(Flags::COMPRESSED));
         assert!(!MessageKind::Ping.permits_flags(Flags::COMPRESSED | Flags::MORE_FRAMES));
-
         assert!(MessageKind::BulkStreamRows.permits_flags(Flags::MORE_FRAMES));
         assert!(MessageKind::BulkStreamRows.permits_flags(Flags::COMPRESSED));
         assert!(MessageKind::RowDescription.permits_flags(Flags::MORE_FRAMES));
@@ -583,7 +561,6 @@ mod catalog_tests {
                 "{k:?} should be client-originated"
             );
         }
-
         for k in [
             MessageKind::HelloAck,
             MessageKind::AuthRequest,
@@ -609,7 +586,6 @@ mod catalog_tests {
                 "{k:?} should be server-originated"
             );
         }
-
         for k in [
             MessageKind::Bye,
             MessageKind::Ping,

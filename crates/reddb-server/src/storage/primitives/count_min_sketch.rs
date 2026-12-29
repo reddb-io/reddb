@@ -185,11 +185,9 @@ mod tests {
     #[test]
     fn test_cms_accuracy() {
         let mut cms = CountMinSketch::new(2000, 7);
-
         cms.add(b"hot", 1000);
         cms.add(b"warm", 100);
         cms.add(b"cold", 10);
-
         for i in 0..5000 {
             cms.add(format!("noise_{}", i).as_bytes(), 1);
         }
@@ -197,12 +195,9 @@ mod tests {
         let hot_est = cms.estimate(b"hot");
         let warm_est = cms.estimate(b"warm");
         let cold_est = cms.estimate(b"cold");
-
         assert!(hot_est >= 1000, "hot: {hot_est}");
         assert!(hot_est < 1100, "hot overestimate too high: {hot_est}");
-
         assert!(warm_est >= 100, "warm: {warm_est}");
-
         assert!(cold_est >= 10, "cold: {cold_est}");
     }
 

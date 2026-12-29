@@ -143,7 +143,6 @@ fn documented_seeds() -> Vec<u64> {
 mod powercut {
     use super::*;
     use std::process::{Command, Stdio};
-
     const SHIM_SO: &str = env!("UNRELIABLE_LIBC_SO");
     const WORKLOAD_BIN: &str = env!("CARGO_BIN_EXE_tm_commit_path_workload");
 

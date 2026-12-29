@@ -211,7 +211,6 @@ fn platform_scoped_condition_gates_on_principal_attribute() {
     );
     let r = ResourceRef::new("table", "public.orders");
     let pols = [&allow, &deny_platform];
-
     let d = evaluate(&pols, "select", &r, &ctx_matrix(Some("acme")));
     assert!(
         matches!(d, Decision::Allow { .. }),

@@ -437,7 +437,6 @@ mod tests {
             decoded_policy.options.commit_policy.as_deref(),
             Some("quorum")
         );
-
         let rqp1 = encode_query_with_params_request(
             sql,
             &params,

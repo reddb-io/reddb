@@ -32,7 +32,6 @@ fn document_body_via_json_parse_is_accepted() {
     let rt = runtime();
     rt.execute_query("CREATE DOCUMENT issue1721_events_ok")
         .expect("create document");
-
     rt.execute_query(
         "INSERT INTO issue1721_events_ok DOCUMENT VALUES (JSON_PARSE('{\"level\":\"warn\"}'))",
     )
@@ -60,7 +59,6 @@ fn json_column_via_json_parse_is_accepted() {
     let rt = runtime();
     rt.execute_query("CREATE TABLE issue1721_things_ok (id INTEGER, payload JSON)")
         .expect("create table");
-
     rt.execute_query(
         "INSERT INTO issue1721_things_ok (id, payload) VALUES (1, JSON_PARSE('{\"a\":1}'))",
     )

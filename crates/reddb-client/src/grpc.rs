@@ -310,7 +310,6 @@ impl GrpcClient {
             } else {
                 Endpoint::connect(membership.primary.addr.clone(), self.pool_size).await?
             };
-
         let mut next: Vec<Endpoint> = Vec::with_capacity(replica_addrs.len());
         for url in &replica_addrs {
             if let Some(endpoint) = take_endpoint(&mut existing, url) {

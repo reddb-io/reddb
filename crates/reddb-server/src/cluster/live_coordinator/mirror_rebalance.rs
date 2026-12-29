@@ -369,7 +369,6 @@ impl LiveClusterCoordinator {
                 }
                 continue;
             }
-
             let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
             loop {
                 self.sync_from_supervisor_log();
@@ -1244,7 +1243,6 @@ mod tests {
 
         let a_backfill = ctrl.actor(0);
         let a_writer = ctrl.actor(1);
-
         let append_source_writes = move |coord: &Arc<LiveClusterCoordinator>,
                                          cur: &Arc<AtomicU64>,
                                          rlock: &Arc<Mutex<RangeWriteState>>,
@@ -1276,7 +1274,6 @@ mod tests {
                 }
             }
         };
-
         let c0 = Arc::clone(&coord);
         let lsn0 = Arc::clone(&current_lsn);
         let rlock0 = Arc::clone(&range_lock);
@@ -1311,9 +1308,7 @@ mod tests {
                     return Ok(());
                 }
             }
-
             let _ = a_backfill.arrive(Point::BeforeCutover)?;
-
             let cutover_ok = {
                 let mut state = rlock0.lock();
                 let cur_lsn = lsn0.load(Ordering::Acquire);
@@ -1359,7 +1354,6 @@ mod tests {
             let _ = a_backfill.arrive(Point::BeforeVisibility)?;
             Ok(())
         });
-
         let c1 = Arc::clone(&coord);
         let lsn1 = Arc::clone(&current_lsn);
         let rlock1 = Arc::clone(&range_lock);
@@ -1423,7 +1417,6 @@ mod tests {
         assert!(promoted);
         B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false)
             .expect("B-33b oracle must hold across convergence + cutover + post-pending write");
-
         let trace = ctrl.trace("b33b_scripted_ok");
         let mut replay_ctrl = ChannelSimController::new(trace.config.clone());
         let (rep_delivered, rep_promoted, rep_final) =
@@ -1455,7 +1448,6 @@ mod tests {
                 Ok(())
             })
             .unwrap_or_else(|err| panic!("seed {seed} failed: {err}"));
-
             assert!(promoted, "seed {seed}: clean cutover must promote");
             assert_eq!(final_lsn, 87);
             B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false).unwrap_or_else(
@@ -1480,7 +1472,6 @@ mod tests {
             .write()
             .apply_update(initial_range.clone())
             .expect("install range");
-
         let partial: Vec<ChangeRecord> = (15..=20)
             .map(|lsn| make_b33b_change_record(epoch, term, lsn))
             .collect();
@@ -1495,7 +1486,6 @@ mod tests {
         );
         B33bBackfillOracle::verify(10, 20, &[], false, true)
             .expect("explicit reset/retry without promotion satisfies oracle");
-
         let transferred =
             initial_range.transfer_to(node_identity_for_id("b"), [node_identity_for_id("a")]);
         coord
@@ -1515,7 +1505,6 @@ mod tests {
         );
         B33bBackfillOracle::verify(10, 20, &[], false, true)
             .expect("owner change abort without promotion satisfies oracle");
-
         let broken_tail: Vec<u64> = (11..=20).filter(|&lsn| lsn != 13).collect();
         let err = B33bBackfillOracle::verify(10, 20, &broken_tail, true, false)
             .expect_err("negative control: skipped tail record lsn=13 MUST trip B-33b oracle");
@@ -1535,7 +1524,6 @@ mod tests {
             await_all_mirror_batches(vec![rx1, rx2], Duration::from_secs(1)).await,
             DeltaBatchAwait::Accepted
         );
-
         let (tx1, rx1) = tokio::sync::oneshot::channel();
         let (tx2, rx2) = tokio::sync::oneshot::channel();
         let _ = tx1.send(MirrorShipOutcome::Failed("peer stream reset".into()));
@@ -1544,7 +1532,6 @@ mod tests {
             await_all_mirror_batches(vec![rx1, rx2], Duration::from_secs(1)).await,
             DeltaBatchAwait::Transient("peer stream reset".into())
         );
-
         let (tx1, rx1) = tokio::sync::oneshot::channel();
         let (tx2, rx2) = tokio::sync::oneshot::channel();
         let _ = tx1.send(MirrorShipOutcome::Accepted);

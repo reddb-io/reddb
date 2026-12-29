@@ -241,7 +241,6 @@ fn a_statement_looks_a_secret_up_once() {
     assert_eq!(deleted.affected_rows, 2);
     assert_eq!(uses_of_the_secret(&database) - before, 1);
     assert_eq!(ids(database.execute_query("SELECT id FROM t")), [2]);
-
     let (_directory, database) = runtime_with_vault();
     let own = ids(as_clerk(
         &database,

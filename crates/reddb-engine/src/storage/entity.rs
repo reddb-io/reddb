@@ -289,7 +289,6 @@ impl RowData {
         }
         None
     }
-
     #[inline]
     pub fn get_field_at(&self, index: Option<usize>, name: &str) -> Option<&Value> {
         if self.named.is_none() {
@@ -670,7 +669,6 @@ impl UnifiedEntity {
         let field_bloom = compute_entity_field_bloom(&data);
         Self::new_at_with_bloom(id, kind, data, now, field_bloom)
     }
-
     #[inline]
     pub fn new_at_with_bloom(
         id: EntityId,
@@ -693,19 +691,16 @@ impl UnifiedEntity {
             aux: None,
         }
     }
-
     #[inline]
     pub fn schema_field_bloom(schema: &[String]) -> u64 {
         schema
             .iter()
             .fold(0u64, |acc, k| acc | field_name_bloom(k.as_str()))
     }
-
     #[inline]
     pub fn now_unix_secs() -> u64 {
         current_unix_secs()
     }
-
     #[inline]
     pub fn is_visible(&self, snapshot_xid: u64) -> bool {
         if self.xmin != 0 && self.xmin > snapshot_xid {
@@ -716,12 +711,10 @@ impl UnifiedEntity {
         }
         true
     }
-
     #[inline]
     pub fn set_xmin(&mut self, xid: u64) {
         self.xmin = xid;
     }
-
     #[inline]
     pub fn set_xmax(&mut self, xid: u64) {
         self.xmax = xid;
@@ -791,7 +784,6 @@ impl UnifiedEntity {
                     .fold(self.xmin.max(self.xmax), |high, (_, xid)| high.max(*xid))
             })
     }
-
     #[inline]
     pub fn logical_id(&self) -> EntityId {
         if self.logical_id_raw != 0 {
@@ -806,7 +798,6 @@ impl UnifiedEntity {
             self.id
         }
     }
-
     #[inline]
     pub fn has_explicit_logical_id(&self) -> bool {
         self.logical_id_raw != 0
@@ -815,7 +806,6 @@ impl UnifiedEntity {
                 .as_deref()
                 .is_some_and(|aux| aux.explicit_zero_logical_id)
     }
-
     #[inline]
     pub fn set_logical_id(&mut self, logical_id: EntityId) {
         let raw = logical_id.raw();
@@ -828,7 +818,6 @@ impl UnifiedEntity {
             aux.explicit_zero_logical_id = false;
         }
     }
-
     #[inline]
     pub fn ensure_table_logical_id(&mut self) {
         if !self.has_explicit_logical_id()
@@ -972,14 +961,11 @@ pub enum RefType {
     RowToNode,
     RowToEdge,
     NodeToRow,
-
     RowToVector,
     VectorToRow,
-
     NodeToVector,
     EdgeToVector,
     VectorToNode,
-
     SimilarTo,
     RelatedTo,
     DerivesFrom,

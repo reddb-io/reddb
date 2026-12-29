@@ -53,7 +53,6 @@ pub fn infer_dependencies(
     if new_collections.is_empty() {
         return Vec::new();
     }
-
     let mut collection_to_migrations: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for (name, body) in existing {

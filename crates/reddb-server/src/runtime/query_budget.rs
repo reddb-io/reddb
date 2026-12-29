@@ -790,7 +790,6 @@ mod tests {
                         SUM(i.org_id) AS org_sum, MIN(i.score) AS min_s, MAX(i.score) AS max_s \
                         FROM j_items i INNER JOIN j_orgs o ON i.org_id = o.id \
                         WHERE i.score > 50.0 GROUP BY o.plan ORDER BY o.plan";
-
         let cancellation = RequestCancellation::new();
         {
             let _scope = cancellation.install();
@@ -832,7 +831,6 @@ mod tests {
                 res.result.records[1].get("avg_score"),
                 Some(&reddb_types::Value::Float(75.0))
             );
-
             let empty_grouped = runtime
                 .execute_query(
                     "SELECT o.plan, COUNT(*) AS cnt FROM j_items i INNER JOIN j_orgs o \
@@ -857,7 +855,6 @@ mod tests {
                 Some(&reddb_types::Value::Null)
             );
         }
-
         cancellation.cancel();
         {
             let _scope = cancellation.install();

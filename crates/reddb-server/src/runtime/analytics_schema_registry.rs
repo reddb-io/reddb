@@ -307,7 +307,6 @@ fn diff_for_breaking_changes(prev: &JsonValue, next: &JsonValue) -> Vec<Breaking
         }
         added.push((name.clone(), next_type.clone(), *next_required));
     }
-
     for (drop_name, drop_type) in dropped {
         let paired = added
             .iter()
@@ -323,7 +322,6 @@ fn diff_for_breaking_changes(prev: &JsonValue, next: &JsonValue) -> Vec<Breaking
             None => breaks.push(BreakingChange::Drop { field: drop_name }),
         }
     }
-
     for (name, _, required) in added {
         if required {
             breaks.push(BreakingChange::RequiredAdd { field: name });
@@ -403,7 +401,6 @@ pub fn validate(
         .and_then(|(_, v)| v.as_array())
         .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
         .unwrap_or_default();
-
     for req in &required {
         if !payload_obj.iter().any(|(k, _)| k == *req) {
             return Err(ValidationError::MissingRequiredField {
@@ -507,7 +504,6 @@ mod tests {
         let v = register(&s, "page_view", PAGE_VIEW_SCHEMA).expect("identical is additive");
         assert_eq!(v, 2);
     }
-
     const PURCHASE_V1: &str =
         r#"{"type":"object","properties":{"amount":{"type":"number"}},"required":["amount"]}"#;
 

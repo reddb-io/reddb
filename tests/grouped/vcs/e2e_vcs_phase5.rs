@@ -54,7 +54,6 @@ fn cherry_pick_creates_new_commit_on_head() {
         })
         .unwrap();
     let feature_commit = commit(&rt, 1, "feat payload");
-
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,

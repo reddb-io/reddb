@@ -244,7 +244,6 @@ impl PrimaryReplicaFilePlan {
         let segment_end = self.wal_segment_end_lsn(segment_index);
         let start_lsn = self.wal_segment_start_lsn(segment_index);
         let path = self.wal_segment_path(first);
-
         for &(lsn, _) in group {
             let end = lsn
                 .checked_add(1)
@@ -255,7 +254,6 @@ impl PrimaryReplicaFilePlan {
                 )));
             }
         }
-
         if let Some(cache) = &self.append_cache {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(open) = guard.active.as_mut() {
@@ -315,7 +313,6 @@ impl PrimaryReplicaFilePlan {
             }
             guard.active = None;
         }
-
         match fs::read(&path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let mut out = encode_v2_header(self.timeline, segment_index, start_lsn);
@@ -1060,7 +1057,6 @@ mod tests {
         let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(1))
             .with_segment_bytes(4_096)
             .with_append_cache(std::sync::Arc::clone(&cache));
-
         let batch_owned: Vec<(u64, Vec<u8>)> = (1..=64u64)
             .map(|lsn| (lsn, format!("batch-payload-{lsn}").into_bytes()))
             .collect();
@@ -1075,7 +1071,6 @@ mod tests {
             plan.append_wal_record(lsn, format!("single-payload-{lsn}").as_bytes())
                 .expect("append incremental record");
         }
-
         plan.append_wal_records(&batch_refs[..10])
             .expect("idempotent prefix retry");
         let conflict = plan.append_wal_record(10, b"tampered-payload");
@@ -1083,7 +1078,6 @@ mod tests {
             conflict.is_err(),
             "conflicting payload at existing LSN must fail"
         );
-
         let raw = fs::read(&path).expect("read v2 redwal bytes");
         assert_eq!(&raw[..8], PRIMARY_WAL_SEGMENT_MAGIC);
         assert_eq!(
@@ -1095,7 +1089,6 @@ mod tests {
         assert_eq!(decoded.records[0].lsn, 1);
         assert_eq!(decoded.records[79].lsn, 80);
         assert_eq!(decoded.records[79].payload, b"single-payload-80");
-
         cache.lock().unwrap().clear();
         {
             let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -1113,7 +1106,6 @@ mod tests {
         assert_eq!(recovered.records.len(), 81);
         assert_eq!(recovered.records[80].lsn, 81);
         assert_eq!(recovered.records[80].payload, b"post-crash-81");
-
         cache.lock().unwrap().clear();
         let _ = fs::remove_dir_all(root);
     }

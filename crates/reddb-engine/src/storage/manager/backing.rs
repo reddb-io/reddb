@@ -132,32 +132,26 @@ impl PinnedBackingView<'_> {
     pub fn source(&self) -> &Arc<dyn CollectionRead + Send + Sync> {
         &self.backing.source
     }
-
     #[inline]
     pub fn root_page(&self) -> u32 {
         self.backing.root_page
     }
-
     #[inline]
     pub fn total_entities(&self) -> u64 {
         self.backing.total_entities
     }
-
     #[inline]
     pub fn format_version(&self) -> u32 {
         self.backing.format_version
     }
-
     #[inline]
     pub fn read_bytes_max(&self) -> usize {
         self.backing.read_bytes_max
     }
-
     #[inline]
     pub fn backing_revision(&self) -> u64 {
         self.manager.backing_revision()
     }
-
     #[inline]
     pub fn is_removed(&self, id: EntityId) -> bool {
         self.backing.removed.contains(&id)
@@ -857,7 +851,6 @@ impl SegmentManager {
         )
         .expect("unconditional backing installation");
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn publish_first_backing_with_inserts<
         P: crate::storage::page_store::PageStore + Send + Sync + 'static,
@@ -896,7 +889,6 @@ impl SegmentManager {
         )?;
         Some(self.checkpoint_revisions())
     }
-
     #[allow(clippy::too_many_arguments)]
     fn install_backing_in(
         &self,
@@ -985,7 +977,6 @@ impl SegmentManager {
         self.unconfirmed_removals.lock().clear();
         Some(())
     }
-
     #[doc(hidden)]
     pub fn try_with_unshared_backing<T>(
         &self,
@@ -994,7 +985,6 @@ impl SegmentManager {
     ) -> Option<T> {
         self.try_with_unshared_backing_delta(root_page, 0, |_| update())
     }
-
     #[doc(hidden)]
     pub fn try_with_unshared_backing_delta<T>(
         &self,
@@ -1006,7 +996,6 @@ impl SegmentManager {
             update(removed)
         })
     }
-
     #[doc(hidden)]
     pub fn try_with_unshared_backing_source_delta<T>(
         &self,
@@ -1029,7 +1018,6 @@ impl SegmentManager {
             .clamp(UNSHARED_BACKING_WAIT, UNSHARED_BACKING_WAIT_MAX)
             .min(wait_max)
     }
-
     #[doc(hidden)]
     pub fn try_with_unshared_backing_source_delta_within<T>(
         &self,
@@ -1061,7 +1049,6 @@ impl SegmentManager {
         }
         Some(result)
     }
-
     #[doc(hidden)]
     pub fn backing_is_free(&self) -> bool {
         match self.backing.try_write() {
@@ -1071,7 +1058,6 @@ impl SegmentManager {
             None => false,
         }
     }
-
     #[doc(hidden)]
     pub fn backing_delta_refusal(&self, root_page: u32, max_removals: usize) -> BackingRefusal {
         let Some(mut backing) = self.backing.try_write_for(UNSHARED_BACKING_WAIT) else {
@@ -1100,7 +1086,6 @@ impl SegmentManager {
             .filter(|base| base.root_page == root_page)
             .map(|base| base.total_entities)
     }
-
     #[doc(hidden)]
     pub fn set_recovered_backing_count(&self, root_page: u32, count: u64) -> bool {
         let mut backing = self.backing.write();
@@ -1194,7 +1179,6 @@ impl SegmentManager {
         self.restore_owned_row_schemas(std::iter::once(&mut entity));
         Ok(Some((entity, metadata, rev)))
     }
-
     #[inline]
     pub fn is_cold_unchanged(&self, id: EntityId, expected_backing_rev: u64) -> bool {
         let backing_guard = self.backing.read();
@@ -1447,7 +1431,6 @@ impl SegmentManager {
         let mut vocab_cache = LeafVocabCache::default();
         let mut sealed_cache = Some(SealedBlockCache::default());
         let mut stopped = false;
-
         let overlay_set: HashSet<EntityId> = if identities.is_empty() {
             HashSet::new()
         } else {
@@ -1712,7 +1695,6 @@ impl SegmentManager {
             }
         }
     }
-
     #[inline]
     fn borrowed_doc_visible(
         snapshot: Option<&SnapshotContext>,
@@ -1896,7 +1878,6 @@ impl SegmentManager {
                 return Ok(metrics);
             }
         }
-
         let mut deferred_fallback: Vec<EncodedRecord> = Vec::new();
         let mut fallback_cb =
             |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| -> Result<bool, StoreError> {
@@ -2282,7 +2263,6 @@ impl SegmentManager {
             accs.push(acc);
             metrics.merge_from(local);
         }
-
         if !stop_all.load(Ordering::Acquire) && !identities.is_empty() {
             identities.sort_unstable();
             identities.dedup();
@@ -3008,7 +2988,6 @@ impl SegmentManager {
         let mut backing = self.backing.write();
         self.remember_backing_delete_locked(&mut backing, id);
     }
-
     #[doc(hidden)]
     pub fn confirm_logged_removals(&self, ids: &[EntityId]) {
         let Some(mut backing) = self.backing.try_write() else {

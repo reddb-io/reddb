@@ -46,7 +46,6 @@ impl HeavyHitters {
         self.total_observed = self.total_observed.saturating_add(count);
 
         let estimate = self.cms.estimate(key);
-
         let mut kept: Vec<(u64, Vec<u8>)> = self
             .top
             .drain()

@@ -206,7 +206,6 @@ mod tests {
 
     fn create_simple_graph() -> GraphStore {
         let graph = GraphStore::new();
-
         add_node_or_panic(&graph, "A", "Node A", "host");
         add_node_or_panic(&graph, "B", "Node B", "host");
         add_node_or_panic(&graph, "C", "Node C", "host");
@@ -224,7 +223,6 @@ mod tests {
 
     fn create_weighted_graph() -> GraphStore {
         let graph = GraphStore::new();
-
         add_node_or_panic(&graph, "A", "Node A", "host");
         add_node_or_panic(&graph, "B", "Node B", "host");
         add_node_or_panic(&graph, "C", "Node C", "host");
@@ -353,7 +351,6 @@ mod tests {
     fn test_astar_zero_heuristic() {
         let graph = create_weighted_graph();
         let result = AStar::shortest_path_no_heuristic(&graph, "A", "D");
-
         assert!(result.found());
         assert_eq!(result.total_weight(), Some(3.0));
     }
@@ -379,7 +376,6 @@ mod tests {
     fn test_all_shortest_paths() {
         let graph = create_simple_graph();
         let result = AllShortestPaths::find(&graph, "A", "E");
-
         assert!(result.paths.len() >= 2);
         for path in &result.paths {
             assert_eq!(path.len(), 2);

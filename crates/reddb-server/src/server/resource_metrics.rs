@@ -334,7 +334,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_resource_memory_pressure_reclaimed_bytes_total {}",
         enforcement.pressure_bytes_reclaimed
     );
-
     let envelope = runtime.hardware_envelope();
     let plan = runtime.auto_tuning_plan();
 
@@ -1977,7 +1976,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_primary_wal_projection_failures_total {failures_total}"
         );
     }
-
     let slab = accounting.elastic_slab_pool_stats().unwrap_or_default();
     let _ = writeln!(
         body,
@@ -2405,7 +2403,6 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_elastic_sql_projection_fallback_reasons_total{{reason=\"{reason}\"}} {count}"
         );
     }
-
     let store = runtime.db().store();
     let vd = store.volume_delta_telemetry();
     let fp = store.first_publication_telemetry();
@@ -2792,7 +2789,6 @@ mod tests {
     #[test]
     fn runtime_wires_page_cache_override_read_stream_and_live_metrics() {
         use crate::utils::hardware_governor::HardwareGreedMode;
-
         let dir_override = tempfile::tempdir().expect("override dir");
         let override_opts = RedDBOptions::persistent(dir_override.path().join("override.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
@@ -2807,7 +2803,6 @@ mod tests {
             "explicit RedDBOptions::with_cache_pages must be honored at PageCache construction"
         );
         drop(rt_override);
-
         let dir = tempfile::tempdir().expect("paged runtime dir");
         let db_path = dir.path().join("wired.rdb");
         let opts = RedDBOptions::persistent(&db_path)
@@ -2860,12 +2855,10 @@ mod tests {
             .effective_combine_pages(),
             "Pager combine_distance must be wired from HardwareEnvelope at runtime boot"
         );
-
         let count1 = runtime
             .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
             .expect("cold scan");
         assert_eq!(count1.result.records.len(), 1);
-
         pager.prefetch_pages(&[1]);
         pager.prefetch_pages(&[2]);
         assert!(pager.read_stream_snapshot().current_distance > 1);
@@ -2937,14 +2930,12 @@ mod tests {
         }
 
         let runtime = RedDBRuntime::with_options(opts).expect("reopen runtime");
-
         let _ = runtime
             .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
             .expect("cold scan");
         let _ = runtime
             .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
             .expect("warm scan");
-
         let blob_cache = runtime.result_blob_cache();
         let big_payload = vec![0x5Au8; 128 * 1024];
         let _ = blob_cache.put(
@@ -2956,7 +2947,6 @@ mod tests {
 
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
-
         assert_eq!(
             parse_prometheus_u64(&metrics, "reddb_write_governor_enabled"),
             1
@@ -2966,7 +2956,6 @@ mod tests {
             "expected nonzero reddb_write_governor_bytes_recorded_total:\n{metrics}"
         );
         assert!(metrics.contains("reddb_write_governor_bytes_kicked_total "));
-
         assert_eq!(parse_prometheus_u64(&metrics, "reddb_scan_ring_enabled"), 1);
         assert!(
             parse_prometheus_u64(&metrics, "reddb_scan_ring_bulk_read_reads_total") > 0,
@@ -2978,7 +2967,6 @@ mod tests {
         );
         assert!(metrics.contains("reddb_scan_ring_bulk_write_pages_total "));
         assert!(metrics.contains("reddb_scan_ring_recycled_pages_total "));
-
         assert_eq!(parse_prometheus_u64(&metrics, "reddb_pagegive_enabled"), 1);
         assert!(metrics.contains("reddb_pagegive_calls_total "));
         assert!(metrics.contains("reddb_pagegive_pmd_splits_total "));
@@ -2998,7 +2986,6 @@ mod tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
             seed.execute_query("CREATE TABLE kv_items (id INTEGER PRIMARY KEY, val TEXT)")
@@ -3016,7 +3003,6 @@ mod tests {
         runtime
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable result cache");
-
         for i in 0..32i64 {
             let _ = runtime
                 .execute_query(&format!("SELECT val FROM kv_items WHERE id = {i}"))
@@ -3025,7 +3011,6 @@ mod tests {
                 .execute_query(&format!("SELECT val FROM kv_items WHERE id = {i}"))
                 .expect("warm pk lookup");
         }
-
         runtime
             .execute_query("CREATE HYPERTABLE metrics_clock TIME_COLUMN ts CHUNK_INTERVAL '1s'")
             .expect("create columnar hypertable");
@@ -3065,7 +3050,6 @@ mod tests {
 
         let mut metrics = String::new();
         render_resource_metrics(&mut metrics, &runtime);
-
         assert_eq!(
             parse_prometheus_u64(&metrics, "reddb_borrowed_page_enabled"),
             1
@@ -3081,7 +3065,6 @@ mod tests {
             "expected bytes_clone_avoided_total ({saved}) >= hits ({hits}) * PAGE_SIZE"
         );
         assert!(metrics.contains("reddb_borrowed_page_miss_fallbacks_total "));
-
         assert_eq!(
             parse_prometheus_u64(&metrics, "reddb_ts_clock_count_enabled"),
             1
@@ -3100,7 +3083,6 @@ mod tests {
         );
         assert!(metrics.contains("reddb_ts_clock_count_fallback_total "));
         assert!(metrics.contains("reddb_ts_clock_count_proofs_evicted_total "));
-
         let freed = runtime.db().hypertables().evict_clock_proofs();
         assert!(freed > 0);
         let mut metrics_after = String::new();
@@ -3122,7 +3104,6 @@ mod tests {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
-
         {
             let seed = RedDBRuntime::with_options(opts.clone()).expect("seed");
             seed.execute_query("CREATE DOCUMENT docs_metrics")
@@ -3141,7 +3122,6 @@ mod tests {
         runtime
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .expect("disable result cache");
-
         for _ in 0..3 {
             let res = runtime
                 .execute_query("SELECT COUNT(*) AS n FROM docs_metrics WHERE score < 5")
@@ -3169,7 +3149,6 @@ mod tests {
         assert!(metrics.contains("reddb_doc_bitmap_pages_skipped_total "));
         assert!(metrics.contains("reddb_doc_bitmap_dense_fallbacks_total "));
         assert!(metrics.contains("reddb_doc_bitmap_evictions_total "));
-
         let freed = runtime.db().shed_doc_bitmap_cache_under_pressure(1);
         assert!(freed > 0);
         let mut after = String::new();
@@ -3244,7 +3223,6 @@ mod tests {
         assert!(parse_prometheus_u64(&metrics, "reddb_vector_sq8_hits_total") > 0);
         assert!(parse_prometheus_u64(&metrics, "reddb_vector_sq8_candidates_pruned_total") > 0);
         assert!(parse_prometheus_u64(&metrics, "reddb_vector_sq8_exact_reranks_total") > 0);
-
         let freed = runtime.db().shed_vector_sq8_cache_under_pressure(1);
         assert!(freed > 0);
         let mut after = String::new();

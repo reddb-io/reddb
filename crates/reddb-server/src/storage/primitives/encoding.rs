@@ -499,12 +499,10 @@ mod tests {
     #[test]
     fn test_multiple_values_sequential() {
         let mut buf = Vec::new();
-
         write_varu32(&mut buf, 42);
         write_ip(&mut buf, &IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         write_string(&mut buf, "test");
         write_vari32(&mut buf, -100);
-
         let mut pos = 0;
         assert_eq!(read_varu32(&buf, &mut pos).unwrap(), 42);
         assert_eq!(

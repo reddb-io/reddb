@@ -29,7 +29,6 @@ pub fn kmeans(
 
     let k = k.min(vectors.len());
     let dim = vectors[0].len();
-
     let mut centroids = kmeans_plusplus_init(vectors, k);
 
     let mut assignments = vec![0i32; vectors.len()];
@@ -43,7 +42,6 @@ pub fn kmeans(
 
     for iter in 0..max_iterations {
         iterations = iter + 1;
-
         if use_parallel {
             std::thread::scope(|s| {
                 let chunk_size = (vectors.len() / 4).max(256);
@@ -79,7 +77,6 @@ pub fn kmeans(
         for (i, &a) in assignments.iter().enumerate() {
             cluster_groups[a as usize].push(i);
         }
-
         let mut max_shift: f32 = 0.0;
         let mut new_centroids = Vec::with_capacity(k);
 
@@ -203,7 +200,6 @@ pub fn dbscan(vectors: &[Vec<f32>], eps: f32, min_points: usize) -> ClusterResul
             assignments[i] = NOISE;
             continue;
         }
-
         assignments[i] = cluster_id;
         let mut seed_set: Vec<usize> = neighbors;
         let mut j = 0;
@@ -242,7 +238,6 @@ pub fn dbscan(vectors: &[Vec<f32>], eps: f32, min_points: usize) -> ClusterResul
     }
 
     let k = cluster_id as usize;
-
     let dim = vectors[0].len();
     let mut centroids = Vec::with_capacity(k);
     let mut cluster_sizes = Vec::with_capacity(k);

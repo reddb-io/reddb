@@ -494,7 +494,6 @@ impl<'a> InsertNormalizer<'a> {
                 }
             }
         }
-
         if !self.contract.timestamps_enabled
             && self.generated_names.is_empty()
             && fields.len() == self.resolved_columns.len()
@@ -610,7 +609,6 @@ pub fn normalize_row_fields_for_contract_with_default_time(
     {
         return Ok(fields);
     }
-
     let existing_created_at = if contract.timestamps_enabled && mode == NormalizeMode::Update {
         fields
             .iter()
@@ -619,7 +617,6 @@ pub fn normalize_row_fields_for_contract_with_default_time(
     } else {
         None
     };
-
     if contract.timestamps_enabled && mode == NormalizeMode::Insert {
         for (name, _) in &fields {
             if name == "created_at" || name == "updated_at" {

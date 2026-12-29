@@ -128,7 +128,6 @@ fn new_writes_queue_behind_waiting_ddl() {
     wait_until_waiting(&m, 1);
     let queued_write = acquire_in_thread(&m, new_write, b"t", LockMode::IntentExclusive);
     wait_until_waiting(&m, 2);
-
     assert_eq!(
         m.acquire(read, b"t", LockMode::IntentShared),
         LockResult::Granted

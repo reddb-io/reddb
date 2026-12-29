@@ -16,7 +16,6 @@ impl UnifiedStore {
     pub fn next_entity_id(&self) -> EntityId {
         self.resident.next_entity_id()
     }
-
     #[inline]
     pub(crate) fn next_entity_id_snapshot(&self) -> u64 {
         self.resident.next_entity_id.load(Ordering::Acquire)

@@ -99,7 +99,6 @@ fn denied_create_table_returns_structured_ui_safe_reason() {
 fn allowed_alter_proceeds_and_explicit_deny_is_structured() {
     let (rt, store, _dir) = runtime_with_auth();
     rt.execute_query("CREATE TABLE accounts (id INT)").unwrap();
-
     attach(
         &store,
         "alice-alter-and-deny",
@@ -113,7 +112,6 @@ fn allowed_alter_proceeds_and_explicit_deny_is_structured() {
     }));
     assert!(err.contains("action=`alter`"), "got {err}");
     assert!(err.contains("resource=`collection:accounts`"), "got {err}");
-
     attach(
         &store,
         "alice-alter-only",

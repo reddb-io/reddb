@@ -131,7 +131,6 @@ fn a_key_is_found_without_reading_the_other_changed_rows() {
             }
         }
     }
-
     let manager = collection(Saved::WithKeyIndex, 10_000);
     for (key, ids) in EXPECTED {
         let before = manager.rows_walked_in_memory();

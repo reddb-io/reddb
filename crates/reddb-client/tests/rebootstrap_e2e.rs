@@ -63,7 +63,6 @@ fn route_table_from(replicas: &[ReplicaState], epoch: u64, term: u64) -> Routing
 #[test]
 fn rebootstrap_stay_readable_causal_bounce_then_atomic_swap() {
     let store: SwapDb<Vec<u32>> = SwapDb::new(vec![10, 20, 30]);
-
     store.begin_rebootstrap();
     assert!(store.is_rebootstrapping());
     assert_eq!(
@@ -75,11 +74,9 @@ fn rebootstrap_stay_readable_causal_bounce_then_atomic_swap() {
         store.read_causal().is_err(),
         "must refuse causal reads while re-bootstrapping"
     );
-
     let rebuilding = replica_state("rebuild:5050", "us-east-1", 500, true);
     let peer = replica_state("peer:5050", "us-east-1", 300, false);
     let table = route_table_from(&[rebuilding.clone(), peer.clone()], 1, 1);
-
     let bookmark = BookmarkTarget::new(1, 100);
     let reads = table.read_endpoints(bookmark);
     let rebuild_read = reads.iter().find(|r| r.addr == "rebuild:5050").unwrap();
@@ -108,7 +105,6 @@ fn rebootstrap_stay_readable_causal_bounce_then_atomic_swap() {
         waiter.polled.iter().all(|a| a != "rebuild:5050"),
         "must never wait/poll on the rebuilding node"
     );
-
     let peer_rebuilding = replica_state("peer:5050", "us-east-1", 300, true);
     let all_rebuilding = route_table_from(&[rebuilding.clone(), peer_rebuilding], 1, 1);
     let mut waiter2 = NeverPollWaiter::default();
@@ -119,7 +115,6 @@ fn rebootstrap_stay_readable_causal_bounce_then_atomic_swap() {
     );
     assert_eq!(fallback.kind, RouteKind::FallbackPrimary);
     assert_eq!(fallback.endpoint.addr, "primary:5050");
-
     let old = store.complete_rebootstrap(vec![11, 22, 33, 44]);
     assert_eq!(*old, vec![10, 20, 30], "swap returns the prior dataset");
     assert!(!store.is_rebootstrapping());
@@ -128,7 +123,6 @@ fn rebootstrap_stay_readable_causal_bounce_then_atomic_swap() {
         *store.read_causal().expect("causal ok"),
         vec![11, 22, 33, 44]
     );
-
     let recovered = replica_state("rebuild:5050", "us-east-1", 500, false);
     let table_after = route_table_from(&[recovered, peer], 2, 1);
     let reads_after = table_after.read_endpoints(bookmark);

@@ -602,7 +602,6 @@ mod tests {
         let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
         let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
         let v1 = client.version();
-
         let r = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
         catalog
             .apply_update(r.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
@@ -615,7 +614,6 @@ mod tests {
             RefreshOutcome::Applied { ranges_changed: 1 }
         );
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
-
         assert_eq!(client.apply_refresh(fresh), RefreshOutcome::Ignored);
     }
 
@@ -727,12 +725,10 @@ mod tests {
         let orders = collection("orders");
         let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
         let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
         let r = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
         catalog
             .apply_update(r.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
             .unwrap();
-
         let stale_owner = client.resolve(&orders, b"k").unwrap().clone();
         assert_eq!(stale_owner, ident("CN=node-a"));
         let request =
@@ -741,14 +737,12 @@ mod tests {
             RouteDecision::Redirect { hint, .. } => hint,
             other => panic!("expected redirect, got {other:?}"),
         };
-
         assert_eq!(client.apply_hint(&hint), HintOutcome::Corrected);
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
         assert!(
             client.needs_refresh(),
             "a hint is advisory, not authoritative"
         );
-
         assert!(client
             .apply_refresh(catalog.topology_snapshot())
             .was_applied());
@@ -763,7 +757,6 @@ mod tests {
         let other = collection("other");
         let catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &[])]);
         let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
         let foreign = catalog_with([full_range(&other, 9, "CN=node-z", &[])]);
         let request =
             RoutedRequest::new(other.clone(), b"k".to_vec(), RequestOperation::Transaction);
@@ -792,13 +785,11 @@ mod tests {
             .hint()
             .cloned()
             .unwrap();
-
         let r = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
         catalog
             .apply_update(r.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
             .unwrap();
         let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
         assert_eq!(client.apply_hint(&early_hint), HintOutcome::AlreadyCurrent);
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
         assert!(!client.needs_refresh());
@@ -809,7 +800,6 @@ mod tests {
         let orders = collection("orders");
         let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &[])]);
         let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
         let r = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
         catalog
             .apply_update(r.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
@@ -840,7 +830,6 @@ mod tests {
             ),
         ]);
         let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
         let r2 = catalog.range(&parts, RangeId::new(2)).unwrap().clone();
         catalog
             .apply_update(r2.transfer_to(ident("CN=node-c"), Vec::<NodeIdentity>::new()))
@@ -870,15 +859,12 @@ mod tests {
         let orders = collection("orders");
         let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
         let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
         let r = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
         catalog
             .apply_update(r.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
             .unwrap();
         let _dropped_push = TopologyUpdate::Full(catalog.topology_snapshot());
-
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-a"));
-
         let request =
             RoutedRequest::new(orders.clone(), b"k".to_vec(), RequestOperation::Transaction);
         let hint = catalog
@@ -889,7 +875,6 @@ mod tests {
         assert_eq!(client.apply_hint(&hint), HintOutcome::Corrected);
         assert_eq!(client.resolve(&orders, b"k").unwrap(), &ident("CN=node-b"));
         assert!(client.needs_refresh());
-
         assert!(client
             .apply_refresh(catalog.topology_snapshot())
             .was_applied());
@@ -901,7 +886,6 @@ mod tests {
         let orders = collection("orders");
         let mut catalog = catalog_with([full_range(&orders, 1, "CN=node-a", &["CN=node-b"])]);
         let mut client = ClientTopology::from_snapshot(catalog.topology_snapshot());
-
         let r1 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
         catalog
             .apply_update(r1.transfer_to(ident("CN=node-b"), [ident("CN=node-a")]))
@@ -911,7 +895,6 @@ mod tests {
             .range(&orders, RangeId::new(1))
             .unwrap()
             .clone();
-
         let r2 = catalog.range(&orders, RangeId::new(1)).unwrap().clone();
         catalog
             .apply_update(r2.transfer_to(ident("CN=node-c"), [ident("CN=node-b")]))
@@ -921,7 +904,6 @@ mod tests {
             .range(&orders, RangeId::new(1))
             .unwrap()
             .clone();
-
         assert!(client
             .apply_update(TopologyUpdate::Range(push_v3))
             .was_applied());

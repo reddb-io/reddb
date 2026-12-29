@@ -490,7 +490,6 @@ mod tests {
             .expect("config collection")
             .has_backing());
         assert_eq!(store.get_config("probe.flag"), Some(Value::text("on")));
-
         let fence = store.vault_publication_lock.lock();
         let (sender, receiver) = std::sync::mpsc::channel();
         let reader_store = std::sync::Arc::clone(&store);
@@ -509,7 +508,6 @@ mod tests {
         assert_eq!(read.2, None);
         drop(fence);
         reader.join().expect("reader");
-
         assert_eq!(store.get_config("probe.absent"), None);
         store.set_config_tree(
             "probe",
@@ -713,7 +711,6 @@ mod tests {
         let now_ms = current_unix_ms();
         let past_ms = now_ms.saturating_sub(5_000);
         let future_ms = now_ms.saturating_add(600_000);
-
         runtime
             .execute_query("KV PUT ttl_bench.k_exp = 'gone'")
             .expect("put expired");
@@ -741,7 +738,6 @@ mod tests {
         store
             .set_metadata("ttl_bench", live_id, live_meta)
             .expect("set live meta");
-
         assert_eq!(
             runtime
                 .get_kv("ttl_bench", "k_exp")
@@ -764,7 +760,6 @@ mod tests {
             sql_res.result.records[0].get("key"),
             Some(&Value::text("k_live"))
         );
-
         store.persist().expect("persist");
         let manager = store.get_collection("ttl_bench").expect("manager");
         let root = store.collection_root_page("ttl_bench").expect("root");
@@ -801,7 +796,6 @@ mod tests {
             sql_backed.result.records[0].get("key"),
             Some(&Value::text("k_live"))
         );
-
         runtime
             .execute_query("KV PUT ttl_bench.k_exp = 'reborn'")
             .expect("rewrite expired key");

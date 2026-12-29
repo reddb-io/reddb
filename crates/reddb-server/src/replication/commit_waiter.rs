@@ -86,7 +86,6 @@ impl CommitWaiter {
         self.state.lock().expect("commit waiter mutex").parked = Some(tx);
         rx
     }
-
     #[inline]
     pub fn active_waiters(&self) -> usize {
         self.active_waiters.load(Ordering::Acquire)
@@ -496,7 +495,6 @@ mod tests {
         let w = Arc::new(CommitWaiter::new());
         assert_eq!(w.active_waiters(), 0);
         assert_eq!(w.sync_coalesce_target(1), 1);
-
         let mut handles = Vec::new();
         for _ in 0..4 {
             let w_clone = Arc::clone(&w);
@@ -513,7 +511,6 @@ mod tests {
             w.sync_coalesce_target(1) >= 4,
             "concurrent ack_n waiters must lift primary wave coalesce target"
         );
-
         w.record_replica_ack("r1", 10);
         for h in handles {
             assert_eq!(h.join().expect("waiter"), AwaitOutcome::Reached(1));
@@ -523,7 +520,6 @@ mod tests {
             w.sync_coalesce_target(1) >= 4,
             "burst hold window must bridge ACK wakeup -> next wave arrival"
         );
-
         w.note_primary_wave_outcome(1);
         w.note_primary_wave_outcome(1);
         assert_eq!(w.sync_coalesce_target(1), 1);

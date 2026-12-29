@@ -380,7 +380,6 @@ fn held_pages_are_listed_until_their_owner_is_known() {
     pager.hold_pages(&[u32::MAX]).expect_err("outside the file");
     let deferred = || pager.deferred_reclamation_pages().unwrap();
     assert_eq!(deferred(), (new[..5].to_vec(), Vec::new()));
-
     pager.complete_deferred_publication(&new[..5], &[]).unwrap();
     assert_eq!(pager.held_pages().unwrap(), new[..5]);
     pager.name_pages(&new[..2]).unwrap();
@@ -1432,7 +1431,6 @@ fn checkpoint_combines_only_adjacent_unpublished_pages() {
             f.fail_write_range = Some(start..start + 1);
         })
         .unwrap();
-
     for &id in &ids[..3] {
         let mut page = pager.read_page(id).unwrap();
         page.set_lsn(20);

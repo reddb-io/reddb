@@ -11,7 +11,6 @@ use crate::sql_lowering::{filter_to_expr, projection_to_select_item};
 impl<'a> Parser<'a> {
     pub fn parse_from_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::From)?;
-
         let mut table_query = if self.check(&Token::LParen) {
             self.advance()?;
             if self.check(&Token::Vector) {
@@ -73,7 +72,6 @@ impl<'a> Parser<'a> {
                 grouping_sets: Vec::new(),
             }
         };
-
         let asof = self.at_asof_join()?;
         if self.is_join_keyword() || asof {
             let mut join = self.parse_join_query(QueryExpr::Table(table_query))?;
@@ -83,18 +81,15 @@ impl<'a> Parser<'a> {
             }
             return self.with_checked_selects(join);
         }
-
         if self.consume(&Token::Where)? {
             let filter = self.parse_filter()?;
             table_query.where_expr = Some(filter_to_expr(&filter));
             table_query.filter = Some(filter);
         }
-
         if self.consume(&Token::Order)? {
             self.expect(Token::By)?;
             table_query.order_by = self.parse_order_by_list()?;
         }
-
         if let Some((limit, limit_param)) = self.parse_limit_clause()? {
             table_query.limit = limit;
             table_query.limit_param = limit_param;
@@ -102,7 +97,6 @@ impl<'a> Parser<'a> {
         if self.consume(&Token::Offset)? {
             (table_query.offset, table_query.offset_param) = self.parse_offset_rows()?;
         }
-
         if self.consume(&Token::Return)? {
             let (select_items, columns) = self.parse_select_items_and_projections(false)?;
             table_query.select_items = select_items;
@@ -171,7 +165,6 @@ impl<'a> Parser<'a> {
         if self.consume_ident_ci("asof")? {
             return self.parse_asof_join(left);
         }
-
         let join_type = if self.consume(&Token::Inner)? {
             self.expect(Token::Join)?;
             JoinType::Inner
@@ -218,7 +211,6 @@ impl<'a> Parser<'a> {
     ) -> Result<QueryExpr, ParseError> {
         let pattern = self.parse_graph_pattern()?;
         let alias = self.parse_join_rhs_alias()?;
-
         self.expect(Token::On)?;
         let on = self.parse_graph_join_condition()?;
         let (
@@ -329,7 +321,6 @@ impl<'a> Parser<'a> {
             };
             table = format!("{JOINED_SELECT}{name}");
         }
-
         let mut using_columns = Vec::new();
         let mut on_filters = Vec::new();
         let on = if matches!(join_type, JoinType::Cross) {
@@ -842,7 +833,6 @@ impl<'a> Parser<'a> {
         let right_first = self.expect_ident()?;
         self.expect(Token::Dot)?;
         let right_second = self.expect_ident()?;
-
         let right_field = if right_second == "id" {
             FieldRef::NodeId { alias: right_first }
         } else {
@@ -905,7 +895,6 @@ impl<'a> Parser<'a> {
                 conditions.push(filter);
             }
         }
-
         let is_right = |field: &FieldRef| {
             let FieldRef::TableColumn { table: name, .. } = field else {
                 return None;

@@ -1172,7 +1172,6 @@ impl RedDB {
         if self.store.get_collection(collection).is_none() {
             return Vec::new();
         }
-
         if let Some(index) = self.get_or_build_hnsw_index(collection, vector.len()) {
             let hnsw = index.read().unwrap_or_else(|e| e.into_inner());
             let results = hnsw.search(vector, k);
@@ -1181,7 +1180,6 @@ impl RedDB {
                 return mapped;
             }
         }
-
         self.similar_brute_force(collection, vector, k)
     }
 
@@ -1238,7 +1236,6 @@ impl RedDB {
     ) -> Option<Arc<RwLock<HnswIndex>>> {
         let manager = self.store.get_collection(collection)?;
         let live_count = manager.count();
-
         {
             let indexes = self
                 .vector_indexes
@@ -1250,7 +1247,6 @@ impl RedDB {
                 }
             }
         }
-
         let entities = manager.query_all(|_| true);
 
         let vectors: Vec<(u64, Vec<f32>)> = entities
@@ -1262,12 +1258,10 @@ impl RedDB {
                 _ => None,
             })
             .collect();
-
         const MIN_VECTORS_FOR_HNSW: usize = 100;
         if vectors.len() < MIN_VECTORS_FOR_HNSW {
             return None;
         }
-
         let config = crate::storage::engine::HnswConfig::with_m(16)
             .with_metric(crate::storage::engine::DistanceMetric::Cosine)
             .with_ef_construction(100)
@@ -1279,7 +1273,6 @@ impl RedDB {
         }
 
         let index = Arc::new(RwLock::new(hnsw));
-
         let mut indexes = self
             .vector_indexes
             .write()
@@ -1493,14 +1486,12 @@ impl RedDB {
         self.doc_bitmap_cache
             .get_or_init(|| Arc::new(crate::storage::doc_bitmap_cache::DocBitmapCache::new()))
     }
-
     #[inline]
     pub fn doc_bitmap_cache_bytes_in_use(&self) -> u64 {
         self.doc_bitmap_cache
             .get()
             .map_or(0, |cache| cache.bytes_in_use())
     }
-
     #[inline]
     pub fn doc_bitmap_cache_entries(&self) -> u64 {
         self.doc_bitmap_cache
@@ -1518,21 +1509,18 @@ impl RedDB {
         self.vector_sq8_cache
             .get_or_init(|| Arc::new(crate::storage::engine::vector_sq8::VectorSq8Cache::new()))
     }
-
     #[inline]
     pub fn vector_sq8_cache_bytes_in_use(&self) -> u64 {
         self.vector_sq8_cache
             .get()
             .map_or(0, |cache| cache.bytes_in_use())
     }
-
     #[inline]
     pub fn vector_sq8_cache_entries(&self) -> u64 {
         self.vector_sq8_cache
             .get()
             .map_or(0, |cache| cache.entries_count())
     }
-
     #[inline]
     pub fn vector_sq8_cache_vectors(&self) -> u64 {
         self.vector_sq8_cache
@@ -1603,7 +1591,6 @@ mod artifact_memory_tests {
         assert_ne!(after["changed"], before["changed"], "a row on disk");
         runtime.graceful_shutdown(false).expect("close");
         drop(runtime);
-
         let mut first_changes = Vec::new();
         for n in [1, 2] {
             let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("reopen");

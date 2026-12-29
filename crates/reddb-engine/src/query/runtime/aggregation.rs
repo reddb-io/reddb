@@ -663,7 +663,6 @@ impl CompiledAggPlan {
                 }
                 index
             });
-
             if group == AggStorageGroup::SumCount
                 && (func_name == "STDDEV" || func_name == "VARIANCE")
                 && idx < sum_count_needs_sq.len()
@@ -702,7 +701,6 @@ impl CompiledAggPlan {
             };
             proj_slots.push(ps);
         }
-
         for slot in &mut proj_slots {
             if let ProjSlot::SumCount(index) = slot {
                 if sum_count_needs_sq[*index] {
@@ -815,12 +813,10 @@ impl SlottedAggState {
             approx_top_k: vec![None; plan.n_approx_top_k],
         }
     }
-
     #[inline]
     pub fn sum_slot_count(&self) -> usize {
         self.sums.len()
     }
-
     #[inline]
     pub fn add_sum_int_sample(&mut self, slot: usize, value: i128) {
         add_exact_sum_int(
@@ -831,7 +827,6 @@ impl SlottedAggState {
         );
         self.sum_agg_counts[slot] += 1;
     }
-
     #[inline]
     pub fn add_sum_float_sample(&mut self, slot: usize, value: f64) {
         add_exact_sum_float(
@@ -842,7 +837,6 @@ impl SlottedAggState {
         );
         self.sum_agg_counts[slot] += 1;
     }
-
     #[inline]
     pub fn add_sum_int_batch(&mut self, slot: usize, sum: i128, count: u64) {
         if count == 0 {
@@ -856,7 +850,6 @@ impl SlottedAggState {
         );
         self.sum_agg_counts[slot] += count;
     }
-
     #[inline]
     pub fn set_sum_int(&mut self, slot: usize, sum: i128, count: u64) {
         if count == 0 {
@@ -871,7 +864,6 @@ impl SlottedAggState {
             self.sum_agg_counts[slot] = count;
         }
     }
-
     #[inline]
     pub fn set_sum_float(&mut self, slot: usize, sum: f64, count: u64) {
         if count == 0 {
@@ -886,14 +878,12 @@ impl SlottedAggState {
             self.sum_agg_counts[slot] = count;
         }
     }
-
     #[inline]
     pub fn fill_sum_int(&mut self, sum: i128, count: u64) {
         for slot in 0..self.sums.len() {
             self.set_sum_int(slot, sum, count);
         }
     }
-
     #[inline]
     pub fn fill_sum_float(&mut self, sum: f64, count: u64) {
         if count == 0 {
@@ -908,7 +898,6 @@ impl SlottedAggState {
             self.sum_agg_counts.fill(count);
         }
     }
-
     #[inline]
     pub fn spill_sums(&self) -> (&[f64], &[i128], &[bool]) {
         (&self.sums, &self.sum_ints, &self.sum_has_float)

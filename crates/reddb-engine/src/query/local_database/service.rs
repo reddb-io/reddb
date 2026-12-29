@@ -128,7 +128,6 @@ fn send_forbidden(mut stream: TcpStream) -> std::io::Result<()> {
     stream
         .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
     stream.shutdown(std::net::Shutdown::Write)?;
-
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut body = stream.take(REQUEST_BYTES_MAX as u64);
     let mut discard = Zeroizing::new([0u8; 8192]);

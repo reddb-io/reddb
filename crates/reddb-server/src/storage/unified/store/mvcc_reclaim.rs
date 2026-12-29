@@ -306,7 +306,6 @@ impl UnifiedStore {
             usize::MAX,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reclaim_mvcc_tick_with(
         &self,
@@ -557,7 +556,6 @@ impl UnifiedStore {
 
             #[cfg(test)]
             slice_test_hooks::record_slice(slice_started.elapsed().as_micros() as u64);
-
             publication.unlock_fair();
             #[cfg(test)]
             slice_test_hooks::run_between_slices(slice_index);
@@ -788,7 +786,6 @@ mod tests {
             }
             return;
         }
-
         let started = std::sync::Barrier::new(2);
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -1121,7 +1118,6 @@ mod tests {
         runtime
             .execute_query("CREATE TABLE b102_churn (id INT PRIMARY KEY, payload TEXT)")
             .expect("create table");
-
         let payload = "p".repeat(256);
         let mut next_id = 1i64;
         for _ in 0..10 {
@@ -1202,7 +1198,6 @@ mod tests {
 
         let slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get());
         slice_test_hooks::reset();
-
         assert!(
             cursor.finished(),
             "cursor must complete cleanly under concurrent writers"
@@ -1294,7 +1289,6 @@ mod tests {
                 "expected multi-slice execution inside an idle tick, got max={max_tick_slices}"
             );
         }
-
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b102_idle.rdb");
         let options = RedDBOptions::persistent(&path)
@@ -1370,7 +1364,6 @@ mod tests {
             runtime.checkpoint().expect("checkpoint after idle drain");
             runtime.graceful_shutdown(true).expect("shutdown idle");
         }
-
         let reopened = RedDBRuntime::with_options(options).expect("reopen idle");
         let check = reopened
             .execute_query("SELECT COUNT(*) AS c FROM b102_idle WHERE n = 1")
@@ -1400,7 +1393,6 @@ mod tests {
             snapshots.commit(xid_old);
             let xid_mid = snapshots.begin();
             snapshots.commit(xid_mid);
-
             for id in 1..=180u64 {
                 let mut entity = UnifiedEntity::table_row(
                     EntityId::new(id),
@@ -1414,7 +1406,6 @@ mod tests {
                 store.insert("rows", entity).unwrap();
             }
             store.persist().unwrap();
-
             slice_test_hooks::reset();
             slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(32));
             let dynamic_cutoff = Arc::new(std::sync::atomic::AtomicU64::new(xid_mid + 1));
@@ -1441,7 +1432,6 @@ mod tests {
                 )
                 .unwrap();
             slice_test_hooks::reset();
-
             assert!(
                 (1..=32).contains(&reclaimed_first),
                 "slice 0 must reclaim between 1 and 32 rows and slice 1+ must revalidate narrowed cutoff, got {reclaimed_first}"
@@ -1451,7 +1441,6 @@ mod tests {
                 180 - reclaimed_first,
                 "remaining protected dead rows + 20 live rows must remain intact"
             );
-
             let mut cursor2 = store.mvcc_reclaim_cursor("rows".into()).unwrap();
             let mut reclaimed_rest = 0usize;
             for _ in 0..16 {
@@ -1469,7 +1458,6 @@ mod tests {
         }
         let reopened = UnifiedStore::open_with_config(&path, config).unwrap();
         assert_eq!(reopened.get_collection("rows").unwrap().count(), 20);
-
         let runtime = fixture();
         let vals = (1..=100)
             .map(|id| format!("({id}, 0)"))

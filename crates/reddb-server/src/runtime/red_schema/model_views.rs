@@ -575,7 +575,6 @@ pub(super) fn timeseries_writes_snapshot(
             None => BUCKET_SIZES_MS.to_vec(),
         };
         active_sizes.sort();
-
         let buckets: BTreeMap<(u64, u64), u64> = manager.fold_entities_parallel(
             BTreeMap::new,
             |mut local, entity| {

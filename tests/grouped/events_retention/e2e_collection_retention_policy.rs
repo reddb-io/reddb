@@ -15,12 +15,10 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
         query: "CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true".into(),
     })
     .expect("create events table");
-
     q.execute(ExecuteQueryInput {
         query: "INSERT INTO events (id, msg) VALUES (1, 'hello')".into(),
     })
     .expect("insert row");
-
     q.execute(ExecuteQueryInput {
         query: "ALTER COLLECTION events SET RETENTION 1 s".into(),
     })
@@ -38,7 +36,6 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
         0,
         "expired rows should be hidden by the lazy-on-scan filter"
     );
-
     rt.sweep_retention_tick(1_000);
 
     q.execute(ExecuteQueryInput {
@@ -117,7 +114,6 @@ fn retention_policy_persists_across_restart() {
             Some(7 * 86_400_000),
             "WAL replay must rehydrate the retention policy"
         );
-
         let q = &rt;
         let result = q
             .execute(ExecuteQueryInput {

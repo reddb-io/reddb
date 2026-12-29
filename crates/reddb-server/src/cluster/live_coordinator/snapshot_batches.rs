@@ -318,7 +318,6 @@ mod tests {
         }
         assert_eq!(streamed, expected);
         assert!(iter.next().is_none());
-
         let err = stream(vec![row(1, 20), row(2, 1024)], header(), 1024)
             .err()
             .expect("oversized late row must reject before chunk 0");

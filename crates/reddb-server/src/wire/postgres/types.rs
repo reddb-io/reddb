@@ -533,7 +533,6 @@ mod tests {
             pg_param_to_param_value(PgOid::Json.as_u32(), 1, Some(br#"{"ok":true}"#)).unwrap(),
             ParamValue::Json(br#"{"ok":true}"#.to_vec())
         );
-
         assert_eq!(
             pg_param_to_param_value(PgOid::Date.as_u32(), 1, Some(&0i32.to_be_bytes())).unwrap(),
             ParamValue::Text("2000-01-01".to_string())
@@ -547,7 +546,6 @@ mod tests {
             .unwrap(),
             ParamValue::Text("14:30:00".to_string())
         );
-
         assert_eq!(
             value_to_pg_wire_bytes(&Value::Float(f64::INFINITY)).as_deref(),
             Some(b"Infinity".as_slice())
@@ -560,12 +558,10 @@ mod tests {
             value_to_pg_wire_bytes(&Value::Float(f64::NAN)).as_deref(),
             Some(b"NaN".as_slice())
         );
-
         assert_eq!(
             value_to_pg_wire_bytes(&Value::Vector(vec![1.0, -0.5])).as_deref(),
             Some(b"[1,-0.5]".as_slice())
         );
-
         let int_arr = Value::Array(vec![Value::BigInt(1), Value::Null, Value::Integer(3)]);
         assert_eq!(PgOid::from_value(&int_arr), PgOid::Int8Array);
         assert_eq!(

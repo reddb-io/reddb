@@ -122,7 +122,6 @@ fn sql_insert_stores_json_document_and_get_by_id_returns_it() {
     let rid = rid_field(inserted_record);
     assert_eq!(text_field(inserted_record, "event_type"), "login");
     assert_eq!(number_field(inserted_record, "attempts"), 2.0);
-
     let by_id = rt
         .execute_query(&format!(
             "SELECT event_type, attempts FROM issue540_sql_events WHERE rid = {rid}"

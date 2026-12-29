@@ -260,7 +260,6 @@ impl RoutingTable {
 
         if let Some(idx) = target_idx {
             let target = &self.replicas[idx];
-
             if target.last_applied_lsn >= bookmark.commit_lsn() {
                 return RouteDecision {
                     endpoint: Endpoint {
@@ -271,7 +270,6 @@ impl RoutingTable {
                     waited: Duration::ZERO,
                 };
             }
-
             let addr = target.addr.clone();
             let region = target.region.clone();
             while waiter.elapsed() < opts.deadline {
@@ -284,10 +282,8 @@ impl RoutingTable {
                     };
                 }
             }
-
             return self.fall_back(bookmark, Some(idx), waiter.elapsed());
         }
-
         self.fall_back(bookmark, None, waiter.elapsed())
     }
 
@@ -499,13 +495,10 @@ mod tests {
         let bookmark = BookmarkTarget::new(1, 100);
         let reads = table.read_endpoints(bookmark);
         assert_eq!(reads.len(), 3);
-
         assert_eq!(reads[0].frontier_lsn, 200);
         assert!(reads[0].bookmark_eligible);
-
         assert_eq!(reads[1].frontier_lsn, 90);
         assert!(!reads[1].bookmark_eligible);
-
         assert!(reads[2].frontier_lsn >= 100);
         assert!(!reads[2].healthy);
         assert!(!reads[2].bookmark_eligible);

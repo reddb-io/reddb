@@ -198,7 +198,6 @@ fn http_patch_array_positional_path_rejected_with_clear_error() {
         message.contains("replace the array") || message.contains("full document body"),
         "error must point to the supported alternative: {body}"
     );
-
     let fetched = fetch_document(&addr, "issue552_array_position", id);
     assert_eq!(
         fetched["data"]["named"]["body"]["tags"],
@@ -225,7 +224,6 @@ fn sql_update_documents_set_creates_missing_top_level_body_field() {
         )
         .expect("UPDATE SET should succeed");
     assert_eq!(updated.affected_rows, 1);
-
     let selected = rt
         .execute_query(
             "SELECT event_type, attempts, status FROM issue552_sql_patch WHERE event_type = 'login'",

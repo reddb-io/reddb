@@ -95,7 +95,6 @@ fn unlock_all_drops_every_held_lock() {
         Value::Integer(n) => assert_eq!(*n, 3, "released 3 locks"),
         other => panic!("expected integer count, got {other:?}"),
     }
-
     set_current_connection_id(702);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(10)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(20)"));
@@ -110,7 +109,6 @@ fn blocking_advisory_lock_waits_for_release() {
 
     set_current_connection_id(801);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(99)"));
-
     let rt_c = Arc::clone(&rt);
     let handle = thread::spawn(move || {
         set_current_connection_id(802);
@@ -126,7 +124,6 @@ fn blocking_advisory_lock_waits_for_release() {
         };
         worker_owned
     });
-
     thread::sleep(Duration::from_millis(100));
     set_current_connection_id(801);
     assert!(eval_bool(&rt, "SELECT pg_advisory_unlock(99)"));

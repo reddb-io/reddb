@@ -105,7 +105,6 @@ impl CsvImporter {
         .collect::<Result<Vec<_>, _>>()
         .map_err(CsvError::Parse)?;
         let mut iter = records.into_iter();
-
         let headers: Vec<String> = if self.config.has_header {
             match iter.next() {
                 Some(row) => row

@@ -67,7 +67,6 @@ fn seed_graph(rt: &RedDBRuntime) {
 #[test]
 fn catalog_advertises_graph_actions() {
     use reddb::auth::action_catalog::{is_valid_action, lookup};
-
     for action in &[
         "graph:read",
         "graph:traverse",
@@ -192,7 +191,6 @@ fn algorithm_run_requires_dedicated_grant() {
     }));
     assert!(err.contains("action=`graph:algorithm:run`"), "got {err}");
     assert!(err.contains("resource=`graph:*`"), "got {err}");
-
     attach_alice_policy(
         &store,
         "graph-algo-run",

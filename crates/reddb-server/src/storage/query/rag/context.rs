@@ -53,7 +53,6 @@ impl RetrievalContext {
             self.overall_relevance = 0.0;
             return;
         }
-
         let total_weight: f32 = (1..=self.chunks.len()).map(|i| 1.0 / i as f32).sum();
 
         let weighted_sum: f32 = self
@@ -207,9 +206,7 @@ impl ContextChunk {
 
     pub fn to_text(&self) -> String {
         let mut parts = Vec::new();
-
         parts.push(format!("[{}]", self.source.name()));
-
         if let Some(ref id) = self.entity_id {
             if let Some(entity_type) = self.entity_type {
                 parts.push(format!("{:?}:{}", entity_type, id));
@@ -217,9 +214,7 @@ impl ContextChunk {
                 parts.push(format!("id:{}", id));
             }
         }
-
         parts.push(format!("relevance:{:.2}", self.relevance));
-
         format!("{}: {}", parts.join(" "), self.content)
     }
 }
@@ -347,7 +342,6 @@ mod tests {
 
         assert_eq!(context.len(), 3);
         assert!(context.overall_relevance > 0.0);
-
         let top = context.top_chunk().unwrap();
         assert!(matches!(top.source, ChunkSource::Vector(_)));
     }
@@ -360,7 +354,6 @@ mod tests {
         context.add_chunk(ContextChunk::new("C", ChunkSource::Graph, 0.25));
 
         context.calculate_overall_relevance();
-
         assert!(context.overall_relevance > 0.25);
         assert!(context.overall_relevance < 1.0);
     }

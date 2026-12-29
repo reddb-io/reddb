@@ -83,7 +83,6 @@ impl CliContext {
         if self.wants_json() {
             return OutputFormat::Json;
         }
-
         let format_str = self
             .get_flag("output")
             .or_else(|| self.get_flag("o"))

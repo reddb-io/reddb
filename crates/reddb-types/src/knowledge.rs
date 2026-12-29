@@ -204,7 +204,6 @@ config, and RQL-tabular collections) layered over one logical type system.\n\n",
         "This reference is generated from the `reddb-io-types` function, operator, and \
 cast catalogs. Do not edit by hand — regenerate from the engine.\n\n",
     );
-
     out.push_str(&format!("## Value types ({})\n\n", types.len()));
     out.push_str(
         "Every concrete value type the engine's type-system authorities reference, \
@@ -224,12 +223,10 @@ grouped by coercion category:\n\n",
         out.push_str(&render_code_list(&names));
         out.push_str("\n\n");
     }
-
     out.push_str(&format!("## Operators ({})\n\n", operators.len()));
     out.push_str("The type system resolves these built-in operators:\n\n");
     out.push_str(&render_code_list(&operators));
     out.push_str("\n\n");
-
     out.push_str(&format!("## Implicit casts ({})\n\n", casts.len()));
     out.push_str(
         "Lossless widenings the engine inserts silently — usable anywhere without an \
@@ -239,7 +236,6 @@ explicit `CAST`:\n\n",
         out.push_str(&format!("- `{src}` → `{target}`\n"));
     }
     out.push('\n');
-
     out.push_str("## Multi-model map\n\n");
     out.push_str(
         "RedDB stores several paradigms over the value-type catalog above. Each \
@@ -259,7 +255,6 @@ paradigm's `Type families` point back into that catalog by category:\n\n",
             render_code_list(&families)
         ));
     }
-
     while out.ends_with("\n\n") {
         out.pop();
     }

@@ -135,7 +135,6 @@ pub fn canonical_value_corpus() -> Vec<Value> {
 
 pub fn run_typed_workload(dir: &Path, seed: u64) -> io::Result<TypedModel> {
     let mut rng = SplitMix64::new(seed ^ 0x5641_4C5F_4551);
-
     let mut corpus = canonical_value_corpus();
     shuffle(&mut corpus, &mut rng);
 
@@ -203,7 +202,6 @@ pub fn run_typed_workload(dir: &Path, seed: u64) -> io::Result<TypedModel> {
             generation += 1;
         }
     }
-
     write_superblock(&sb_path, generation, tx_id)?;
 
     Ok(TypedModel {
@@ -234,7 +232,6 @@ pub fn recover_committed_values(dir: &Path) -> Result<Vec<RecoveredTx>, Equivale
 
     let mut committed = Vec::new();
     let mut open: Option<(u64, Vec<Value>)> = None;
-
     loop {
         let record_start = usize::try_from(reader.position())
             .map_err(|error| EquivalenceError::WalUnreadable(error.to_string()))?;
@@ -364,7 +361,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let model = run_typed_workload(dir.path(), 55).unwrap();
         let wal_bytes = std::fs::read(dir.path().join(WAL_FILE_NAME)).unwrap();
-
         for tx in &model.txs {
             for cut in [tx.commit_end_offset, tx.commit_end_offset - 1] {
                 let crashed = tempfile::tempdir().unwrap();

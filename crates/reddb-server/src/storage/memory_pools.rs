@@ -44,27 +44,22 @@ impl PaddedAtomicU64 {
     const fn new(value: u64) -> Self {
         Self(AtomicU64::new(value))
     }
-
     #[inline]
     fn load(&self, order: Ordering) -> u64 {
         self.0.load(order)
     }
-
     #[inline]
     fn store(&self, value: u64, order: Ordering) {
         self.0.store(value, order);
     }
-
     #[inline]
     fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
         self.0.fetch_add(value, order)
     }
-
     #[inline]
     fn fetch_sub(&self, value: u64, order: Ordering) -> u64 {
         self.0.fetch_sub(value, order)
     }
-
     #[inline]
     fn fetch_update<F>(&self, set_order: Ordering, fetch_order: Ordering, f: F) -> Result<u64, u64>
     where
@@ -72,7 +67,6 @@ impl PaddedAtomicU64 {
     {
         self.0.fetch_update(set_order, fetch_order, f)
     }
-
     #[inline]
     fn compare_exchange_weak(
         &self,
@@ -100,7 +94,6 @@ impl ThreadPoolLedger {
             deltas: [0; MEMORY_POOL_COUNT],
         }
     }
-
     #[inline]
     fn slot_for(&mut self, accounting_id: u64) -> &mut [i64; MEMORY_POOL_COUNT] {
         if self.accounting_id != accounting_id {
@@ -126,7 +119,6 @@ impl QueryBufferLeaseLedger {
             epoch: PaddedAtomicU64::new(1),
         }
     }
-
     #[inline]
     fn return_query_buffer_bytes(&self, bytes: u64) {
         if bytes == 0 {
@@ -151,22 +143,18 @@ impl SharedCommittedBytes {
     fn new(accounting_id: u64) -> Self {
         Self(Arc::new(QueryBufferLeaseLedger::new(accounting_id)))
     }
-
     #[inline]
     fn load(&self, order: Ordering) -> u64 {
         self.0.committed.load(order)
     }
-
     #[inline]
     fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
         self.0.committed.fetch_add(value, order)
     }
-
     #[inline]
     fn fetch_sub(&self, value: u64, order: Ordering) -> u64 {
         self.0.committed.fetch_sub(value, order)
     }
-
     #[inline]
     fn compare_exchange_weak(
         &self,
@@ -179,17 +167,14 @@ impl SharedCommittedBytes {
             .committed
             .compare_exchange_weak(current, new, success, failure)
     }
-
     #[inline]
     fn epoch(&self) -> u64 {
         self.0.epoch.load(Ordering::Acquire)
     }
-
     #[inline]
     fn bump_epoch(&self) {
         self.0.epoch.fetch_add(1, Ordering::Release);
     }
-
     #[inline]
     fn close(&self) {
         self.0.epoch.store(u64::MAX, Ordering::Release);
@@ -439,7 +424,6 @@ impl BudgetShares {
             policy,
             share_bytes,
         };
-
         assert!(
             shares.total_share_bytes() <= budget_bytes,
             "invariant: Σ(shares) = {} exceeds budget {budget_bytes}",
@@ -605,17 +589,14 @@ impl MemoryAccounting {
             admission_non_query_bytes: parking_lot::Mutex::new(0),
         }
     }
-
     #[inline]
     pub fn effective_ledger_slack_bytes(&self) -> u64 {
         self.effective_ledger_slack_bytes
     }
-
     #[inline]
     pub fn ledger_flushes_total(&self) -> u64 {
         self.ledger_flushes_total.load(Ordering::Relaxed)
     }
-
     #[inline]
     pub fn thread_ledger_guard(&self) -> ThreadLedgerGuard<'_> {
         ThreadLedgerGuard { accounting: self }
@@ -713,7 +694,6 @@ impl MemoryAccounting {
         self.observe_total_used(projected_total);
         true
     }
-
     #[inline]
     pub fn elastic_accel_bytes(&self) -> u64 {
         self.elastic_accel_bytes.load(Ordering::Relaxed)
@@ -1038,7 +1018,6 @@ impl MemoryAccounting {
             global.saturating_sub(local.unsigned_abs())
         }
     }
-
     #[inline]
     fn take_thread_delta(&self, pool: MemoryPool) -> i64 {
         let id = self.accounting_id;
@@ -1052,7 +1031,6 @@ impl MemoryAccounting {
             }
         })
     }
-
     #[inline]
     fn apply_signed_delta(&self, pool: MemoryPool, delta: i64) {
         if delta > 0 {
@@ -1087,7 +1065,6 @@ impl MemoryAccounting {
             self.admission_committed_bytes.bump_epoch();
         }
     }
-
     #[inline]
     fn tls_query_lease_eligible(&self, bytes: u64) -> bool {
         self.elastic_borrowing_enabled
@@ -1096,7 +1073,6 @@ impl MemoryAccounting {
             && self.working_set_quarters() == 4
             && !self.governor_borrowing_paused.load(Ordering::Relaxed)
     }
-
     #[inline]
     pub(crate) fn has_plenty_of_room(&self, bytes: u64) -> bool {
         let budget = self.budget.resolved_bytes;
@@ -1104,21 +1080,18 @@ impl MemoryAccounting {
         budget > TLS_QUERY_BUFFER_MIN_BUDGET_BYTES
             && committed.saturating_add(bytes) <= budget - budget / 4
     }
-
     #[inline]
     pub(crate) fn has_room_for_sure(&self, bytes: u64) -> bool {
         let budget = self.budget.resolved_bytes;
         let committed = self.admission_committed_bytes.load(Ordering::Relaxed);
         committed.saturating_add(bytes) <= budget - budget / 16
     }
-
     #[inline]
     fn tls_headroom_ample(&self) -> bool {
         let budget = self.budget.resolved_bytes;
         let committed = self.admission_committed_bytes.load(Ordering::Relaxed);
         budget.saturating_sub(committed) >= budget / 4
     }
-
     #[inline]
     fn query_buffer_live_bytes(&self) -> u64 {
         let live = self.query_buffer_stripes.iter().fold(0u64, |sum, stripe| {
@@ -1148,14 +1121,12 @@ impl MemoryAccounting {
             }
         }
     }
-
     #[inline]
     fn record_query_buffer_charge(&self, bytes: u64) {
         self.query_buffer_stripes[current_query_buffer_stat_stripe()]
             .charged
             .fetch_add(bytes, Ordering::Relaxed);
     }
-
     #[inline]
     fn record_query_buffer_release(&self, bytes: u64) {
         self.query_buffer_stripes[current_query_buffer_stat_stripe()]
@@ -1172,7 +1143,6 @@ impl MemoryAccounting {
             .saturating_add(self.elastic_accel_bytes());
         committed.saturating_sub(accounted)
     }
-
     #[inline]
     pub(crate) fn try_charge_query_buffer(&self, bytes: u64) -> bool {
         if bytes == 0 {
@@ -1288,7 +1258,6 @@ impl MemoryAccounting {
         }
         true
     }
-
     #[inline]
     pub(crate) fn release_query_buffer(&self, bytes: u64) {
         if bytes == 0 {
@@ -1346,7 +1315,6 @@ impl MemoryAccounting {
     pub fn share_bytes(&self, pool: MemoryPool) -> u64 {
         self.shares.share_bytes(pool)
     }
-
     #[inline]
     pub(crate) fn admission_committed_bytes(&self) -> u64 {
         self.admission_committed_bytes.load(Ordering::Acquire)
@@ -1618,7 +1586,6 @@ mod tests {
         let accounting = MemoryAccounting::new(budget(64 * MIB), DeployProfile::Embedded);
         accounting.charge(MemoryPool::QueryBuffers, 64 * MIB);
         assert!(!accounting.try_charge_query_buffer(1));
-
         accounting.release(MemoryPool::QueryBuffers, 65 * MIB);
         assert!(!accounting.try_charge_query_buffer(64 * MIB + 1));
         assert!(accounting.try_charge_query_buffer(64 * MIB));
@@ -1673,7 +1640,6 @@ mod tests {
             .map(|&p| accounting.floor_bytes(p))
             .sum();
         assert!(seg_ceiling + other_floors + reserve <= 1 * GIB);
-
         let borrow_target = seg_share + 64 * MIB;
         assert!(accounting.try_borrow_elastic(MemoryPool::SegmentArena, borrow_target));
         assert_eq!(
@@ -1683,7 +1649,6 @@ mod tests {
         let snap = accounting.elastic_snapshot();
         let seg_row = snap[MemoryPool::SegmentArena.index()];
         assert_eq!(seg_row.borrowed_bytes, 64 * MIB);
-
         let huge = 1 * GIB;
         assert!(!accounting.try_borrow_elastic(MemoryPool::PageCache, huge));
     }
@@ -1711,13 +1676,11 @@ mod tests {
     fn governor_posture_expands_greedy_ceiling_and_pauses_under_yielding_pressure() {
         let accounting = MemoryAccounting::new(budget(1 * GIB), DeployProfile::Embedded);
         let balanced_ceiling = accounting.elastic_ceiling_bytes(MemoryPool::SegmentArena);
-
         accounting.apply_governor_posture(1_500, false);
         assert!(!accounting.elastic_borrowing_paused());
         let greedy_ceiling = accounting.elastic_ceiling_bytes(MemoryPool::SegmentArena);
         assert!(greedy_ceiling > balanced_ceiling);
         assert!(greedy_ceiling + accounting.elastic_reserve_bytes() <= 1 * GIB);
-
         accounting.apply_governor_posture(3_000, true);
         assert!(accounting.elastic_borrowing_paused());
         assert_eq!(
@@ -1725,7 +1688,6 @@ mod tests {
             accounting.share_bytes(MemoryPool::SegmentArena)
         );
         assert!(!accounting.try_borrow_elastic(MemoryPool::SegmentArena, 4096));
-
         let sl = MemoryAccounting::new(budget(256 * MIB), DeployProfile::Serverless);
         sl.apply_governor_posture(1_500, false);
         assert!(sl.elastic_borrowing_paused());
@@ -1755,7 +1717,6 @@ mod tests {
             }
             assert_eq!(accounting.ledger_flushes_total(), 0);
             assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
-
             accounting.charge_batched(MemoryPool::SegmentArena, 512 * 1024);
             assert_eq!(accounting.ledger_flushes_total(), 0);
             assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), 0);
@@ -1763,11 +1724,9 @@ mod tests {
                 accounting.used_bytes_with_local_slack(MemoryPool::SegmentArena),
                 512 * 1024
             );
-
             accounting.charge_batched(MemoryPool::SegmentArena, 512 * 1024);
             assert_eq!(accounting.ledger_flushes_total(), 1);
             assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), MIB);
-
             accounting.charge_batched(MemoryPool::SegmentArena, 128 * 1024);
             assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), MIB);
         }
@@ -1822,13 +1781,11 @@ mod tests {
         let sl = BudgetShares::resolve_adaptive(budget(256 * MIB), DeployProfile::Serverless);
         assert_eq!(sl.policy().basis_points(MemoryPool::PageCache), 250);
         assert!(sl.total_share_bytes() <= 256 * MIB);
-
         let mid = BudgetShares::resolve_adaptive(budget(8 * GIB), DeployProfile::Cluster);
         assert_eq!(mid.policy().basis_points(MemoryPool::PageCache), 4_500);
         assert_eq!(mid.policy().basis_points(MemoryPool::QueryBuffers), 1_000);
         assert_eq!(mid.policy().total_basis_points(), 9_500);
         assert!(mid.total_share_bytes() <= 8 * GIB);
-
         for big in [32 * GIB, 128 * GIB] {
             let shares = BudgetShares::resolve_adaptive(budget(big), DeployProfile::Cluster);
             assert_eq!(shares.policy().basis_points(MemoryPool::PageCache), 6_500);
@@ -1959,30 +1916,25 @@ mod tests {
         let acc = MemoryAccounting::new(budget(GIB), DeployProfile::Cluster);
         let reserve = acc.elastic_reserve_bytes();
         let usable = GIB - reserve;
-
         assert!(acc.try_reserve_elastic_accel(64 * MIB, 128 * MIB));
         assert_eq!(acc.elastic_accel_bytes(), 64 * MIB);
         assert_eq!(acc.total_used_bytes(), 64 * MIB);
-
         assert!(acc.try_charge_query_buffer(32 * MIB));
         acc.report(MemoryPool::SegmentArena, 128 * MIB);
         acc.reconcile_non_query_admission(128 * MIB);
         assert_eq!(acc.elastic_accel_bytes(), 64 * MIB);
         assert_eq!(acc.used_bytes(MemoryPool::QueryBuffers), 32 * MIB);
         assert_eq!(acc.total_used_bytes(), (128 + 32 + 64) * MIB);
-
         let remaining_to_budget = GIB - (128 + 32 + 64) * MIB;
         assert!(!acc.try_reserve_mutation_growth(remaining_to_budget + 1));
         assert!(!acc.try_charge_query_buffer(remaining_to_budget + 1));
         assert!(acc.try_reserve_mutation_growth(remaining_to_budget));
         assert!(!acc.try_reserve_elastic_accel(64 * 1024, 128 * MIB));
-
         acc.report(MemoryPool::SegmentArena, 0);
         acc.reconcile_non_query_admission(0);
         let huge = usable;
         assert!(!acc.try_reserve_elastic_accel(huge, GIB));
         assert!(!acc.try_borrow_elastic(MemoryPool::SegmentArena, huge));
-
         acc.release_elastic_accel(64 * MIB);
         acc.release_query_buffer(32 * MIB);
         assert_eq!(acc.elastic_accel_bytes(), 0);
@@ -2000,7 +1952,6 @@ mod tests {
         acc.release_query_buffer(0);
         assert_eq!(acc.used_bytes(MemoryPool::QueryBuffers), 0);
         assert_eq!(acc.admission_committed_bytes.load(Ordering::Acquire), 0);
-
         {
             let _held = acc.admission_non_query_bytes.lock();
             let acc_clone = Arc::clone(&acc);
@@ -2014,7 +1965,6 @@ mod tests {
                 .join()
                 .expect("lock-free query buffer charge/release must not block on non-query mutex");
         }
-
         let tight = Arc::new(MemoryAccounting::new(
             budget(4 * MIB),
             DeployProfile::Cluster,
@@ -2147,7 +2097,6 @@ mod tests {
     fn b105_tls_query_buffer_lease_scales_and_bypasses_tight_budgets() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
-
         for (cap, profile) in [
             (256 * MIB, DeployProfile::Cluster),
             (64 * MIB, DeployProfile::Embedded),
@@ -2162,7 +2111,6 @@ mod tests {
             assert_eq!(acc.tls_query_buffer_leased_bytes(), 0);
             assert_eq!(acc.admission_committed_bytes.load(Ordering::Acquire), 0);
         }
-
         let large = Arc::new(MemoryAccounting::new(budget(GIB), DeployProfile::Cluster));
         let bar = Arc::new(std::sync::Barrier::new(8));
         let mut workers = Vec::with_capacity(8);
@@ -2187,7 +2135,6 @@ mod tests {
         assert_eq!(large.used_bytes(MemoryPool::QueryBuffers), 0);
         assert_eq!(large.tls_query_buffer_leased_bytes(), 0);
         assert_eq!(large.admission_committed_bytes.load(Ordering::Acquire), 0);
-
         let a_ref = Arc::clone(&large);
         let (tx, rx) = std::sync::mpsc::channel();
         let t_a = std::thread::spawn(move || {
@@ -2204,7 +2151,6 @@ mod tests {
         assert_eq!(large.used_bytes(MemoryPool::QueryBuffers), 0);
         assert_eq!(large.tls_query_buffer_leased_bytes(), 0);
         assert_eq!(large.admission_committed_bytes.load(Ordering::Acquire), 0);
-
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);
         assert_eq!(
@@ -2224,7 +2170,6 @@ mod tests {
             large.admission_committed_bytes.load(Ordering::Acquire),
             800 * MIB
         );
-
         large.reconcile_non_query_admission(0);
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);

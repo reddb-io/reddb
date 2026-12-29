@@ -307,7 +307,6 @@ mod tests {
             )
             .unwrap();
         assert!(entry.managed, "draft.managed must propagate to entry");
-
         let unmanaged = reg
             .register(
                 &store,
@@ -667,7 +666,6 @@ mod tests {
                 other => panic!("expected Deny for {key}, got {other:?}"),
             }
         }
-
         let d = gate.check_write(&store, &alice, &ctx, "red.config.storage.tier");
         assert!(
             matches!(d, ManagedConfigDecision::PassThrough { .. }),

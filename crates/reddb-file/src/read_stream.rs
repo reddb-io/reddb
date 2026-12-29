@@ -384,7 +384,6 @@ mod linux_uring {
 
     const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
     const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
-
     const IORING_OP_NOP: u8 = 0;
     const IORING_OP_READ: u8 = 22;
 
@@ -478,7 +477,6 @@ mod linux_uring {
         cq_cqes_off: usize,
         max_batch: usize,
     }
-
     unsafe impl Send for IoUringReadRing {}
 
     impl Drop for IoUringReadRing {
@@ -623,7 +621,6 @@ mod linux_uring {
                     .min(RING_ENTRIES as usize)
                     .max(1),
             };
-
             let nop = IoUringSqe {
                 opcode: IORING_OP_NOP,
                 user_data: 1,
@@ -1016,7 +1013,6 @@ mod tests {
         assert_eq!(planner.record_hit(), 2);
         assert_eq!(planner.record_hit(), 1);
         assert_eq!(planner.record_hit(), 1);
-
         planner.record_miss(15);
         planner.record_miss(16);
         planner.record_miss(17);
@@ -1028,7 +1024,6 @@ mod tests {
     fn combine_distance_caps_contiguous_runs_at_128kib_independently_of_readahead() {
         let cfg_4k = ReadStreamConfig::new(32, 64, 4096);
         assert_eq!(cfg_4k.effective_combine_pages(), 32);
-
         let cfg_16k = ReadStreamConfig::new(24, 32, 16 * 1024);
         assert_eq!(cfg_16k.effective_combine_pages(), 8);
 
@@ -1158,7 +1153,6 @@ mod tests {
             }
             None => panic!("expected active backend kind"),
         }
-
         let before_hit = planner.current_distance();
         assert!(before_hit > 1);
         planner.record_hit();

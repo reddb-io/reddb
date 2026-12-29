@@ -623,14 +623,12 @@ mod tests {
         let trace = schedule.trace("ok");
         assert_eq!(trace.actual_steps.len(), all_points.len());
         assert!(trace.to_string().contains("seed=42"));
-
         let replay_ok = ReplaySchedule::from_trace(&trace);
         for (idx, &point) in all_points.iter().enumerate() {
             let got = replay_ok.arrive(Step::new(0, point, 0));
             assert_eq!(got, trace.decisions[idx].1);
         }
         replay_ok.verify_complete().expect("exact replay must pass");
-
         let replay_bad = ReplaySchedule::from_trace(&trace);
         let _ = replay_bad.arrive(Step::new(0, Point::MirrorStaged, 0));
         let err = replay_bad
@@ -668,7 +666,6 @@ mod tests {
                 Decision::Continue
             );
         });
-
         ctrl.expect_and_decide(Step::new(1, Point::ProofReady, 0), Decision::Continue)
             .expect("step a1");
         ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
@@ -684,7 +681,6 @@ mod tests {
 
         let observed = order.lock().clone();
         assert_eq!(observed, vec!["a1-advanced", "a0-after-cutover", "a0-done"]);
-
         let mut hang_ctrl = ChannelSimController::new(
             SimConfig::new("hang_dump", 99, "no-workers").with_deadline(Duration::from_millis(25)),
         );

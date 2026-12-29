@@ -1714,7 +1714,6 @@ impl PrimaryReplication {
                     projection_syncs_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok(())
                 };
-
                 let failed = |error: &io::Error| {
                     warn!(%error, "background primary WAL projection failed");
                     if let Ok(mut latched) = last_projection_error.lock() {
@@ -1973,7 +1972,6 @@ impl PrimaryReplication {
                 .load(std::sync::atomic::Ordering::Acquire)
                 .saturating_add(record_count)
                 >= PRIMARY_PROJECTION_SYNC_BATCH;
-
         if let Some(plan) = &self.primary_replica_file_plan {
             plan.append_wal_records_buffered(&entries)
                 .map_err(io::Error::other)?;
@@ -2493,7 +2491,6 @@ impl PrimaryReplication {
             .load(std::sync::atomic::Ordering::Acquire);
         floor >= checked.saturating_add(primary_wal_prune_stride())
     }
-
     #[doc(hidden)]
     pub fn set_cleanup_min_bytes_for_test(&self, bytes: u64) {
         self.cleanup_min_bytes
@@ -3091,7 +3088,6 @@ impl PrimaryReplication {
                 "installed replica snapshot does not match the issued checkpoint",
             ));
         }
-
         super::metadata::write(store, &key, &[])?;
         let mut repaired = slots.clone();
         let repaired_slot = repaired
@@ -3263,7 +3259,6 @@ mod b55_deadlock_tests {
         let opened = primary.current_logical_lsn();
         let _stream = primary.register_active_wal_stream();
         primary.register_replica("r1".to_string());
-
         let _pub_guard = store.vault_publication_lock.lock();
         let started = Instant::now();
 
@@ -3277,7 +3272,6 @@ mod b55_deadlock_tests {
             let _ = done_tx.send(());
         });
         std::thread::sleep(Duration::from_millis(20));
-
         let mut rec = [(opened + 1, b"b55-catalog-record".to_vec())];
         primary
             .try_append_logical_records(&mut rec)
@@ -3295,7 +3289,6 @@ mod b55_deadlock_tests {
             "projection flush stalled while vault_publication_lock was held: {:?}",
             started.elapsed()
         );
-
         drop(_pub_guard);
         primary.flush_dirty_slots();
         assert!(
@@ -3360,13 +3353,11 @@ mod b55_deadlock_tests {
         .expect("open primary runtime");
         let primary = rt.primary_replication().expect("primary replication");
         let opened = primary.current_logical_lsn();
-
         let mut no_stream_rec = [(opened + 1, vec![0x11u8; 256])];
         primary
             .try_append_logical_records_outbox_backed(&mut no_stream_rec)
             .expect("append without streams");
         assert_eq!(primary.wal_buffer.back_is_bytes(), Some(true));
-
         let _stream_guard = primary.register_active_wal_stream();
         let tight = vec![0x22u8; 256];
         let tight_ptr = tight.as_ptr();
@@ -3398,7 +3389,6 @@ mod b55_deadlock_tests {
         assert_eq!(r2[0].1.as_ptr(), tight_ptr);
         assert_eq!(r3[0].1.as_ptr(), tight_ptr);
         assert_eq!(r4[0].1.as_ptr(), tight_ptr);
-
         let mut bloated = Vec::with_capacity(16 * 1024);
         bloated.extend_from_slice(&[0x33u8; 256]);
         let bloated_ptr = bloated.as_ptr();
@@ -3409,7 +3399,6 @@ mod b55_deadlock_tests {
         let empty_bloated: Vec<u8> = Vec::with_capacity(16 * 1024);
         let empty_bytes = owned_vec_to_bounded_bytes(empty_bloated);
         assert!(empty_bytes.is_empty());
-
         primary
             .sync_durable_projections()
             .expect("sync durable projections");

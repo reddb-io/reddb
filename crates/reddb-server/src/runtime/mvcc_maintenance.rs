@@ -394,13 +394,11 @@ mod tests {
                 .expect("no other checkpoint runs");
             runtime.execute_off_lock_volume_delta(vec![handoff], &AtomicBool::new(false));
         };
-
         let reader = runtime.snapshot_manager().begin();
         update();
         save();
         assert_eq!(manager.count(), ROWS + UPDATED);
         runtime.snapshot_manager().commit(reader);
-
         update();
         assert_eq!(manager.count(), ROWS + 2 * UPDATED);
         save();
@@ -676,7 +674,6 @@ mod tests {
         load(0, large);
         runtime.checkpoint().unwrap();
         take_republished_collections();
-
         let total = large + 3 * CHECKPOINT_MUTATIONS_MAX;
         load(large, total);
         runtime.checkpoint().unwrap();
@@ -1016,7 +1013,6 @@ mod tests {
         }
         runtime.checkpoint().unwrap();
         take_republished_collections();
-
         let statement = CHECKPOINT_MUTATIONS_MAX * 3 / 8;
         runtime
             .execute_query(&format!(
@@ -1153,7 +1149,6 @@ mod tests {
             on_disk(),
             "no checkpoint published the table once it was large"
         );
-
         take_republished_collections();
         load(large + 2_000, 2 * large);
         runtime.checkpoint().unwrap();
@@ -1269,7 +1264,6 @@ mod tests {
                 .filter(|collection| collection.starts_with("scanned:"))
                 .collect()
         };
-
         let reader = runtime
             .inner
             .db
@@ -1392,7 +1386,6 @@ mod tests {
             let result = runtime.execute_query(query).unwrap();
             result.result.records[0].get("n").unwrap().display_string()
         };
-
         set_current_connection_id(41);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -1428,7 +1421,6 @@ mod tests {
             count("SELECT COUNT(*) AS n FROM audit WHERE grp = 1"),
             "100"
         );
-
         set_current_connection_id(43);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -1752,7 +1744,6 @@ mod tests {
                 assert_eq!(found, model.get(&id).copied(), "{phase}: row {id} by key");
             }
         };
-
         set_current_connection_id(51);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -1804,7 +1795,6 @@ mod tests {
             "checkpoint after the commit"
         );
         check(&runtime, &model, "committed");
-
         set_current_connection_id(53);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -2098,7 +2088,6 @@ mod tests {
         runtime.checkpoint().unwrap();
         take_republished_collections();
         load(large, large + 500);
-
         let reader = runtime
             .inner
             .db
@@ -3137,7 +3126,6 @@ mod tests {
                 }
                 runtime.checkpoint().expect("baseline checkpoint");
                 let _ = take_republished_collections();
-
                 for round in 1..=100i64 {
                     for reg in 1..=12i64 {
                         runtime
@@ -3173,7 +3161,6 @@ mod tests {
                             .expect("complete cursor update");
                     }
                 }
-
                 let (pinned_snap, pinned_guard) =
                     runtime.snapshot_manager().fresh_retained_snapshot();
                 let _ = pinned_snap;
@@ -3197,7 +3184,6 @@ mod tests {
                     count_while_pinned >= 24 && count_while_pinned <= 64,
                     "expected pre-pin dead versions reclaimed while keeping 24 pinned+live rows, got {count_while_pinned}"
                 );
-
                 drop(pinned_guard);
                 for _ in 0..8 {
                     runtime.try_reclaim_history_burst();
@@ -3224,7 +3210,6 @@ mod tests {
                 );
                 drop(store);
                 drop(runtime);
-
                 let mut reopened = RedDBRuntime::with_options(options).expect("reopen");
                 drop(reopened.background_tasks.take());
                 let res = reopened

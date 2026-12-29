@@ -915,7 +915,6 @@ mod tests {
             hist.observe(value)
                 .expect("invariant: finite observation succeeds");
         }
-
         assert_eq!(hist.bucket_counts(), &[2, 1, 2, 2]);
         assert_eq!(hist.total_count(), 7);
         assert_eq!(hist.min(), Some(-5.0));
@@ -952,13 +951,11 @@ mod tests {
             c.observe(v).expect("invariant: finite sample");
             reference.observe(v).expect("invariant: finite sample");
         }
-
         let mut ab = a.clone();
         ab.merge(&b).expect("invariant: compatible schemas");
         let mut ba = b.clone();
         ba.merge(&a).expect("invariant: compatible schemas");
         assert_eq!(ab, ba);
-
         let mut ab_c = ab.clone();
         ab_c.merge(&c).expect("invariant: compatible schemas");
 
@@ -976,7 +973,6 @@ mod tests {
                 reference.quantile(q).expect("invariant: valid quantile")
             );
         }
-
         let empty =
             ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
         let mut empty_plus_a = empty.clone();
@@ -1070,7 +1066,6 @@ mod tests {
         assert!((p50 - 50.0).abs() < 1e-12, "expected p50=50.0, got {p50}");
         assert!((p95 - 420.0).abs() < 1e-12, "expected p95=420.0, got {p95}");
         assert!((p99 - 484.0).abs() < 1e-12, "expected p99=484.0, got {p99}");
-
         let mut overflow_only =
             ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("invariant: valid bounds");
         overflow_only
@@ -1236,12 +1231,10 @@ mod tests {
         );
         assert_eq!(fleet.entries().len(), 3);
         assert_eq!(fleet.fleet_total_count(), Some(10));
-
         let mean = fleet
             .fleet_mean()
             .expect("invariant: present non-empty regions yield fleet mean");
         assert!((mean - 19.0).abs() < 1e-12, "expected 19.0, got {mean}");
-
         let expected_p50 = 50.0 / 9.0;
         let p50 = fleet
             .fleet_quantile(0.5)

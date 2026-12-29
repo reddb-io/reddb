@@ -396,7 +396,6 @@ pub(crate) async fn run_queue_subscribe_task(
         }
         return;
     };
-
     if let Ok(ack) = build_stream_frame(
         corr_id,
         sid,
@@ -462,7 +461,6 @@ pub(crate) async fn run_queue_subscribe_task(
             }
             continue;
         }
-
         let waiter = registry.async_waiter(&wait_scope, &req.queue);
         let claim_limit = (credits as usize).min(max_batch);
         let (delivered, next_available_at_ns) = match runtime
@@ -514,7 +512,6 @@ pub(crate) async fn run_queue_subscribe_task(
             }
             continue;
         }
-
         let max_park = if is_clustered {
             crate::runtime::impl_queue::clustered_wait_poll_interval(consecutive_empty)
         } else {
@@ -608,7 +605,6 @@ mod tests {
         });
 
         let mut client = connect_anonymous(addr).await;
-
         for (cid, sql) in [
             (10, "CREATE QUEUE qstream LEASE_DURABILITY VOLATILE"),
             (11, "QUEUE GROUP CREATE qstream workers"),
@@ -618,7 +614,6 @@ mod tests {
             let r = read_frame_async(&mut client).await.expect("reply");
             assert_eq!(r.kind, MessageKind::Result, "sql failed: {sql}");
         }
-
         let push_payload = encode_queue_push(&QueuePushRequest {
             queue: "qstream".into(),
             side: BinaryQueueSide::Right,
@@ -637,7 +632,6 @@ mod tests {
         assert_eq!(push_ok.kind, MessageKind::BulkOk);
         let pushed_ids = decode_queue_push_ok(&push_ok.payload).expect("decode ids");
         assert_eq!(pushed_ids.len(), 6);
-
         let sub_payload = encode_queue_subscribe(&QueueSubscribeRequest {
             queue: "qstream".into(),
             group: "workers".into(),
@@ -656,7 +650,6 @@ mod tests {
         let open_ack = read_frame_async(&mut client).await.expect("open ack");
         assert_eq!(open_ack.kind, MessageKind::OpenAck);
         assert_eq!(open_ack.stream_id, 7);
-
         let b1 = read_frame_async(&mut client).await.expect("batch 1");
         assert_eq!(b1.kind, MessageKind::QueueEventPush);
         assert_eq!(b1.stream_id, 7);
@@ -667,14 +660,12 @@ mod tests {
         assert_eq!(b2.kind, MessageKind::QueueEventPush);
         let msgs2 = decode_queue_push_batch_event(&b2.payload).expect("decode b2");
         assert_eq!(msgs2.len(), 2);
-
         assert!(
             tokio::time::timeout(Duration::from_millis(80), read_frame_async(&mut client))
                 .await
                 .is_err(),
             "subscription must respect zero prefetch credits"
         );
-
         let ack_ids: Vec<u64> = msgs1
             .iter()
             .chain(msgs2.iter())
@@ -693,7 +684,6 @@ mod tests {
             .write_all(&encode_frame(&ack_frame))
             .await
             .expect("send ack");
-
         let mut got_ack_ok = false;
         let mut msgs3 = Vec::new();
         for _ in 0..2 {
@@ -728,7 +718,6 @@ mod tests {
             all_payloads,
             vec!["job-0", "job-1", "job-2", "job-3", "job-4", "job-5"]
         );
-
         let ack2 = build_stream_frame(
             15,
             7,
@@ -795,12 +784,10 @@ mod tests {
             .expect("create group");
         rt.execute_query("QUEUE PUSH qzero 'stay-ready'")
             .expect("push");
-
         let probe = rt
             .execute_query("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 0")
             .expect("count 0 probe");
         assert!(probe.result.records.is_empty());
-
         let err = rt
             .execute_query("QUEUE READ qzero GROUP missing_grp CONSUMER c0 COUNT 0")
             .expect_err("missing group must fail");
@@ -808,7 +795,6 @@ mod tests {
             err.to_string().contains("missing_grp"),
             "unexpected error: {err}"
         );
-
         let real = rt
             .execute_query("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 1")
             .expect("real read");

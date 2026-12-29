@@ -678,7 +678,6 @@ impl ClockScheduleProof {
         let span = (ts[len - 1] as u128) - (ts[0] as u128);
         let span_period_u128 = (span + steps / 2) / steps;
         let span_period = u64::try_from(span_period_u128).ok().filter(|&p| p > 0);
-
         let ols_period = (|| -> Option<u64> {
             let n = len as i128;
             let base = ts[0];
@@ -796,42 +795,34 @@ impl ClockScheduleProof {
         }
         u64::try_from(best_origin).ok()
     }
-
     #[inline]
     pub fn origin(&self) -> u64 {
         self.origin
     }
-
     #[inline]
     pub fn period(&self) -> u64 {
         self.period
     }
-
     #[inline]
     pub fn max_error(&self) -> u64 {
         self.max_error
     }
-
     #[inline]
     pub fn row_count(&self) -> usize {
         self.tick_count * self.multiplicity
     }
-
     #[inline]
     pub fn multiplicity(&self) -> usize {
         self.multiplicity
     }
-
     #[inline]
     pub fn early_bits_bytes(&self) -> usize {
         self.early_bits.len() * std::mem::size_of::<u64>()
     }
-
     #[inline]
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.early_bits_bytes()
     }
-
     #[inline]
     fn tick_rank(&self, q: i128) -> Option<usize> {
         let d = self.period as i128;
@@ -861,12 +852,10 @@ impl ClockScheduleProof {
         }
         None
     }
-
     #[inline]
     pub fn rank(&self, q: i128) -> Option<usize> {
         self.tick_rank(q).map(|ticks| ticks * self.multiplicity)
     }
-
     #[inline]
     pub fn count_inclusive(&self, start_ns: u64, end_ns: u64) -> Option<usize> {
         if start_ns > end_ns {
@@ -1240,7 +1229,6 @@ mod tests {
         chunk.seal();
         assert!(chunk.is_sealed());
         assert!(chunk.verify());
-
         assert!(!chunk.append(9_999_999, 99.0));
     }
 
@@ -1396,7 +1384,6 @@ mod tests {
             }
             SealedChunkStorage::Row => panic!("columnar flag must route to ColumnBlock writer"),
         }
-
         let mut row = TimeSeriesChunk::new("m", HashMap::new());
         for i in 0..50 {
             row.append(i * 1000, i as f64);
@@ -1423,13 +1410,11 @@ mod tests {
     #[test]
     fn columnar_chunk_round_trips_through_durable_column_block_page() {
         use crate::storage::engine::{PageLocation, PageType, Pager};
-
         let mut chunk = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
         for i in 0..200u64 {
             chunk.append(1_000_000 + i * 60_000, 72.5 + (i as f64) * 0.1);
         }
         let block = chunk.seal_columnar(99, 3).expect("seal columnar");
-
         let path = std::env::temp_dir().join(format!(
             "reddb-columnblock-{}-{}.rdb",
             std::process::id(),
@@ -1443,15 +1428,12 @@ mod tests {
         let page_id = page.page_id();
         page.content_mut()[..block.len()].copy_from_slice(&block);
         pager.write_page(page_id, page).expect("write page");
-
         let loc = PageLocation::new(page_id, 0, block.len() as u32);
-
         let read = pager.read_page(loc.page_id).expect("read page");
         assert_eq!(read.page_type().unwrap(), PageType::ColumnBlock);
         let start = loc.offset as usize;
         let stored = &read.content()[start..start + loc.length as usize];
         let points = points_from_column_block(stored).expect("decode page block");
-
         assert_eq!(points, chunk.points());
         let reconstructed = {
             let mut c = TimeSeriesChunk::new("mem.used", make_tags("srv1"));
@@ -1505,7 +1487,6 @@ mod tests {
         let block = chunk
             .seal_columnar_with_granule_size(1, 0, 100)
             .expect("seal columnar");
-
         let scan = query_column_block_range(&block, 2_050, 2_150).expect("scan");
         assert_eq!(scan.granules_total, 10);
         assert!(
@@ -1524,7 +1505,6 @@ mod tests {
             .points
             .windows(2)
             .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns));
-
         let empty = query_column_block_range(&block, 100_000, 200_000).expect("scan");
         assert_eq!(empty.granules_scanned, 0);
         assert!(empty.points.is_empty());
@@ -1573,7 +1553,6 @@ mod tests {
         assert_eq!(count_column_block_range(&block, 0, 10).unwrap(), 11);
         assert!(sum_column_block_range(&block, 0, 10).is_err());
         assert_eq!(sum_column_block_range(&block, 1_000, 9_000).unwrap(), None);
-
         let incomplete = reddb_file::encode_column_block_frame(
             frame.chunk_id,
             frame.schema_ref,
@@ -1668,7 +1647,6 @@ mod tests {
                 .expect("seal columnar");
 
             let scan = query_column_block_range(&block, start, end).expect("pruned scan");
-
             let expected: Vec<TimeSeriesPoint> = points_from_column_block(&block)
                 .expect("full decode")
                 .into_iter()
@@ -1694,12 +1672,10 @@ mod tests {
         let block = chunk
             .seal_columnar_with_granule_size(1, 0, 50)
             .expect("seal columnar");
-
         let hit = query_column_block_value_eq(&block, 300.0).expect("scan");
         assert_eq!(hit.granules_total, 6);
         assert!(hit.points.iter().all(|p| p.value == 300.0));
         assert_eq!(hit.points.len(), 300 / 4);
-
         let miss = query_column_block_value_eq(&block, 12_345.0).expect("scan");
         assert!(miss.points.is_empty());
         assert!(
@@ -1729,7 +1705,6 @@ mod tests {
                 .expect("seal columnar");
 
             let scan = query_column_block_value_eq(&block, target).expect("pruned scan");
-
             let expected: Vec<TimeSeriesPoint> = points_from_column_block(&block)
                 .expect("full decode")
                 .into_iter()
@@ -1955,7 +1930,6 @@ mod tests {
                 "missing" | "duplicate" => assert_eq!(resolved_by_proof, 0),
                 _ => {}
             }
-
             let mid = block_bytes.len() / 2;
             block_bytes[mid] ^= 1;
             assert!(matches!(
@@ -1981,7 +1955,6 @@ mod tests {
     fn clock_schedule_proof_extreme_edges_and_sparse_rejection() {
         assert!(ClockScheduleProof::infer_from_sorted(&[]).is_none());
         assert!(ClockScheduleProof::infer_from_sorted(&[20, 10, 30]).is_none());
-
         let p0 = ClockScheduleProof::infer_from_sorted(&[0]).expect("single 0");
         assert_eq!(p0.early_bits_bytes(), 0);
         assert_eq!(p0.count_inclusive(0, 0), Some(1));
@@ -1991,12 +1964,10 @@ mod tests {
         assert_eq!(pmax.count_inclusive(u64::MAX, u64::MAX), Some(1));
         assert_eq!(pmax.count_inclusive(0, u64::MAX - 1), Some(0));
         assert_eq!(pmax.count_inclusive(0, u64::MAX), Some(1));
-
         let near_max = [u64::MAX - 2000, u64::MAX - 1000, u64::MAX];
         let p_near = ClockScheduleProof::infer_from_sorted(&near_max).expect("near max");
         assert_eq!(p_near.count_inclusive(u64::MAX - 1000, u64::MAX), Some(2));
         assert_eq!(p_near.count_inclusive(u64::MAX, u64::MAX - 1), Some(0));
-
         let sparse = [1u64, 10, 100, 1_000, 10_000, 100_000];
         assert!(ClockScheduleProof::infer_from_sorted(&sparse).is_none());
     }
@@ -2074,7 +2045,6 @@ mod tests {
                 resolved >= 78,
                 "{mode} expected >= 78 proof resolutions, got {resolved}"
             );
-
             let mid = block_bytes.len() / 2;
             block_bytes[mid] ^= 1;
             assert!(matches!(
@@ -2088,7 +2058,6 @@ mod tests {
                 Err(ColumnBlockError::ChecksumMismatch { .. })
             ));
         }
-
         let single_tick = vec![origin; 16];
         let p_single =
             ClockScheduleProof::infer_from_sorted(&single_tick).expect("single-tick multi");
@@ -2096,7 +2065,6 @@ mod tests {
         assert_eq!(p_single.row_count(), 16);
         assert_eq!(p_single.count_inclusive(origin, origin), Some(16));
         assert_eq!(p_single.count_inclusive(0, origin - 1), Some(0));
-
         let mut irregular = Vec::new();
         for i in 0..10u64 {
             let count = if i == 5 { 9 } else { 10 };
@@ -2105,7 +2073,6 @@ mod tests {
             }
         }
         assert!(ClockScheduleProof::infer_from_sorted(&irregular).is_none());
-
         let mut uneven = Vec::new();
         for i in 0..6u64 {
             let count = match i {

@@ -64,7 +64,6 @@ fn ask_using_denied_provider_fails_at_planner() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("ASK 'what is going on' USING openai")
     }));
@@ -88,7 +87,6 @@ fn ask_using_allowed_provider_passes_the_gate() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("ASK 'what is going on' USING huggingface")
     }));
@@ -159,7 +157,6 @@ fn embed_function_uses_the_same_gate() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("SELECT EMBED('hello', 'openai') AS e")
     }));
@@ -299,7 +296,6 @@ fn insert_auto_embed_using_denied_provider_fails_at_planner() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query(
             "INSERT INTO notes (id, body) VALUES (1, 'hello world') \
@@ -329,7 +325,6 @@ fn insert_auto_embed_using_allowed_provider_passes_the_gate() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query(
             "INSERT INTO notes (id, body) VALUES (1, 'hello world') \
@@ -358,7 +353,6 @@ fn search_similar_using_denied_provider_fails_at_planner() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("SEARCH SIMILAR TEXT 'hello world' COLLECTION notes USING openai")
     }));

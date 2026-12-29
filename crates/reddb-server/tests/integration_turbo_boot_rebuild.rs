@@ -53,7 +53,6 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
     let path = db_path("multi-block");
     let n = 2 * BLOCK_LANES + 5;
     let vectors: Vec<Vec<f32>> = (0..n).map(synth_vector).collect();
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
             .expect("runtime boots persistent");
@@ -63,10 +62,8 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
             insert_vector(&rt, "turbo_boot", i, v);
         }
     }
-
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
         .expect("runtime reopens persistent");
-
     let query = vectors[n - 1].clone();
     let query_lit = query
         .iter()
@@ -126,7 +123,6 @@ fn turbo_recovery_is_deterministic_across_restarts() {
     let path = db_path("determinism");
     let n = BLOCK_LANES + 7;
     let vectors: Vec<Vec<f32>> = (0..n).map(synth_vector).collect();
-
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
             .expect("runtime boots persistent");

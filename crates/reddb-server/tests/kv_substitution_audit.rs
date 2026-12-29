@@ -44,7 +44,6 @@ fn dollar_secret_payload_lands_as_typed_function_call() {
         "$secret.* must desugar to a __SECRET_REF function call"
     );
     assert_eq!(args.len(), 1, "secret ref takes exactly one path argument");
-
     let path = match &args[0] {
         Expr::Literal {
             value: Value::Text(s),
@@ -98,13 +97,11 @@ fn set_secret_value_position_rejects_expression() {
         r.is_err(),
         "SET SECRET value must be a typed literal, expression was accepted: {r:?}"
     );
-
     let r = parser::parse("SET SECRET mycompany.k = $secret.other.path");
     assert!(
         r.is_err(),
         "SET SECRET must reject $-substitution in value position, got {r:?}"
     );
-
     let r = parser::parse("SET SECRET mycompany.k = 'opaque-value'")
         .expect("string literal in SET SECRET must parse");
     match r.query {
@@ -175,7 +172,6 @@ fn set_config_attacker_value_does_not_alter_predicate_at_parse() {
         .expect_err("expression on RHS of SET CONFIG must be rejected");
     parser::parse("SET CONFIG my.attack = $config.elsewhere")
         .expect_err("$-reference on RHS of SET CONFIG must be rejected");
-
     let parsed = parser::parse("SELECT 1 FROM users WHERE 'normal_id' = $config.my.attack")
         .expect("$config substitution in WHERE must parse");
 
@@ -186,7 +182,6 @@ fn set_config_attacker_value_does_not_alter_predicate_at_parse() {
             .expect("WHERE clause must be present in the AST"),
         ref other => panic!("expected Table query, got {other:?}"),
     };
-
     let rhs_expr = match where_filter {
         Filter::CompareExpr { rhs, .. } => rhs,
         other => panic!("expected Filter::CompareExpr, got {other:?}"),

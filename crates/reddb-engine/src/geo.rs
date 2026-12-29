@@ -185,7 +185,6 @@ pub fn vincenty_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
             return WGS84_B * a_coeff * (sigma - delta_sigma);
         }
     }
-
     haversine_m(lat1, lon1, lat2, lon2)
 }
 

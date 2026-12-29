@@ -199,7 +199,6 @@ fn red_vector_and_graph_relations_respect_tenant_scope() {
     exec(&rt, "SET TENANT 'globex'");
     exec(&rt, "CREATE VECTOR globex_vecs DIM 4 METRIC l2");
     exec(&rt, "CREATE GRAPH globex_graph");
-
     let vecs = names(&select(&rt, "SELECT name FROM red.vectors").result.records);
     assert!(
         vecs.contains("globex_vecs"),
@@ -219,7 +218,6 @@ fn red_vector_and_graph_relations_respect_tenant_scope() {
         !graphs.contains("acme_graph"),
         "globex must not see acme's graph: {graphs:?}"
     );
-
     exec(&rt, "SET TENANT NULL");
     let admin_vecs = names(&select(&rt, "SELECT name FROM red.vectors").result.records);
     assert!(admin_vecs.contains("acme_vecs"));

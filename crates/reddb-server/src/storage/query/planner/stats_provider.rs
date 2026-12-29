@@ -388,7 +388,6 @@ mod tests {
     fn distinct_values_prefers_column_then_index() {
         let p = StaticProvider::new().with_table("t", sample_stats(500));
         assert_eq!(p.distinct_values("t", "id"), Some(500));
-
         let p = StaticProvider::new().with_index(
             "t",
             "name",
@@ -402,7 +401,6 @@ mod tests {
             },
         );
         assert_eq!(p.distinct_values("t", "name"), Some(7));
-
         assert_eq!(NullProvider.distinct_values("t", "name"), None);
     }
 }

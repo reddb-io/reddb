@@ -602,7 +602,6 @@ fn an_older_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
         bytes.windows(planted.len()).any(|window| window == planted),
         "the planted frame must still be in the log region"
     );
-
     for missing in [start + PAGE..end, start + 28..end] {
         let mut bytes = bytes.clone();
         bytes[missing].fill(0);
@@ -738,7 +737,6 @@ fn sharing_a_frame_never_needs_more_space() {
     }
     let smallest = vec![vec![1, 0], vec![1, 0]];
     assert!(shared(&smallest) < separate(&smallest));
-
     let needed = shared(&payloads);
     for (missing, fits) in [(0, true), (1, false)] {
         let image = Rc::new(RefCell::new(Image::default()));

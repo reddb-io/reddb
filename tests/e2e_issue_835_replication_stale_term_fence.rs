@@ -108,7 +108,6 @@ fn stale_term_record_is_fenced_at_the_apply_boundary() {
 
     let (db, path) = open_replica_db("apply");
     let applier = LogicalChangeApplier::new(0);
-
     assert_eq!(
         applier
             .apply(&db, &change_record(1, new_term, b"a"), ApplyMode::Replica)
@@ -120,7 +119,6 @@ fn stale_term_record_is_fenced_at_the_apply_boundary() {
         .unwrap();
     let watermark_before = applier.last_applied_lsn();
     assert_eq!(watermark_before, 2);
-
     let stale = change_record(3, 5, b"c");
     let err = applier
         .apply(&db, &stale, ApplyMode::Replica)
@@ -136,14 +134,12 @@ fn stale_term_record_is_fenced_at_the_apply_boundary() {
         ),
         "got {err:?}"
     );
-
     assert_eq!(
         applier.last_applied_lsn(),
         watermark_before,
         "a fenced stale-term record must not advance the watermark"
     );
     assert_eq!(applier.last_applied_term(), 6, "term must not regress");
-
     applier
         .apply(&db, &change_record(3, new_term, b"c"), ApplyMode::Replica)
         .expect("a record under the adopted term applies");
@@ -156,7 +152,6 @@ fn stale_term_record_is_fenced_at_the_apply_boundary() {
 fn stale_term_handshake_is_refused_at_the_handshake_boundary() {
     let new_term = induce_failover_to_new_term(5, 42);
     let fence = term_fence(new_term);
-
     let stale = StreamHandshake::new("old-primary", 5);
     let rejection = match fence
         .admit_stream_handshake(&stale)
@@ -168,7 +163,6 @@ fn stale_term_handshake_is_refused_at_the_handshake_boundary() {
     assert_eq!(rejection.boundary, FenceBoundary::Handshake);
     assert_eq!(rejection.incoming_term, 5);
     assert_eq!(rejection.current_term, 6);
-
     let current = StreamHandshake::new("new-primary", new_term);
     assert!(
         fence
@@ -192,13 +186,11 @@ fn lease_store(tag: &str) -> LeaseStore {
 fn stale_term_lease_holder_fails_closed() {
     let new_term = induce_failover_to_new_term(5, 42);
     let store = lease_store("lease");
-
     let promoted = store
         .try_acquire_for_term("main", "new-primary", 1, new_term)
         .expect("new primary acquires the lease");
     assert_eq!(promoted.term, new_term);
     std::thread::sleep(Duration::from_millis(10));
-
     let err = store
         .try_acquire_for_term("main", "old-primary", 60_000, 5)
         .expect_err("stale-term contender must fail closed");
@@ -212,7 +204,6 @@ fn stale_term_lease_holder_fails_closed() {
         ),
         "got {err:?}"
     );
-
     let stale_lease = WriterLease {
         database_key: "main".to_string(),
         holder_id: "old-primary".to_string(),
@@ -225,7 +216,6 @@ fn stale_term_lease_holder_fails_closed() {
         stale_lease.fenced_by_term(new_term),
         "a lease on the old term must fail closed at mutate time"
     );
-
     let resynced = store
         .try_acquire_for_term("main", "old-primary", 1, new_term)
         .expect("re-syncing under the new term may re-take an expired lease");
@@ -236,7 +226,6 @@ fn stale_term_lease_holder_fails_closed() {
 fn returning_ex_primary_is_fenced_everywhere_then_admitted_after_resync() {
     let new_term = induce_failover_to_new_term(5, 100);
     let stale_term = 5;
-
     let fence = term_fence(new_term);
     let (db, path) = open_replica_db("all");
     let applier = LogicalChangeApplier::new(0);
@@ -247,7 +236,6 @@ fn returning_ex_primary_is_fenced_everywhere_then_admitted_after_resync() {
     let _new_primary_lease = store
         .try_acquire_for_term("main", "new-primary", 60_000, new_term)
         .unwrap();
-
     assert_eq!(
         match fence
             .admit_stream_handshake(&StreamHandshake::new("old", stale_term))
@@ -271,7 +259,6 @@ fn returning_ex_primary_is_fenced_everywhere_then_admitted_after_resync() {
         "stale contender fenced at lease boundary"
     );
     assert_eq!(applier.last_applied_lsn(), 1);
-
     let adopting = term_fence(stale_term);
     adopting.adopt(new_term).expect("adopts the newer term");
     assert_eq!(adopting.current_term().unwrap(), new_term);

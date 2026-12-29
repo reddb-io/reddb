@@ -243,7 +243,6 @@ impl RedWireClient {
             }
             _ => Box::pin(tcp),
         };
-
         stream
             .write_all(&supported_client_preface())
             .await

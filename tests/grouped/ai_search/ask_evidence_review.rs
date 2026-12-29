@@ -134,7 +134,6 @@ fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
     };
     rejected(&format!("{ASK} PLAN BUDGET 0"));
     assert_eq!(stub.request_count(), before);
-
     let answer = rt
         .execute_query(&format!("{ASK} EFFORT HIGH BUDGET 0.008010"))
         .unwrap();
@@ -149,12 +148,10 @@ fn usd_budget_covers_planning_synthesis_review_and_retries_per_turn() {
         let request = reddb::json::from_str::<reddb::json::Value>(body).unwrap();
         assert_eq!(request["max_tokens"].as_u64(), Some(limit));
     }
-
     rejected(&format!("{ASK} BUDGET 0.004010 STEPS 3"));
     assert_eq!(stub.chat_bodies().len(), 3);
     rejected("ASK 'What is the status and city of traveler Alice?' BUDGET 0.008010");
     assert_eq!(stub.chat_bodies().len(), 5);
-
     let answer = rt
         .execute_query(&format!("{ASK} BUDGET 0.020000 EFFORT LOW"))
         .unwrap();
@@ -234,7 +231,6 @@ fn effort_controls_planner_rounds_under_the_server_cap() {
         "CREATE TABLE travelers (id INT PRIMARY KEY, name TEXT) WITH CONTEXT INDEX ON (name)",
     );
     exec(&rt, "INSERT INTO travelers (id, name) VALUES (1, 'Alice')");
-
     let low = rt.execute_query(&format!("{ASK} EFFORT LOW")).unwrap();
     let record = &low.result.records[0];
     assert_eq!(record.get("budget_exhausted"), Some(&Value::Boolean(true)));

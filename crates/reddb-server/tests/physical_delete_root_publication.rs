@@ -39,7 +39,6 @@ fn child(path: &Path) {
             .expect("physical reclamation"),
         ids
     );
-
     let pager = store.pager().expect("paged fixture");
     let mut page = pager.allocate_page(PageType::Overflow).expect("allocation");
     page.update_checksum();

@@ -38,7 +38,6 @@ where
     )
     .map_err(frame_build_err)?;
     io::write_frame(stream, &hello).await?;
-
     let ack = io::read_frame(stream).await?;
     let chosen_auth = match ack.kind {
         MessageKind::HelloAck => parse_hello_ack(&ack.payload)?.auth,
@@ -64,7 +63,6 @@ where
             )),
         };
     }
-
     let resp_payload = match (chosen_auth.as_str(), &opts.auth) {
         ("anonymous", _) => build_auth_response_anonymous_payload(),
         ("bearer", Auth::Bearer(token)) => build_auth_response_bearer_payload(token),
@@ -89,7 +87,6 @@ where
     };
     let resp = build_auth_response_frame(2, resp_payload).map_err(frame_build_err)?;
     io::write_frame(stream, &resp).await?;
-
     let final_frame = io::read_frame(stream).await?;
     match final_frame.kind {
         MessageKind::AuthOk => {

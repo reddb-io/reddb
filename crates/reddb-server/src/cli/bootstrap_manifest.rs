@@ -1287,7 +1287,6 @@ mod tests {
         let actor =
             apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("apply");
         assert_eq!(actor, "cloud-admin");
-
         assert!(
             auth.get_user(None, "cloud-admin").is_some(),
             "cloud/head admin must be created"
@@ -1299,7 +1298,6 @@ mod tests {
 
         let customer = UserId::platform("customer-admin");
         let cloud_admin = UserId::platform("cloud-admin");
-
         for action in [
             "user:delete",
             "user:disable",
@@ -1311,7 +1309,6 @@ mod tests {
                 "customer admin must be denied {action} on the cloud admin"
             );
         }
-
         let other = UserId::platform("some-tenant-user");
         for action in [
             "user:delete",

@@ -100,7 +100,6 @@ impl RedDBServer {
         }
         let connection = rt.acquire_wire_connection().map_err(|_| config_error())?;
         let _visitor = VisitorInsert::enter(name, connection.id());
-
         let mut locks = LockerGuard::new(rt.lock_manager());
         for (resource, mode) in [
             (LockResource::Global, LockMode::IntentExclusive),

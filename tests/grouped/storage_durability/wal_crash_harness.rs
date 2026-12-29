@@ -148,7 +148,6 @@ fn wal_crash_concurrent_writers_consistent_recovery() {
         4 * 25,
         "All 4 workers × 25 inserts must recover (got {recovered})"
     );
-
     let mut seen_ids = std::collections::HashSet::new();
     mgr.for_each_entity(|entity| {
         seen_ids.insert(entity.id.raw());

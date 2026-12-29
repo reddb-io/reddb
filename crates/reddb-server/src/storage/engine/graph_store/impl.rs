@@ -230,32 +230,26 @@ impl GraphStore {
             Some(&self.registry),
         )
     }
-
     #[inline]
     pub fn outgoing_edges(&self, source_id: &str) -> Vec<(String, String, f32)> {
         self.edge_index.outgoing(source_id)
     }
-
     #[inline]
     pub fn incoming_edges(&self, target_id: &str) -> Vec<(String, String, f32)> {
         self.edge_index.incoming(target_id)
     }
-
     #[inline]
     pub fn outgoing_of_type(&self, source_id: &str, edge_label: &str) -> Vec<(String, f32)> {
         self.edge_index.outgoing_of_type(source_id, edge_label)
     }
-
     #[inline]
     pub fn has_node(&self, id: &str) -> bool {
         self.node_index.contains(id)
     }
-
     #[inline]
     pub fn node_count(&self) -> u64 {
         self.node_count.load(Ordering::Relaxed)
     }
-
     #[inline]
     pub fn edge_count(&self) -> u64 {
         self.edge_count.load(Ordering::Relaxed)
@@ -332,7 +326,6 @@ impl GraphStore {
             edge_pages: self.edge_pages.read().map(|p| p.len() as u32).unwrap_or(0),
             ..Default::default()
         };
-
         for (label_id, count) in self.node_secondary.label_id_counts() {
             if let Some((Namespace::Node, label)) = self.registry.resolve(label_id) {
                 stats.nodes_by_label.insert(label, count);
@@ -369,7 +362,6 @@ impl GraphStore {
     pub fn deserialize(data: &[u8]) -> Result<Self, GraphStoreError> {
         let frame = reddb_file::decode_graph_store_frame(data, PAGE_SIZE)
             .map_err(|e| GraphStoreError::InvalidData(e.to_string()))?;
-
         let registry: Arc<LabelRegistry> = match frame.version {
             1 => Arc::new(LabelRegistry::with_legacy_seed()),
             2 => {
@@ -401,7 +393,6 @@ impl GraphStore {
                 .map_err(|_| GraphStoreError::InvalidData("Invalid page".to_string()))?;
             edge_pages.push(page);
         }
-
         if frame.version == 1 {
             let store = Self::with_registry(Arc::clone(&registry));
             for (page_idx, page) in node_pages.iter().enumerate() {
@@ -468,7 +459,6 @@ impl GraphStore {
             1 => StoredEdge::decode_v1(bytes, page_idx, slot),
             _ => StoredEdge::decode(bytes, page_idx, slot),
         };
-
         self.node_secondary.clear();
         if let Ok(pages) = self.node_pages.read() {
             for (page_idx, page) in pages.iter().enumerate() {
@@ -495,7 +485,6 @@ impl GraphStore {
                     .store((pages.len() - 1) as u32, Ordering::Release);
             }
         }
-
         if let Ok(pages) = self.edge_pages.read() {
             for (page_idx, page) in pages.iter().enumerate() {
                 let cell_count = page.cell_count() as usize;

@@ -233,12 +233,10 @@ impl TailBoundedPostings {
             max_outside_last_256: 0,
         }
     }
-
     #[inline]
     fn as_slice(&self) -> &[EntityId] {
         self.ids.as_slice()
     }
-
     #[inline]
     fn contains(&self, target: &EntityId) -> bool {
         let raw = target.raw();
@@ -252,7 +250,6 @@ impl TailBoundedPostings {
         };
         self.ids[start..].contains(target)
     }
-
     #[inline]
     fn push(&mut self, id: EntityId) {
         let raw = id.raw();
@@ -267,7 +264,6 @@ impl TailBoundedPostings {
         }
         self.ids.push(id);
     }
-
     #[inline]
     fn remove_first(&mut self, target: EntityId) -> bool {
         let target_raw = target.raw();
@@ -299,7 +295,6 @@ impl TailBoundedPostings {
         self.ids.swap_remove(pos);
         true
     }
-
     #[inline]
     fn replace_first(&mut self, old_id: EntityId, new_id: EntityId) -> bool {
         let old_raw = old_id.raw();
@@ -327,7 +322,6 @@ impl TailBoundedPostings {
         }
         true
     }
-
     #[inline]
     fn probe_insert(&self, incoming: EntityId, sample_lag: bool) -> (bool, ManyPostingSample) {
         let len = self.ids.len();
@@ -389,22 +383,18 @@ impl CompactPostings<Vec<EntityId>> {
             Self::Many(ids) => ids.as_slice(),
         }
     }
-
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.as_slice().len()
     }
-
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
-
     #[inline]
     pub(crate) fn iter(&self) -> std::slice::Iter<'_, EntityId> {
         self.as_slice().iter()
     }
-
     #[inline]
     pub(crate) fn push(&mut self, id: EntityId) {
         match self {
@@ -416,7 +406,6 @@ impl CompactPostings<Vec<EntityId>> {
             Self::Many(ids) => ids.push(id),
         }
     }
-
     #[inline]
     pub(crate) fn retain<F>(&mut self, keep: F)
     where
@@ -451,22 +440,18 @@ impl CompactPostings<TailBoundedPostings> {
             Self::Many(postings) => postings.as_slice(),
         }
     }
-
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.as_slice().len()
     }
-
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
-
     #[inline]
     fn is_many(&self) -> bool {
         matches!(self, Self::Many(_))
     }
-
     #[inline]
     pub(crate) fn contains(&self, target: &EntityId) -> bool {
         match self {
@@ -475,7 +460,6 @@ impl CompactPostings<TailBoundedPostings> {
             Self::Many(postings) => postings.contains(target),
         }
     }
-
     #[inline]
     pub(crate) fn push(&mut self, id: EntityId) {
         match self {
@@ -487,7 +471,6 @@ impl CompactPostings<TailBoundedPostings> {
             Self::Many(postings) => postings.push(id),
         }
     }
-
     #[inline]
     pub(crate) fn remove_first(&mut self, target: EntityId) -> bool {
         match self {
@@ -514,7 +497,6 @@ impl CompactPostings<TailBoundedPostings> {
             }
         }
     }
-
     #[inline]
     pub(crate) fn replace_first(&mut self, old_id: EntityId, new_id: EntityId) -> bool {
         match self {
@@ -576,7 +558,6 @@ impl InlineIndexKey {
             Self::Heap(key.into_boxed_slice())
         }
     }
-
     #[inline]
     pub(crate) fn from_slice(key: &[u8]) -> Self {
         if key.len() <= 22 {
@@ -590,7 +571,6 @@ impl InlineIndexKey {
             Self::Heap(key.to_vec().into_boxed_slice())
         }
     }
-
     #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
@@ -598,7 +578,6 @@ impl InlineIndexKey {
             Self::Heap(boxed) => boxed,
         }
     }
-
     #[inline]
     fn len(&self) -> usize {
         self.as_slice().len()
@@ -715,7 +694,6 @@ impl ManyPostingSkewCounters {
             lag_outside_tail_256: AtomicU64::new(0),
         }
     }
-
     #[inline]
     fn record(&self, sample: ManyPostingSample) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1286,7 +1264,6 @@ impl ShardedHashIndex {
             }),
         }
     }
-
     #[inline]
     fn shard_index(key: &[u8]) -> usize {
         if let Some(k) = key_as_u64(key) {
@@ -1300,7 +1277,6 @@ impl ShardedHashIndex {
             ((h ^ (h >> 32)) as usize) & (HASH_INDEX_SHARDS - 1)
         }
     }
-
     #[inline]
     pub(crate) fn lookup_resident_with<R>(
         &self,
@@ -1512,7 +1488,6 @@ impl ShardedHashIndex {
         }
         Some(self.shard_for(key).read().contains_key(key))
     }
-
     #[inline]
     fn shard_for(&self, key: &[u8]) -> &RwLock<HashIndex> {
         &self.shards[Self::shard_index(key)].0
@@ -1613,7 +1588,6 @@ impl HashIndexManager {
         self.topology_generation
             .load(std::sync::atomic::Ordering::Acquire)
     }
-
     #[inline]
     pub(crate) fn index_handle(
         &self,
@@ -1626,7 +1600,6 @@ impl HashIndexManager {
             .and_then(|indexes| indexes.get(index_name))
             .cloned()
     }
-
     #[inline]
     fn get_index_handle(
         &self,
@@ -2110,7 +2083,6 @@ impl HashIndexManager {
                 let provider = Arc::clone(provider);
                 return paged_key.map(|key| provider.lookup(key)).transpose();
             }
-
             if let Some(single_key) = paged_key {
                 let shard = handle.shard_for(single_key).read();
                 let slice = shard.get(single_key);
@@ -2141,7 +2113,6 @@ impl HashIndexManager {
                 ids.extend_from_slice(slice);
                 return Ok(Some(HashCandidates { ids, owner }));
             }
-
             const _: () = assert!(HASH_INDEX_SHARDS <= 64);
             let mut shard_mask: u64 = 0;
             for key in keys.clone() {
@@ -2531,7 +2502,6 @@ mod tests {
         assert_eq!(unique_idx.get(&42i64.to_le_bytes()), &[EntityId::new(42)]);
         assert!(unique_idx.remove(&42i64.to_le_bytes(), EntityId::new(42)));
         assert!(unique_idx.get(&42i64.to_le_bytes()).is_empty());
-
         let mut non_unique = HashIndex::new(false);
         non_unique
             .insert_slice(&7i64.to_le_bytes(), EntityId::new(1))
@@ -2601,7 +2571,6 @@ mod tests {
     fn selection_pilot2_passive_many_posting_sampling_tracks_length_duplicates_and_lag_off_lock() {
         assert_eq!(std::mem::size_of::<CompactPostings>(), 16);
         assert_eq!(std::mem::align_of::<ManyPostingSkewCounters>(), 128);
-
         let local = ManyPostingSkewCounters::new();
         let mut ids: Vec<EntityId> = (1..=300u64).map(|i| EntityId::new(i * 10)).collect();
         let (dup, s_above) = probe_many_posting(&ids, EntityId::new(3010), true);
@@ -2629,12 +2598,10 @@ mod tests {
         assert!(!dup);
         assert_eq!(s_outside.lag, Some(ManyPostingLagClass::OutsideTail256));
         local.record(s_outside);
-
         let (dup, s_dup) = probe_many_posting(&ids, EntityId::new(200), true);
         assert!(dup);
         assert_eq!(s_dup.lag, Some(ManyPostingLagClass::OutsideTail256));
         local.record(s_dup);
-
         ids[0] = EntityId::new(5000);
         let (dup, s_w64_only) = probe_many_posting(&ids, EntityId::new(4990), true);
         assert!(!dup);
@@ -2654,7 +2621,6 @@ mod tests {
         assert_eq!(snap.lag_within_window_64, 2);
         assert_eq!(snap.lag_within_tail_256, 2);
         assert_eq!(snap.lag_outside_tail_256, 2);
-
         let mgr = HashIndexManager::new();
         mgr.create_index(&HashIndexConfig {
             name: "idx_unique".into(),
@@ -2691,7 +2657,6 @@ mod tests {
                 .unwrap();
         }
         let after = hash_index_many_posting_skew_snapshot();
-
         assert!(
             after.many_inserts_total - before.many_inserts_total >= 302,
             "expected >=302 Many inserts sampled: before={before:?} after={after:?}"
@@ -2707,7 +2672,6 @@ mod tests {
         assert!(after.max_observed_len >= 300);
         assert!(after.lag_samples_total - before.lag_samples_total >= 19);
         assert!(after.lag_above_max - before.lag_above_max >= 18);
-
         let postings = mgr.lookup("skew_test", "idx_tenant", hot_key).unwrap();
         assert_eq!(postings.len(), 300);
         assert_eq!(postings[0], EntityId::new(4));
@@ -2811,7 +2775,6 @@ mod tests {
         for &x in t.as_slice() {
             assert!(t.contains(&x));
         }
-
         let mut stale = HashIndex::new(false);
         let key = b"stale-hot";
         stale.insert_slice(key, EntityId::new(u64::MAX)).unwrap();
@@ -2856,7 +2819,6 @@ mod tests {
             assert_eq!(idx.get(key)[0], EntityId::new(ids[0]));
             assert_eq!(idx.get(key)[32_767], EntityId::new(ids[32_767]));
             assert_memory_accounting(&idx);
-
             for &id in &ids[1..] {
                 assert!(idx.remove(key, EntityId::new(id)));
             }

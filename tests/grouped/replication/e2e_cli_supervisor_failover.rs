@@ -205,7 +205,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         .enable_all()
         .build()
         .expect("tokio test rt");
-
     let mut witness =
         spawn_cli_witness(&witness_dir, w_grpc, &peers, dir.path().join("witness.log"));
     rt.block_on(async {
@@ -229,7 +228,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
             witness.read_log()
         );
     });
-
     rt.block_on(async {
         let mut data_client = RedDbClient::connect(w_addr.clone())
             .await
@@ -245,7 +243,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         .filter_map(Result::ok)
         .any(|e| e.path().extension().and_then(|ext| ext.to_str()) == Some("rdb"));
     assert!(!has_rdb, "witness process must create zero .rdb files");
-
     let mut primary = spawn_cli_data_node(
         "primary",
         "cli-primary",
@@ -271,7 +268,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         dir.path().join("replica.log"),
     );
     wait_for_http_health(r_http, &mut replica, "replica");
-
     let (st, body) = http_request(
         p_http,
         "POST",
@@ -289,7 +285,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
             http_request(p_http, "POST", "/query", Some(&payload)).expect("ack_n=1 insert");
         assert_eq!(code, 200, "ack_n=1 insert {i} failed: {reply}");
     }
-
     rt.block_on(async {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -307,10 +302,8 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
         }
         panic!("witness did not observe a committed write");
     });
-
     let t_kill = Instant::now();
     primary.kill_hard();
-
     let new_term = rt.block_on(async {
         let mut client = RedDbSupervisorClient::connect(r_addr.clone())
             .await
@@ -334,7 +327,6 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
-
     let (code, body) = http_request(
         r_http,
         "POST",

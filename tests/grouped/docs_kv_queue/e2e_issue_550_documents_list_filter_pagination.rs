@@ -96,7 +96,6 @@ fn seed_documents(rt: &RedDBRuntime, collection: &str, count: usize) {
 fn sql_select_with_where_limit_offset_returns_expected_slice() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_basic", 10);
-
     let page = rt
         .execute_query(
             "SELECT event_type, seq FROM issue550_sql_basic \
@@ -186,7 +185,6 @@ fn sql_select_beyond_end_offset_returns_empty_page() {
 fn http_scan_offset_and_limit_paginates_documents() {
     let (_db, rt, addr) = spawn_http_server();
     seed_documents(&rt, "issue550_http_scan", 5);
-
     let (status, first) = http_request(
         &addr,
         "GET",
@@ -200,7 +198,6 @@ fn http_scan_offset_and_limit_paginates_documents() {
         2,
         "first page should hold 2 items; got {first}"
     );
-
     let (status, second) = http_request(
         &addr,
         "GET",
@@ -254,7 +251,6 @@ fn http_scan_beyond_end_offset_returns_empty_page() {
 fn http_query_with_where_limit_offset_filters_and_paginates() {
     let (_db, rt, addr) = spawn_http_server();
     seed_documents(&rt, "issue550_http_filter", 8);
-
     let (status, body) = http_request(
         &addr,
         "POST",
@@ -275,7 +271,6 @@ fn http_query_with_where_limit_offset_filters_and_paginates() {
         2,
         "filtered page should hold 2 rows; got {body}"
     );
-
     let field = |record: &JsonValue, name: &str| -> JsonValue {
         record
             .get("values")

@@ -113,12 +113,10 @@ pub fn compute_column_stats(
             }
         }
         let distinct_count = freq.len() as u64;
-
         let mut sorted_values = values_in_order.clone();
         sorted_values.sort();
         let min_value = sorted_values.first().cloned();
         let max_value = sorted_values.last().cloned();
-
         let sample_len = sampled_rows.len() as f64;
         let mut mcv_pairs: Vec<(String, u64)> = freq.into_iter().collect();
         mcv_pairs.sort_by_key(|b| std::cmp::Reverse(b.1));
@@ -127,7 +125,6 @@ pub fn compute_column_stats(
             .into_iter()
             .map(|(k, count)| (k, count as f64 / sample_len))
             .collect();
-
         let hist_bounds = if sorted_values.is_empty() {
             Vec::new()
         } else {

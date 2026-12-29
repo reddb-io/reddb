@@ -179,7 +179,6 @@ impl VectorSegment {
         if self.state != SegmentState::Growing {
             return;
         }
-
         let mut hnsw = HnswIndex::new(self.dimension, config.clone());
 
         for (&vector_id, vector) in &self.vectors {
@@ -207,7 +206,6 @@ impl VectorSegment {
         filter: Option<&MetadataFilter>,
     ) -> Vec<SearchResult> {
         let allowed: Option<HashSet<VectorId>> = filter.map(|f| self.metadata.filter(f));
-
         let candidates = self
             .vectors
             .iter()
@@ -250,7 +248,6 @@ impl VectorSegment {
         } else {
             hnsw.search(query, k)
         };
-
         hnsw_results
             .into_iter()
             .filter_map(|r| {
@@ -336,7 +333,6 @@ impl VectorCollection {
                 got: vector.len(),
             });
         }
-
         let segment_id = self.ensure_growing_segment();
         let segment = self.segments.get_mut(&segment_id).unwrap();
 
@@ -344,7 +340,6 @@ impl VectorCollection {
         segment.insert(vector_id, vector, metadata.unwrap_or_default())?;
 
         self.vector_to_segment.insert(vector_id, segment_id);
-
         if segment.len() >= self.config.max_vectors {
             self.seal_segment(segment_id);
         }
@@ -364,18 +359,15 @@ impl VectorCollection {
                 got: vector.len(),
             });
         }
-
         let segment_id = self.ensure_growing_segment();
         let segment = self.segments.get_mut(&segment_id).unwrap();
 
         segment.insert(id, vector, metadata.unwrap_or_default())?;
         self.vector_to_segment.insert(id, segment_id);
-
         let current_next = self.next_vector_id.load(AtomicOrdering::SeqCst);
         if id >= current_next {
             self.next_vector_id.store(id + 1, AtomicOrdering::SeqCst);
         }
-
         if segment.len() >= self.config.max_vectors {
             self.seal_segment(segment_id);
         }
@@ -406,13 +398,11 @@ impl VectorCollection {
         if query.len() != self.dimension {
             return Vec::new();
         }
-
         let mut all_results: Vec<SearchResult> = Vec::new();
         for segment in self.segments.values() {
             let segment_results = segment.search(query, k, filter);
             all_results.extend(segment_results);
         }
-
         all_results
             .sort_by(|a, b| cmp_distance(a.distance, b.distance).then_with(|| a.id.cmp(&b.id)));
         all_results.truncate(k);
@@ -430,7 +420,6 @@ impl VectorCollection {
             Some(s) => s,
             None => return Ok(false),
         };
-
         if !segment.can_write() {
             return Err(VectorStoreError::SegmentSealed);
         }
@@ -597,7 +586,6 @@ mod tests {
                 .insert(vec![i as f32, 0.0], Some(metadata))
                 .unwrap();
         }
-
         let filter = MetadataFilter::eq("even", true);
         let results = collection.search_with_filter(&[5.0, 0.0], 3, Some(&filter));
 
@@ -654,7 +642,6 @@ mod tests {
         assert!(!segment.can_write());
         assert_eq!(segment.state, SegmentState::Sealed);
         assert!(segment.hnsw_index.is_some());
-
         let results = segment.search(&random_vector(3, 12345), 5, None);
         assert_eq!(results.len(), 5);
     }
@@ -666,13 +653,10 @@ mod tests {
             hnsw_config: HnswConfig::default(),
         };
         let mut collection = VectorCollection::with_config("test", 3, config);
-
         for i in 0..15 {
             collection.insert(random_vector(3, i), None).unwrap();
         }
-
         assert!(collection.segment_count() >= 1);
-
         let sealed_count = collection
             .segments
             .values()
@@ -752,11 +736,9 @@ mod tests {
     #[test]
     fn test_cosine_metric() {
         let mut collection = VectorCollection::new("test", 3).with_metric(DistanceMetric::Cosine);
-
         collection.insert(vec![1.0, 0.0, 0.0], None).unwrap();
         collection.insert(vec![0.0, 1.0, 0.0], None).unwrap();
         collection.insert(vec![0.707, 0.707, 0.0], None).unwrap();
-
         let results = collection.search(&[0.707, 0.707, 0.0], 1);
         assert_eq!(results.len(), 1);
         assert!(results[0].distance < 0.01);
@@ -777,14 +759,12 @@ mod tests {
                 .insert(vec![i as f32, 0.0], Some(metadata))
                 .unwrap();
         }
-
         let filter = MetadataFilter::and(vec![
             MetadataFilter::eq("type", "high"),
             MetadataFilter::gt("score", MetadataValue::Integer(15)),
         ]);
 
         let results = collection.search_with_filter(&[17.0, 0.0], 5, Some(&filter));
-
         assert!(results.len() <= 4);
         for result in &results {
             let meta = result.metadata.as_ref().unwrap();

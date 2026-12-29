@@ -13,7 +13,6 @@ fn create_hypertable_registers_spec() {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'".into(),
     })
     .expect("create hypertable ok");
-
     let db = rt.db();
     let reg = db.hypertables();
     let spec = reg.get("metrics").expect("hypertable registered");
@@ -30,7 +29,6 @@ fn create_hypertable_with_ttl() {
         query: "CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '7d'".into(),
     })
     .expect("create hypertable with ttl ok");
-
     let db = rt.db();
     let spec = db.hypertables().get("events").expect("registered");
     assert_eq!(spec.chunk_interval_ns, 3_600_000_000_000);
@@ -71,7 +69,6 @@ fn create_hypertable_backing_collection_exists() {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '5m'".into(),
     })
     .expect("create hypertable ok");
-
     let db = rt.db();
     assert!(
         db.store().get_collection("metrics").is_some(),
@@ -155,7 +152,6 @@ fn plain_create_timeseries_registers_default_chunk_spec_and_routes_points() {
         query: "INSERT INTO legacy (metric, value, timestamp) VALUES ('cpu.idle', 94.8, 1704067200000000000)".into(),
     })
     .expect("insert timeseries point");
-
     let db = rt.db();
     let spec = db
         .hypertables()

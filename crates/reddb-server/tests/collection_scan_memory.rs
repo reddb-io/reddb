@@ -415,7 +415,6 @@ fn cold_collection_page_skips_payloads_before_its_requested_window() {
         items[0].data.as_row().unwrap().get_field("value"),
         Some(&Value::text("small"))
     );
-
     for cursor in [None, Some(ScanCursor { offset: 1 })] {
         let error = runtime.scan_collection("skip_scan", cursor, 1).unwrap_err();
         assert!(error.to_string().contains("limit"), "{error}");

@@ -175,22 +175,18 @@ impl GeoPageEnvelope {
     pub const fn empty() -> Self {
         Self([pack_interval(u32::MAX, 0); 4])
     }
-
     #[inline]
     pub const fn unbounded() -> Self {
         Self([pack_interval(0, u32::MAX); 4])
     }
-
     #[inline]
     pub const fn is_empty(&self) -> bool {
         unpack_min(self.0[0]) > unpack_max(self.0[0])
     }
-
     #[inline]
     pub fn mark_unbounded(&mut self) {
         *self = Self::unbounded();
     }
-
     #[inline]
     pub fn add_micro(&mut self, lat_micro: i32, lon_micro: i32) {
         if !(MIN_LAT_MICRO..=MAX_LAT_MICRO).contains(&lat_micro)
@@ -207,7 +203,6 @@ impl GeoPageEnvelope {
             *word = pack_interval(lo, hi);
         }
     }
-
     #[inline]
     pub fn add_degrees(&mut self, lat_deg: f64, lon_deg: f64) {
         if !lat_deg.is_finite()
@@ -237,7 +232,6 @@ impl GeoPageEnvelope {
             self.add_micro(y_hi, x_hi);
         }
     }
-
     #[inline]
     pub fn add_value(&mut self, value: Option<&Value>) {
         match value {
@@ -254,7 +248,6 @@ impl GeoPageEnvelope {
             Some(_) => {}
         }
     }
-
     #[inline]
     pub fn intersects(&self, region: &GeoQueryRegion) -> bool {
         if self.is_empty() {
@@ -386,12 +379,10 @@ impl H3CellLeafBloom {
     pub const fn empty() -> Self {
         Self([0; 4])
     }
-
     #[inline]
     pub const fn unbounded() -> Self {
         Self([u64::MAX; 4])
     }
-
     #[inline]
     pub fn add_cell(&mut self, cell: u64) {
         if cell == 0 {
@@ -402,7 +393,6 @@ impl H3CellLeafBloom {
             self.0[bit / 64] |= 1u64 << (bit % 64);
         }
     }
-
     #[inline]
     pub fn add_value(&mut self, value: Option<&Value>) {
         match value {
@@ -413,14 +403,12 @@ impl H3CellLeafBloom {
             Some(_) => *self = Self::unbounded(),
         }
     }
-
     #[inline]
     pub fn may_contain(&self, cell: u64) -> bool {
         h3_bloom_taps(cell)
             .into_iter()
             .all(|bit| (self.0[bit / 64] & (1u64 << (bit % 64))) != 0)
     }
-
     #[inline]
     pub fn may_contain_any(&self, cells: &[u64]) -> bool {
         cells.iter().any(|&c| self.may_contain(c))
@@ -446,7 +434,6 @@ mod tests {
 
         let query_ne =
             GeoQueryRegion::from_bbox(-23.44, -46.49, -23.41, -46.46).expect("valid NE query box");
-
         assert!(unpack_min(env.0[0]) <= query_ne.max_biased[0]);
         assert!(unpack_max(env.0[0]) >= query_ne.min_biased[0]);
         assert!(unpack_min(env.0[1]) <= query_ne.max_biased[1]);
@@ -455,7 +442,6 @@ mod tests {
             !env.intersects(&query_ne),
             "8-sided convex envelope must prune diagonal off-corridor leaf"
         );
-
         let query_nw =
             GeoQueryRegion::from_bbox(-23.42, -46.82, -23.38, -46.78).expect("valid NW query box");
         assert!(env.intersects(&query_nw));
@@ -535,7 +521,6 @@ mod tests {
                 }
             }
         }
-
         assert!(GeoQueryRegion::from_radius_km(0.0, 179.95, 20.0).is_none());
         assert!(GeoQueryRegion::from_radius_km(89.9, 0.0, 50.0).is_none());
         assert!(GeoQueryRegion::from_radius_km(0.0, 0.0, -1.0).is_none());
@@ -559,7 +544,6 @@ mod tests {
         assert!(bloom.may_contain(rj));
         assert!(bloom.may_contain_any(&[ny, sp]));
         assert!(!bloom.may_contain(ny));
-
         bloom.add_value(Some(&Value::text("unexpected".to_string())));
         assert!(bloom.may_contain(ny));
     }

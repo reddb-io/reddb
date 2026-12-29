@@ -617,7 +617,6 @@ impl RedDBServer {
         };
         let uid = decode_user_arg(user);
         let pols = store.effective_policies(&uid);
-
         let resource_echo = query.get("resource").cloned();
         let items: Vec<JsonValue> = pols
             .iter()

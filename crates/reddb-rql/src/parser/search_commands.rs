@@ -38,7 +38,6 @@ impl<'a> Parser<'a> {
 
     fn parse_search_similar(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-
         let mut vector_param: Option<usize> = None;
         let mut text_param: Option<usize> = None;
         let (vector, text) = if self.consume(&Token::Text)? {
@@ -55,10 +54,8 @@ impl<'a> Parser<'a> {
         } else {
             (self.parse_vector_literal()?, None)
         };
-
         self.expect(Token::Collection)?;
         let collection = self.parse_collection_name()?;
-
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? {
             if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -70,7 +67,6 @@ impl<'a> Parser<'a> {
         } else {
             10
         };
-
         let mut min_score_param: Option<usize> = None;
         let min_score = if self.consume(&Token::MinScore)? {
             if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -82,7 +78,6 @@ impl<'a> Parser<'a> {
         } else {
             0.0
         };
-
         let provider = if self.consume(&Token::Using)? {
             Some(match self.peek() {
                 Token::String(_) => self.parse_string()?,
@@ -110,13 +105,11 @@ impl<'a> Parser<'a> {
         self.advance()?;
 
         let query = self.parse_string()?;
-
         let collection = if self.consume(&Token::Collection)? || self.consume(&Token::In)? {
             Some(self.expect_ident()?)
         } else {
             None
         };
-
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? {
             if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -128,7 +121,6 @@ impl<'a> Parser<'a> {
         } else {
             10
         };
-
         let fuzzy = self.consume(&Token::Fuzzy)?;
 
         Ok(QueryExpr::SearchCommand(SearchCommand::Text {
@@ -155,14 +147,12 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         if vector.is_none() && query.is_none() {
             return Err(ParseError::new(
                 "SEARCH HYBRID requires at least SIMILAR or TEXT".to_string(),
                 self.position(),
             ));
         }
-
         if !(self.consume(&Token::Collection)? || self.consume(&Token::In)?) {
             return Err(ParseError::expected(
                 vec!["COLLECTION", "IN"],
@@ -171,7 +161,6 @@ impl<'a> Parser<'a> {
             ));
         }
         let collection = self.expect_collection_name()?;
-
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? || self.consume(&Token::K)? {
             let _ = self.consume(&Token::Eq)?;
@@ -204,7 +193,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? {
             if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -237,7 +225,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         let mut limit_param: Option<usize> = None;
         let limit = if self.consume(&Token::Limit)? {
             if matches!(self.peek(), Token::Dollar | Token::Question) {
@@ -309,7 +296,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         let mut limit = 25usize;
         let mut depth = 1usize;
         let mut limit_param: Option<usize> = None;
@@ -529,7 +515,6 @@ impl<'a> Parser<'a> {
                 } else {
                     self.parse_positive_integer("K")? as usize
                 };
-
                 self.expect(Token::Collection)?;
                 let collection = self.parse_collection_name()?;
 

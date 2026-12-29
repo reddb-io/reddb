@@ -409,7 +409,6 @@ pub fn prepare(
             range_id: request.range_id,
         },
     )?;
-
     if *current.owner() != request.expected_owner {
         return Err(TransitionRejection::OwnerMismatch {
             collection: request.collection.clone(),
@@ -434,7 +433,6 @@ pub fn prepare(
             current: current.version(),
         });
     }
-
     match current.role_of(&request.target) {
         RangeRole::Owner => {
             return Err(TransitionRejection::InvalidCandidate {
@@ -462,7 +460,6 @@ pub fn prepare(
             });
         }
     }
-
     let evidence =
         request
             .evidence
@@ -490,7 +487,6 @@ pub fn prepare(
             applied_lsn: evidence.applied_lsn,
         });
     }
-
     let next = current.transfer_to(request.target.clone(), request.new_replicas.clone());
     Ok(PreparedTransition {
         kind: request.kind,
@@ -658,7 +654,6 @@ mod tests {
         assert_eq!(outcome.new_epoch.value(), 2);
         assert_eq!(outcome.new_version.value(), 2);
         assert!(outcome.fenced_old_owner());
-
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-b"));
         assert_eq!(range.epoch().value(), 2);
@@ -698,7 +693,6 @@ mod tests {
         let req = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b")
             .with_replicas([ident("CN=node-a")]);
         run_transition(&mut catalog, &req).unwrap();
-
         let err = catalog
             .admit_public_write(
                 &ident("CN=node-a"),
@@ -708,7 +702,6 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, RangeWriteReject::NotOwner { .. }));
-
         assert!(catalog
             .admit_public_write(
                 &ident("CN=node-b"),
@@ -1032,7 +1025,6 @@ mod tests {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
         let first = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-b");
         run_transition(&mut catalog, &first).unwrap();
-
         let second = request(TransitionKind::Promote, &orders, "CN=node-a", "CN=node-c");
         let err = run_transition(&mut catalog, &second).unwrap_err();
         assert!(matches!(

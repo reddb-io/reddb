@@ -34,7 +34,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
            ('INC-001', 'gateway latency spike', 'open'), \
            ('INC-002', 'database failover drill', 'closed')",
     );
-
     exec(
         rt,
         "INSERT INTO runbooks DOCUMENT VALUES \
@@ -45,7 +44,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
         "INSERT INTO runbooks DOCUMENT VALUES \
          ({\"title\":\"db rotation\",\"summary\":\"rotate database credentials\"})",
     );
-
     exec(
         rt,
         "INSERT INTO settings KV (key, value) VALUES ('gateway timeout', '5000ms')",
@@ -54,7 +52,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
         rt,
         "INSERT INTO settings KV (key, value) VALUES ('cache ttl', '60s')",
     );
-
     exec(
         rt,
         "INSERT INTO topology NODE (label, node_type, role) VALUES \
@@ -65,7 +62,6 @@ fn seed_multi_model(rt: &RedDBRuntime) {
         "INSERT INTO topology NODE (label, node_type, role) VALUES \
            ('database', 'Host', 'storage')",
     );
-
     exec(
         rt,
         "INSERT INTO notes VECTOR (dense, content) VALUES \
@@ -101,7 +97,6 @@ fn search(rt: &RedDBRuntime, query: &str) -> reddb::runtime::ContextSearchResult
 fn search_context_returns_each_model_bucket() {
     let rt = open_rt();
     seed_multi_model(&rt);
-
     let result = search(&rt, "gateway");
 
     assert!(
@@ -130,7 +125,6 @@ fn search_context_returns_each_model_bucket() {
 fn search_context_no_match_yields_empty_grounded_response() {
     let rt = open_rt();
     seed_multi_model(&rt);
-
     let result = search(&rt, "supercalifragilistic-nonesuch-term-z9");
 
     let total = result.tables.len()
@@ -190,7 +184,6 @@ fn value_to_i64(value: &Value) -> Option<i64> {
 #[test]
 fn ask_with_mock_provider_cites_grounded_sources() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = MockOpenAiStub::start("the incident is mocked [^1]");
     let _api_base = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
     let _api_base2 = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -202,7 +195,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
     seed_multi_model(&rt);
     rt.execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
         .expect("disable transport retries");
-
     let result = rt
         .execute_query("ASK 'show incidents matching INC-001 with status' STRICT OFF LIMIT 5")
         .expect("ASK should succeed against the mock provider");
@@ -212,7 +204,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         .records
         .first()
         .expect("ASK returns one canonical row");
-
     let answer = record
         .get("answer")
         .and_then(|v| match v {
@@ -224,7 +215,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         answer.contains("the incident is mocked"),
         "answer should be the mock-provider response verbatim, got: {answer:?}"
     );
-
     let provider = record
         .get("provider")
         .and_then(|v| match v {
@@ -233,7 +223,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         })
         .expect("provider column must be Text");
     assert_eq!(provider, "openai");
-
     let sources_count = record
         .get("sources_count")
         .and_then(|v| match v {
@@ -245,7 +234,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         sources_count > 0,
         "ASK must ship at least one grounded source to the provider, got {sources_count}"
     );
-
     let sources_flat = record
         .get("sources_flat")
         .and_then(|v| match v {
@@ -258,7 +246,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
         sources_flat.contains("incidents") || sources_flat.contains("INC-001"),
         "sources_flat must reference the grounded incident, got: {sources_flat}"
     );
-
     assert!(
         stub.request_count() >= 1,
         "mock provider should have received at least one request"
@@ -268,7 +255,6 @@ fn ask_with_mock_provider_cites_grounded_sources() {
 #[test]
 fn ask_without_grounding_yields_clear_limitation() {
     let _env = env_lock().lock().expect("env lock");
-
     let stub = MockOpenAiStub::start("UNEXPECTED — should never be invoked");
     let _provider = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
     let _api_base = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
@@ -279,7 +265,6 @@ fn ask_without_grounding_yields_clear_limitation() {
     seed_multi_model(&rt);
     rt.execute_query("SET CONFIG runtime.ai.transport_retry_max_attempts = 1")
         .expect("disable transport retries");
-
     let err = rt
         .execute_query("ASK '??? ...' STRICT OFF LIMIT 5")
         .expect_err(

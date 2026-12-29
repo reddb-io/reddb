@@ -360,7 +360,6 @@ impl RedDBRuntime {
                 continue;
             }
             let cutoff = super::retention_sweeper::cutoff_ms(now_ms, retention_ms);
-
             if db.hypertables().get(name).is_some() && self.owns_collection_range_for_sweep(name) {
                 let cutoff_ns = u64::try_from(cutoff.max(0))
                     .unwrap_or(0)
@@ -384,7 +383,6 @@ impl RedDBRuntime {
             if allowance == 0 {
                 continue;
             }
-
             let ledger_expired = |entity: &crate::storage::UnifiedEntity| {
                 super::control_events_retention::is_expired(entity, cutoff)
             };
@@ -440,7 +438,6 @@ impl RedDBRuntime {
                     .record_tick(name, 0, 1, now_ms);
                 continue;
             }
-
             let submitted = candidates.len();
             let first = candidates.first().copied();
             let mutations_before = store.mutations_since_checkpoint(name);
@@ -616,7 +613,6 @@ impl RedDBRuntime {
                 continue;
             }
             remaining = remaining.saturating_sub(candidates.len());
-
             let mut cascade_ids = std::collections::HashSet::new();
             let is_graph = contract
                 .as_ref()
@@ -1183,7 +1179,6 @@ mod universal_ttl_tests {
             format!("{ret_err:?}").contains("hash chain"),
             "unexpected error: {ret_err:?}"
         );
-
         rt.execute_query("INSERT INTO audit (action) VALUES ('login')")
             .expect("ledger insert without TTL");
     }
@@ -1193,7 +1188,6 @@ mod universal_ttl_tests {
         let rt = RedDBRuntime::in_memory().expect("runtime");
         rt.execute_query("CREATE GRAPH social")
             .expect("create graph");
-
         rt.execute_query(
             "INSERT INTO social NODE (label, node_type) VALUES ('alice', 'Person') WITH EXPIRES AT 1000000",
         )
@@ -1202,7 +1196,6 @@ mod universal_ttl_tests {
             .expect("insert bob");
         rt.execute_query("INSERT INTO social NODE (label, node_type) VALUES ('carol', 'Person')")
             .expect("insert carol");
-
         rt.execute_query(
             "INSERT INTO social EDGE (from, to, label) VALUES ('alice', 'bob', 'KNOWS')",
         )
@@ -1211,7 +1204,6 @@ mod universal_ttl_tests {
             "INSERT INTO social EDGE (from, to, label) VALUES ('bob', 'carol', 'KNOWS')",
         )
         .expect("insert edge bob->carol");
-
         let swept = rt.sweep_individual_ttl_tick_at(64, 2_000_000);
         assert_eq!(
             swept, 2,
@@ -1247,14 +1239,12 @@ mod universal_ttl_tests {
         let rt = RedDBRuntime::in_memory().expect("runtime");
         rt.execute_query("CREATE HYPERTABLE telemetry TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'")
             .expect("create hypertable");
-
         let db = rt.db();
         let ht = db.hypertables();
         ht.route("telemetry", 1_000 * 1_000_000).expect("old chunk");
         ht.route("telemetry", 100_000 * 1_000_000)
             .expect("fresh chunk");
         assert_eq!(ht.show_chunks("telemetry").len(), 2);
-
         rt.sweep_retention_tick_at(64, 100_000);
         assert_eq!(ht.show_chunks("telemetry").len(), 1);
         let state = rt.inner.retention_sweeper.read().get("telemetry");
@@ -1448,7 +1438,6 @@ mod universal_ttl_tests {
             .expect("append");
         cp_log.commit_entry(&entry).expect("commit");
         coordinator.sync_from_control_log(&cp_log);
-
         let mut mirror_keys = Vec::new();
         let mut owned_keys = Vec::new();
         for idx in 0..400 {
@@ -1495,7 +1484,6 @@ mod universal_ttl_tests {
             );
             store.set_metadata("starve_kv", id, meta).expect("set meta");
         }
-
         let swept = rt.sweep_individual_ttl_tick_at(8, 5_000);
         assert_eq!(swept, 5, "all 5 owned rows must be swept in one tick");
         let manager = store.get_collection("starve_kv").expect("manager");
@@ -1529,7 +1517,6 @@ mod universal_ttl_tests {
         let db_paths: Vec<_> = (0..3)
             .map(|i| dir.path().join(format!("{}.rdb", node_ids[i])))
             .collect();
-
         let cluster_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -1649,7 +1636,6 @@ mod universal_ttl_tests {
                 supervisors.push(sup);
                 servers.push(task);
             }
-
             let coord0 = Arc::clone(&coords[0]);
             tokio::task::spawn_blocking(move || {
                 for i in 0..30usize {
@@ -1670,7 +1656,6 @@ mod universal_ttl_tests {
             })
             .await
             .expect("seed cluster ttl");
-
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let counts: Vec<usize> = runtimes
@@ -1691,7 +1676,6 @@ mod universal_ttl_tests {
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-
             let future_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -1711,7 +1695,6 @@ mod universal_ttl_tests {
                 total_swept, 30,
                 "exactly 30 owned expired rows must be swept across the 3 range owners"
             );
-
             let converge_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let visible_counts: Vec<usize> = runtimes
@@ -1750,7 +1733,6 @@ mod universal_ttl_tests {
             drop(runtimes);
         });
         cluster_rt.shutdown_timeout(std::time::Duration::from_secs(2));
-
         for (i, path) in db_paths.iter().enumerate() {
             let reopened = RedDBRuntime::with_options(
                 crate::RedDBOptions::persistent(path)

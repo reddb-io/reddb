@@ -92,12 +92,9 @@ fn header_pointer_to_missing_page_returns_clear_error() {
     let vault = Vault::with_certificate(&pager, TEST_CERTIFICATE).unwrap();
 
     vault.save(&pager, &fat_state()).unwrap();
-
     let _ = vault.load(&pager).unwrap().expect("baseline load");
-
     let bogus_id = pager.page_count().unwrap() + 1024;
     corrupt_first_data_pointer(&pager, bogus_id);
-
     drop(vault);
     drop(pager);
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
@@ -122,7 +119,6 @@ fn data_page_magic_corruption_returns_clear_error() {
         first_data >= 3,
         "fat state should have produced at least one data page"
     );
-
     corrupt_data_page_magic(&pager, first_data);
 
     drop(vault);
@@ -172,7 +168,6 @@ fn premature_terminator_with_outstanding_payload_fails() {
 fn legacy_v1_vault_refuses_to_load() {
     let (_dir, db_path) = scratch_path("legacy-v1");
     let pager = Pager::open(&db_path, PagerConfig::default()).unwrap();
-
     while pager.page_count().unwrap() <= 2 {
         pager.allocate_page(PageType::Vault).unwrap();
     }

@@ -314,7 +314,6 @@ fn whole_rows_share_their_names() {
 fn points_and_nodes_share_their_names() {
     use crate::storage::entity::{TimeSeriesData, TimeSeriesPointKind};
     use std::collections::HashMap;
-
     let more = |value: i64| -> HashMap<String, Value> {
         let names = ["created_at", "red_kind", "x", "y", "z"];
         names

@@ -43,7 +43,6 @@ fn hint_is_surfaced_per_node_and_normalised() {
             hint.y
         );
     }
-
     let json = doc.to_json();
     let node0 = json["nodes"].as_array().expect("nodes array")[0]
         .as_object()
@@ -68,7 +67,6 @@ fn identical_cluster_across_reload_yields_identical_hints() {
             })
             .collect()
     };
-
     let rt = db.open_runtime();
     let outcome = topo::refresh(&rt, &cluster()).expect("second refresh");
     let doc = topo::build_graph_doc(&rt, outcome.cache_status(), true).expect("second graph doc");

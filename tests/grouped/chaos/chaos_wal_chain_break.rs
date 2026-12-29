@@ -27,7 +27,6 @@ fn restore_fails_closed_when_wal_chain_is_broken() {
     let restore_path = work.join("restore").join("data.rdb");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&wal_dir).unwrap();
-
     let snapshot = snapshot_dir.join("1-100.snapshot");
     RedDB::open(&snapshot).unwrap().flush().unwrap();
     publish_snapshot_manifest(
@@ -44,7 +43,6 @@ fn restore_fails_closed_when_wal_chain_is_broken() {
         },
     )
     .unwrap();
-
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());
     let mut prev: Option<String> = None;
     let mut metas = Vec::new();
@@ -61,7 +59,6 @@ fn restore_fails_closed_when_wal_chain_is_broken() {
         prev = m.sha256.clone();
         metas.push(m);
     }
-
     let mut sidecar2 = load_wal_segment_manifest(&LocalBackend, &metas[1].key)
         .unwrap()
         .expect("segment 2 sidecar");

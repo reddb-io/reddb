@@ -254,7 +254,6 @@ pub fn check_grant(
     if ctx.effective_role == Role::Admin {
         return Ok(());
     }
-
     if action != Action::Unmask {
         let no_access_grants = !grants.user_grants.iter().any(Grant::gives_access)
             && !grants.public_grants.iter().any(Grant::gives_access);
@@ -280,7 +279,6 @@ pub fn check_grant(
             };
         }
     }
-
     let scan = |g: &Grant| g.columns.is_none() && g.authorises(action, resource, ctx.tenant);
     if grants.user_grants.iter().any(scan) || grants.public_grants.iter().any(scan) {
         return Ok(());
@@ -602,7 +600,6 @@ mod tests {
         col_unmask.columns = Some(vec!["email".into()]);
         assert!(col_unmask.authorises_column(Action::Unmask, &t("users"), "EMAIL", None));
         assert!(!col_unmask.authorises_column(Action::Unmask, &t("users"), "ssn", None));
-
         let view = GrantsView {
             user_grants: std::slice::from_ref(&col_unmask),
             public_grants: &[],

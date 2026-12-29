@@ -91,7 +91,6 @@ impl Modality {
             _ => None,
         }
     }
-
     pub const ALL: [Self; 4] = [Self::Embed, Self::Generate, Self::Vision, Self::Moderate];
 }
 

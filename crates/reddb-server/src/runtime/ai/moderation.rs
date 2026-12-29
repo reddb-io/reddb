@@ -83,7 +83,6 @@ pub fn moderate_local(model: &str, text: String) -> RedDBResult<ModerationOutcom
 #[cfg(test)]
 mod tests {
     use super::*;
-
     static BACKEND_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     struct AllowAll;

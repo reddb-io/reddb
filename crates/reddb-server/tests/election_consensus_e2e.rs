@@ -150,7 +150,6 @@ fn candidate_below_watermark_cannot_win() {
 fn restarted_voter_does_not_double_vote() {
     let dir = temp_cluster_dir("restart");
     let path = dir.path().join("r2.lastvote.json");
-
     {
         let voter = Voter::new("r2", FileLastVoteStore::new(&path));
         assert!(voter
@@ -186,7 +185,6 @@ fn failed_probe_does_not_bump_term() {
     let req = candidate("r1", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
-
     assert!(
         matches!(outcome, ElectionOutcome::ProbeFailed { .. }),
         "got {outcome:?}"
@@ -210,7 +208,6 @@ fn witness_completes_the_quorum() {
     let req = candidate("r1", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
-
     assert!(
         matches!(
             outcome,
@@ -236,7 +233,6 @@ fn catching_up_replica_is_non_voting() {
     let req = candidate("r1", 4, 150, 100);
 
     let outcome = ElectionCoordinator::run(&req, &mut cluster, LONG);
-
     assert!(
         matches!(
             outcome,
@@ -255,7 +251,6 @@ fn no_two_primaries_in_a_term_under_partition() {
     let dir = temp_cluster_dir("partition");
     let ids = ["a", "b", "c", "d", "e"];
     let members: Vec<Member> = ids.iter().map(|id| Member::data_voting(*id)).collect();
-
     let mut majority = Cluster::new(dir.path().to_path_buf(), members.clone(), 100);
     majority.partition_away("a");
     majority.partition_away("b");
@@ -283,7 +278,6 @@ fn no_two_primaries_in_a_term_under_partition() {
         "minority side must not also elect a primary for term 5, got {a_outcome:?}",
     );
     assert_eq!(minority.promoted, None, "no second primary in term 5");
-
     let d_path = dir.path().join("d.lastvote.json");
     let d = Voter::new("d", FileLastVoteStore::new(&d_path));
     assert_eq!(

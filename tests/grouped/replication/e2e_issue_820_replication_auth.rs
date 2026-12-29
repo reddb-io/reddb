@@ -153,7 +153,6 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         &["cluster:replication:stream", "cluster:replication:ack"],
         "cluster:replication",
     );
-
     store
         .create_user_in_tenant(Some("acme"), "wide", "p", Role::Admin)
         .unwrap();
@@ -528,7 +527,6 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         std::env::remove_var("REDDB_REPLICATION_USERNAME_FILE");
         std::env::remove_var("REDDB_REPLICATION_API_KEY_FILE");
     }
-
     unsafe {
         std::env::set_var("REDDB_REPLICATION_API_KEY", "rejected-test-key");
     }

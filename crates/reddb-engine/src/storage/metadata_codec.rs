@@ -785,7 +785,6 @@ mod m15_flat_bulk_tests {
 
         assert_eq!(flat, expected, "flat bulk action bytes must match exactly");
         assert_eq!(refs.len(), entities.len());
-
         let mut visited = Vec::new();
         reddb_file::visit_store_wal_entity_records(&flat, |coll, offset, rec| {
             visited.push((

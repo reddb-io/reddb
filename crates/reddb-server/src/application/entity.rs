@@ -392,7 +392,6 @@ pub(crate) fn apply_patch_operations_to_storage_map(
     if operations.is_empty() {
         return Ok(());
     }
-
     let named: std::collections::HashSet<&String> =
         operations.iter().filter_map(|op| op.path.first()).collect();
     let mut patch_target = JsonValue::Object(

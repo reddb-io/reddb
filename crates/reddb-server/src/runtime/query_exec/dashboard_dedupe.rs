@@ -688,7 +688,6 @@ fn build_eligible_dedupe_key(
     }
 
     let manager = db.store().get_collection(&query.table)?;
-
     if db.collection_default_ttl_ms(&query.table).is_some() {
         return None;
     }
@@ -1359,7 +1358,6 @@ mod tests {
                 DashboardDedupeMode::Off,
                 "dashboard dedupe must default to OFF"
             );
-
             for bad in ["'on'", "'true'", "'invalid'", "''", "1", "true"] {
                 let err = rt
                     .execute_query(&format!(
@@ -1376,7 +1374,6 @@ mod tests {
                 None,
                 "invalid SET CONFIG must never persist"
             );
-
             seed_metrics_table(&rt, "off_tbl", 40);
             let r = rt
                 .execute_query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM off_tbl")
@@ -1384,7 +1381,6 @@ mod tests {
             assert_eq!(extract_i64(&r, "n"), 40);
             assert_eq!(extract_i64(&r, "s"), 400);
             assert_eq!(coord.metrics_snapshot().shared_hits_total, 0);
-
             rt.execute_query(&format!(
                 "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'shadow'"
             ))
@@ -1399,7 +1395,6 @@ mod tests {
             assert!(metrics_body.contains("reddb_dashboard_dedupe_shadow_proposed_total "));
             assert!(metrics_body.contains("reddb_dashboard_dedupe_discards_total "));
             assert!(metrics_body.contains("reddb_dashboard_dedupe_bypassed_total "));
-
             rt.execute_query(&format!(
                 "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
             ))
@@ -1407,7 +1402,6 @@ mod tests {
             assert_eq!(coord.mode(), DashboardDedupeMode::Enabled);
             rt.checkpoint().expect("checkpoint");
         }
-
         let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
         let coord = coordinator_for_store(&rt.db().store());
         assert_eq!(
@@ -1434,7 +1428,6 @@ mod tests {
         let expected = rt.execute_query(sql).expect("oracle").result;
 
         let coord = coordinator_for_store(&rt.db().store());
-
         rt.execute_query(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
         ))
@@ -1515,7 +1508,6 @@ mod tests {
             "7 concurrent followers in enabled mode must hit shared in-flight result"
         );
         assert_eq!(after_enabled.active_inflight, 0);
-
         rt.execute_query(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'shadow'"
         ))
@@ -1631,7 +1623,6 @@ mod tests {
 
         let coord = coordinator_for_store(&rt.db().store());
         let start_hits = coord.metrics_snapshot().shared_hits_total;
-
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
         let hold_once = Arc::new(AtomicBool::new(true));
@@ -1682,7 +1673,6 @@ mod tests {
                 );
             }
         }
-
         set_current_connection_id(102);
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
@@ -1690,20 +1680,17 @@ mod tests {
             .execute_query_with_params(base_sql, &[Value::text("eu")])
             .expect("param eu");
         assert_eq!(extract_i64(&r_param, "s"), 30);
-
         set_current_tenant("t2".to_string());
         let r_tenant = rt
             .execute_query_with_params(base_sql, &[Value::text("us")])
             .expect("tenant t2");
         assert_eq!(extract_i64(&r_tenant, "s"), 20);
-
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("bob".to_string()), Role::Admin);
         let r_role = rt
             .execute_query_with_params(base_sql, &[Value::text("us")])
             .expect("role bob admin");
         assert_eq!(extract_i64(&r_role, "s"), 10);
-
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
         let r_mask_reader = rt
             .execute_query("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'")
@@ -1717,7 +1704,6 @@ mod tests {
             r_mask_admin.result.records[0].get("sc"),
             "masked Reader and unmasked Admin must see distinct values"
         );
-
         set_current_connection_id(103);
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
@@ -1732,7 +1718,6 @@ mod tests {
             coord.metrics_snapshot().bypassed_total > bypassed_before_tx,
             "explicit BEGIN transaction must bypass dashboard dedupe"
         );
-
         set_current_connection_id(104);
         let bypassed_before_vol = coord.metrics_snapshot().bypassed_total;
         let _ = rt
@@ -1745,7 +1730,6 @@ mod tests {
             coord.metrics_snapshot().bypassed_total >= bypassed_before_vol + 2,
             "volatile NOW() and GEN_RANDOM_UUID() queries must bypass dashboard dedupe"
         );
-
         clear_current_auth_identity();
         clear_current_tenant();
         set_current_connection_id(105);
@@ -1761,7 +1745,6 @@ mod tests {
             .execute_query_with_params(base_sql, &[Value::text("us")])
             .expect("post-write agg");
         assert_eq!(extract_i64(&r_post_write, "s"), 510);
-
         clear_current_auth_identity();
         clear_current_tenant();
         clear_current_connection_id();
@@ -1773,7 +1756,6 @@ mod tests {
         let r_leader = leader_handle.join().expect("leader join");
         assert_eq!(extract_i64(&r_leader, "n"), 1);
         assert_eq!(extract_i64(&r_leader, "s"), 10);
-
         let ddl_before = rt.ddl_epoch();
         rt.execute_query("ALTER TABLE iso_tbl ADD COLUMN extra_tag TEXT")
             .expect("alter table");
@@ -1835,7 +1817,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         });
-
         let sql = "SELECT COUNT(*) AS n, SUM(amount) AS s FROM live_tbl";
         for _wave in 0..4 {
             let barrier = Arc::new(Barrier::new(8));
@@ -1892,7 +1873,6 @@ mod tests {
         .expect("enable dedupe");
         let coord = coordinator_for_store(&rt.db().store());
         let sql = "SELECT COUNT(*) AS n, SUM(amount) AS s FROM cancel_tbl";
-
         let before_cancel = coord.metrics_snapshot();
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1959,7 +1939,6 @@ mod tests {
         let after_cancel = coord.metrics_snapshot();
         assert!(after_cancel.discards_total > before_cancel.discards_total);
         assert_eq!(after_cancel.active_inflight, 0);
-
         let before_panic = coord.metrics_snapshot();
         let release2 = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered2 = Arc::new((Mutex::new(false), Condvar::new()));
@@ -2013,7 +1992,6 @@ mod tests {
         let after_panic = coord.metrics_snapshot();
         assert!(after_panic.discards_total > before_panic.discards_total);
         assert_eq!(after_panic.active_inflight, 0);
-
         let release3 = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered3 = Arc::new((Mutex::new(false), Condvar::new()));
         let err_once = Arc::new(AtomicBool::new(true));

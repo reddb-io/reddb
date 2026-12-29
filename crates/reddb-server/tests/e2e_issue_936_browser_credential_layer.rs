@@ -190,12 +190,10 @@ fn browser_login_issues_access_jwt_and_secure_refresh_cookie() {
         None,
     );
     assert_eq!(reply.status, 200, "login body: {}", reply.body);
-
     let access = json_field(&reply.body, "access_token").expect("access_token present");
     assert!(access.split('.').count() == 3, "access_token is a JWT");
     assert!(reply.body.contains("\"token_type\":\"Bearer\""));
     assert!(reply.body.contains("\"role\":\"admin\""));
-
     let cookie = reply.header("set-cookie").expect("Set-Cookie present");
     assert!(cookie.contains("reddb_refresh="), "cookie: {cookie}");
     assert!(
@@ -252,9 +250,7 @@ fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
     let set_cookie = login.header("set-cookie").expect("cookie").to_string();
     let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
     let first_access = json_field(&login.body, "access_token").unwrap().to_string();
-
     std::thread::sleep(Duration::from_millis(1100));
-
     let refresh = http_post(addr, "/auth/browser/refresh", "", Some(&cookie_pair));
     assert_eq!(refresh.status, 200, "refresh body: {}", refresh.body);
     let second_access = json_field(&refresh.body, "access_token").expect("refreshed access");
@@ -268,10 +264,8 @@ fn browser_refresh_rotates_access_and_cookie_then_logout_clears() {
             .is_some_and(|c| c.contains("reddb_refresh=")),
         "refresh must rotate the cookie"
     );
-
     let no_cookie = http_post(addr, "/auth/browser/refresh", "", None);
     assert_eq!(no_cookie.status, 401);
-
     let logout = http_post(addr, "/auth/browser/logout", "", Some(&cookie_pair));
     assert_eq!(logout.status, 200);
     let cleared = logout
@@ -335,10 +329,8 @@ async fn ws_handshake_rejects_garbage_and_refresh_tokens() {
     let authority = build_authority(15 * 60);
     let runtime = build_runtime(Arc::clone(&authority));
     let addr = start_redwire(Arc::clone(&runtime)).await;
-
     let (_s1, garbage) = oauth_jwt_handshake(addr, "not.a.jwt").await;
     assert_eq!(garbage.kind, MessageKind::AuthFail);
-
     let identity = BrowserIdentity {
         username: "alice".to_string(),
         tenant: None,
@@ -371,10 +363,8 @@ async fn established_session_survives_access_token_expiry() {
         .issue(&identity, now_unix_secs())
         .unwrap()
         .access_token;
-
     let (mut stream, ok) = oauth_jwt_handshake(addr, &access).await;
     assert_eq!(ok.kind, MessageKind::AuthOk);
-
     for sql in [
         "CREATE TABLE widgets (id INTEGER, name TEXT)",
         "INSERT INTO widgets (id, name) VALUES (1, 'a')",
@@ -393,13 +383,11 @@ async fn established_session_survives_access_token_expiry() {
             String::from_utf8_lossy(&reply.payload)
         );
     }
-
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(
         authority.validate_access(&access, now_unix_secs()).is_err(),
         "precondition: the access token is now expired"
     );
-
     write_frame(
         &mut stream,
         &build_query_frame(11, "SELECT id, name FROM widgets").expect("query frame"),
@@ -411,7 +399,6 @@ async fn established_session_survives_access_token_expiry() {
         MessageKind::Result,
         "query after token expiry must still succeed"
     );
-
     write_frame(
         &mut stream,
         &build_open_stream_frame(
@@ -433,7 +420,6 @@ async fn established_session_survives_access_token_expiry() {
         "stream must open post-expiry: {}",
         String::from_utf8_lossy(&ack.payload)
     );
-
     let mut saw_chunk = false;
     loop {
         let frame = read_frame(&mut stream).await;
@@ -763,7 +749,6 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
     assert_eq!(handshake.kind, MessageKind::AuthOk);
     let (mut other, handshake) = oauth_jwt_handshake(wire, &other_access).await;
     assert_eq!(handshake.kind, MessageKind::AuthOk);
-
     tokio::time::sleep(Duration::from_secs(1)).await;
     let rotated = rotate(issuer.1, &cookie);
     assert_eq!(rotated.status, 200);
@@ -806,7 +791,6 @@ async fn redwire_logout_refuses_open_and_new_connections_only_for_that_login() {
         }
         additional.push((socket, build_request_frame(11, kind, payload).unwrap()));
     }
-
     assert_eq!(
         http_post(issuer.1, "/auth/browser/logout", "", Some(&cookie)).status,
         200

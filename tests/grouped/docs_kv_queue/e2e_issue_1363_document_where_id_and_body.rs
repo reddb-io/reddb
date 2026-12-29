@@ -72,7 +72,6 @@ fn update_documents_where_id_matches_by_logical_id() {
     let returned = &updated.result.records[0];
     assert_eq!(text_field(returned, "name"), "alpha");
     assert_eq!(int_field(returned, "score"), 15);
-
     let beta = exec(
         &rt,
         "SELECT score FROM issue1363_update_id WHERE name = 'beta'",
@@ -176,7 +175,6 @@ fn no_match_reports_zero_not_error() {
         "SELECT name FROM issue1363_nomatch WHERE id = 99999999",
     );
     assert_eq!(select.result.records.len(), 0, "no id match → no rows");
-
     let all = exec(&rt, "SELECT name FROM issue1363_nomatch");
     assert_eq!(all.result.records.len(), 2);
 }

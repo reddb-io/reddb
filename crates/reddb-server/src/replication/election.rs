@@ -245,14 +245,12 @@ impl<S: LastVoteStore> Voter<S> {
         }
 
         let last = self.store.load()?;
-
         if req.term < last.term {
             return Ok(VoteDecision::Refused(RefusalReason::StaleTerm {
                 candidate_term: req.term,
                 voter_term: last.term,
             }));
         }
-
         if req.term == last.term {
             match &last.voted_for {
                 Some(other) if other != &req.candidate_id => {
@@ -265,7 +263,6 @@ impl<S: LastVoteStore> Voter<S> {
                 None => {}
             }
         }
-
         if !req.dry_run {
             self.store.persist(&LastVote {
                 term: req.term,
@@ -354,13 +351,11 @@ impl ElectionCoordinator {
         let members = tx.members();
         let needed = quorum_threshold(&members);
         let new_term = req.new_term();
-
         let peers: Vec<String> = members
             .iter()
             .filter(|m| m.is_voter() && m.id != req.candidate.id)
             .map(|m| m.id.clone())
             .collect();
-
         let probe = VoteRequest::probe(&req.candidate.id, new_term, req.last_log_lsn);
         let probe_votes = match Self::collect(tx, &peers, &probe, needed, timeout) {
             CollectResult::Reached(v) => v,
@@ -370,7 +365,6 @@ impl ElectionCoordinator {
             CollectResult::TimedOut(v) => return ElectionOutcome::TimedOut { votes: v, needed },
         };
         debug_assert!(probe_votes >= needed);
-
         tx.bump_term(new_term);
         let ballot = VoteRequest::real(&req.candidate.id, new_term, req.last_log_lsn);
         match Self::collect(tx, &peers, &ballot, needed, timeout) {

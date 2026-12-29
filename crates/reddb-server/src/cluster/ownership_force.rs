@@ -262,7 +262,6 @@ pub fn force_transition(
         target: request.target.clone(),
         disposition,
     };
-
     if request.capability.is_none() {
         return audit(ForcedTransitionDisposition::Denied(
             ForceDenial::MissingCapability,
@@ -273,7 +272,6 @@ pub fn force_transition(
             ForceDenial::MissingReason,
         ));
     }
-
     let Some(current) = catalog.range(&request.collection, request.range_id) else {
         return audit(ForcedTransitionDisposition::Failed(
             ForceFailure::UnknownRange,
@@ -440,7 +438,6 @@ mod tests {
             }
             other => panic!("expected Allowed, got {other:?}"),
         }
-
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-z"));
         assert_eq!(range.epoch().value(), 2);
@@ -479,11 +476,9 @@ mod tests {
                 OwnershipEpoch::initial()
             )
             .is_ok());
-
         let req = authorised_request(&orders, "CN=node-b").with_replicas([ident("CN=node-a")]);
         let audit = force_transition(&mut catalog, &req, 1_000);
         assert!(audit.is_allowed());
-
         let err = catalog
             .admit_public_write(
                 &ident("CN=node-a"),
@@ -493,7 +488,6 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, RangeWriteReject::NotOwner { .. }));
-
         let current_epoch = catalog.range(&orders, RangeId::new(1)).unwrap().epoch();
         assert!(catalog
             .admit_public_write(&ident("CN=node-b"), &orders, b"k", current_epoch)
@@ -525,10 +519,8 @@ mod tests {
             TransitionRequest,
         };
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
-
         let forced = force_transition(&mut catalog, &authorised_request(&orders, "CN=node-b"), 10);
         assert!(forced.is_allowed());
-
         let stale = TransitionRequest::new(
             TransitionKind::Promote,
             orders.clone(),

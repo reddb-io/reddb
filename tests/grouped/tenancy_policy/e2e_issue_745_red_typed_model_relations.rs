@@ -263,7 +263,6 @@ fn red_typed_relations_respect_tenant_scope() {
         &rt,
         "CREATE TABLE globex_orders (id INT, tenant_id TEXT) TENANT BY (tenant_id)",
     );
-
     let tables = names(&select(&rt, "SELECT name FROM red.tables").result.records);
     assert!(
         tables.contains("globex_orders"),
@@ -285,7 +284,6 @@ fn red_typed_relations_respect_tenant_scope() {
         !kv.contains("acme_kv"),
         "globex must not see acme's KV: {kv:?}"
     );
-
     exec(&rt, "SET TENANT NULL");
     let admin_tables = names(&select(&rt, "SELECT name FROM red.tables").result.records);
     assert!(admin_tables.contains("acme_orders"));

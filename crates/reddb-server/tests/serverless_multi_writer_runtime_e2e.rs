@@ -159,7 +159,6 @@ fn concurrent_instances_fence_losers_and_cold_successor_preserves_commits() {
         remote_key.exists(),
         "winner published the shared remote database"
     );
-
     let loser = nodes
         .iter()
         .enumerate()

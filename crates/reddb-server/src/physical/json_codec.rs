@@ -559,7 +559,6 @@ mod tests {
     fn analytical_storage_round_trips_and_defaults_none() {
         let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
         assert!(contract.analytical_storage.is_none());
-
         let JsonValue::Object(mut obj) = minimal_contract_object(None) else {
             unreachable!()
         };
@@ -582,7 +581,6 @@ mod tests {
     fn ai_policy_round_trips_and_defaults_none() {
         let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
         assert!(contract.ai_policy.is_none());
-
         let mut contract =
             collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
         contract.ai_policy = Some(crate::catalog::AiPolicy {

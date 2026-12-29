@@ -742,7 +742,6 @@ mod tests {
         assert_eq!(generation.wal_lsn, 40);
         assert_eq!(generation.owner_of(57), Some(epoch_a));
         assert_eq!(generation.owner_of(58), Some(epoch_b));
-
         assert!(matches!(
             first.publish_generation(&lease("a", 1), &pointer("a3", 60)),
             Err(SnapshotPublicationError::Fenced(_))

@@ -946,7 +946,6 @@ pub(crate) fn collection_ui_metadata_json(
                 .collect(),
         ),
     );
-
     let mut schema = Map::new();
     schema.insert(
         "mode".to_string(),
@@ -1043,7 +1042,6 @@ pub(crate) fn collection_ui_metadata_json(
             .unwrap_or(JsonValue::Null),
     );
     object.insert("retention".to_string(), JsonValue::Object(retention));
-
     let mut tenant_scope = Map::new();
     tenant_scope.insert("kind".to_string(), JsonValue::String("unknown".to_string()));
     tenant_scope.insert(
@@ -1053,7 +1051,6 @@ pub(crate) fn collection_ui_metadata_json(
     object.insert("tenant_scope".to_string(), JsonValue::Object(tenant_scope));
 
     object.insert("entity_count".to_string(), count_json(descriptor.entities));
-
     let mut model_specific = Map::new();
     if matches!(model, CollectionModel::Queue) {
         model_specific.insert(
@@ -1130,7 +1127,6 @@ pub(crate) fn collection_ui_metadata_json(
         "model_specific".to_string(),
         JsonValue::Object(model_specific),
     );
-
     let can_read = role.map(|r| r.can_read()).unwrap_or(!auth_enabled);
     let can_write = role.map(|r| r.can_write()).unwrap_or(!auth_enabled);
     let can_admin = role.map(|r| r.can_admin()).unwrap_or(!auth_enabled);
@@ -1178,7 +1174,6 @@ pub(crate) fn collection_ui_metadata_json(
             Some("tenant- and resource-scoped policy deferred to #740/#741"),
         ),
     );
-
     match model {
         CollectionModel::Queue => {
             for action in ["push", "peek", "ack", "nack", "purge", "dlq_move"] {

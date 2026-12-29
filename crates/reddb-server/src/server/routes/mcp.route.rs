@@ -215,7 +215,6 @@ mod tests {
     #[test]
     fn http_mcp_enforces_role_capabilities_and_supports_v1_alias() {
         let (server, read_tok, write_tok, admin_tok) = authed_server();
-
         let unauth = post_mcp(
             &server,
             "/mcp",
@@ -223,7 +222,6 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
         );
         assert_eq!(unauth.status, 401);
-
         let notif = post_mcp(
             &server,
             "/v1/mcp",
@@ -231,7 +229,6 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         );
         assert_eq!(notif.status, 202);
-
         let init = post_mcp(
             &server,
             "/v1/mcp",
@@ -244,7 +241,6 @@ mod tests {
             init_json["result"]["protocolVersion"].as_str(),
             Some("2025-03-26")
         );
-
         let list_read = post_mcp(
             &server,
             "/mcp",
@@ -275,7 +271,6 @@ mod tests {
         );
         assert_eq!(read_ddl.status, 200);
         assert!(String::from_utf8_lossy(&read_ddl.body).contains("\"isError\":true"));
-
         let write_ddl = post_mcp(
             &server,
             "/mcp",
@@ -294,7 +289,6 @@ mod tests {
         let list_write_body = String::from_utf8_lossy(&list_write.body);
         assert!(list_write_body.contains("reddb_vcs_branch_create"));
         assert!(!list_write_body.contains("reddb_vault_unseal"));
-
         let list_admin = post_mcp(
             &server,
             "/mcp",
@@ -372,7 +366,6 @@ mod tests {
         )
         .expect("own tenant");
         call_tool(&server, &root, "reddb_auth_bootstrap", login).expect_err("bootstrap");
-
         call_tool(&server, &root, "reddb_auth_create_user", user).expect("platform user");
         assert!(store.get_user(None, "ann").is_some());
         call_tool(&server, &root, "reddb_auth_create_api_key", &key("ann")).expect("key");

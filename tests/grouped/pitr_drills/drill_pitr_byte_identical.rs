@@ -36,12 +36,10 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
     std::fs::create_dir_all(restore_path.parent().unwrap()).unwrap();
-
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
     let snapshot_inventory = collection_inventory(&primary);
     drop(primary);
-
     let snapshot_prefix = snapshot_dir.to_string_lossy().to_string();
     let snapshot_key = archive_snapshot(
         &LocalBackend,
@@ -64,7 +62,6 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
         },
     )
     .unwrap();
-
     let wal_prefix = work.join("wal");
     std::fs::create_dir_all(&wal_prefix).unwrap();
     let recovery = PointInTimeRecovery::new(
@@ -76,7 +73,6 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
         .restore_to(0, &restore_path)
         .expect("restore_to succeeds with no WAL");
     assert!(restore_path.exists(), "restored DB exists");
-
     let restored = RedDB::open(&restore_path).unwrap();
     let restored_inventory = collection_inventory(&restored);
     drop(restored);
@@ -85,7 +81,6 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
         restored_inventory, snapshot_inventory,
         "restored DB collection inventory must match the snapshot's"
     );
-
     let snap_sha =
         SnapshotManifest::compute_snapshot_sha256(&primary_path).expect("snapshot file hashable");
     let snap_sha_again = SnapshotManifest::compute_snapshot_sha256(&primary_path)

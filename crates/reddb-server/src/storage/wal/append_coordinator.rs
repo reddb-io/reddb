@@ -54,7 +54,6 @@ impl WalAppendCoordinator {
             if self.durable_lsn.load(Ordering::Acquire) >= target {
                 return Ok(());
             }
-
             if self
                 .leader_in_progress
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -94,7 +93,6 @@ impl WalAppendCoordinator {
                 }
                 continue;
             }
-
             let mut guard = self.wait_lock.lock();
             if self.durable_lsn.load(Ordering::Acquire) >= target {
                 return Ok(());
@@ -108,7 +106,6 @@ impl WalAppendCoordinator {
         let mut cursor = self.written_lsn.load(Ordering::Acquire);
         let mut writeable: Vec<(u64, Vec<u8>)> = Vec::with_capacity(LEADER_PENDING_CAPACITY);
         let spin_deadline = Instant::now() + Duration::from_nanos(MAX_LEADER_SPIN_NS);
-
         loop {
             let mut pending: Vec<(u64, Vec<u8>)> = Vec::with_capacity(LEADER_PENDING_CAPACITY);
             while let Some(entry) = self.queue.pop() {
@@ -125,32 +122,27 @@ impl WalAppendCoordinator {
             while idx < pending.len() && pending[idx].0 < cursor {
                 idx += 1;
             }
-
             while idx < pending.len() && pending[idx].0 == cursor {
                 let (_, bytes) = std::mem::take(&mut pending[idx]);
                 cursor += bytes.len() as u64;
                 writeable.push((cursor - bytes.len() as u64, bytes));
                 idx += 1;
             }
-
             for (lsn, bytes) in pending.drain(idx..) {
                 if !bytes.is_empty() {
                     self.queue.push((lsn, bytes));
                 }
             }
-
             if writeable.is_empty() && Instant::now() < spin_deadline {
                 std::thread::yield_now();
                 continue;
             }
-
             break;
         }
 
         if writeable.is_empty() {
             return Ok(());
         }
-
         let target_lsn = {
             let mut wal_guard = wal.lock();
             for (_lsn, bytes) in &writeable {
@@ -159,7 +151,6 @@ impl WalAppendCoordinator {
             wal_guard.sync()?;
             wal_guard.current_lsn()
         };
-
         self.written_lsn.store(target_lsn, Ordering::Release);
         let prev = self.durable_lsn.load(Ordering::Acquire);
         if target_lsn > prev {
@@ -286,18 +277,15 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-
         let recs: Vec<_> = WalReader::open(&path)
             .unwrap()
             .iter()
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(recs.len() as u64, WRITERS * PER_WRITER * 2);
-
         for w in recs.windows(2) {
             assert!(w[1].0 > w[0].0, "LSNs must be strictly increasing");
         }
-
         for chunk in recs.chunks_exact(2) {
             match (&chunk[0].1, &chunk[1].1) {
                 (WalRecord::Begin { tx_id: a }, WalRecord::Commit { tx_id: b }) => {
@@ -338,7 +326,6 @@ mod tests {
         let initial = wal.current_lsn();
         let wal = Arc::new(PlMutex::new(wal));
         let coord = WalAppendCoordinator::new(initial, initial);
-
         let _ = coord.reserve_and_enqueue(vec![1, 2, 3]);
         let _ = coord.reserve_and_enqueue(vec![4, 5, 6]);
         assert!(coord.next_lsn() > initial);
@@ -358,10 +345,8 @@ mod tests {
         let initial = wal.current_lsn();
         let wal = Arc::new(PlMutex::new(wal));
         let coord = Arc::new(WalAppendCoordinator::new(initial, initial));
-
         let stuck_len = 10u64;
         let _stuck_lsn = coord.next_lsn.fetch_add(stuck_len, Ordering::AcqRel);
-
         let acquired = coord
             .leader_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -369,9 +354,7 @@ mod tests {
         assert!(acquired, "test must own the leader flag");
         let _ = coord.drive_drain(&wal);
         coord.leader_in_progress.store(false, Ordering::Release);
-
         assert_eq!(coord.durable_lsn(), initial);
-
         let on_disk_len = std::fs::metadata(&path).unwrap().len();
         assert_eq!(on_disk_len, initial);
     }
@@ -383,17 +366,13 @@ mod tests {
         let initial = wal.current_lsn();
         let wal = Arc::new(PlMutex::new(wal));
         let coord = Arc::new(WalAppendCoordinator::new(initial, initial));
-
         let blob_a = WalRecord::Begin { tx_id: 1 }.encode();
         let len_a = blob_a.len() as u64;
         let target_a = coord.reserve_and_enqueue(blob_a);
-
         let stuck_len = 21u64;
         let _stuck_lsn = coord.next_lsn.fetch_add(stuck_len, Ordering::AcqRel);
-
         let blob_c = WalRecord::Begin { tx_id: 3 }.encode();
         let _target_c = coord.reserve_and_enqueue(blob_c);
-
         coord.commit_at_least(target_a, &wal).unwrap();
         assert_eq!(coord.durable_lsn(), initial + len_a);
 

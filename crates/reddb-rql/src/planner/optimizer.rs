@@ -165,7 +165,6 @@ impl JoinReorderingPass {
     fn optimize_join_order(&self, query: JoinQuery) -> QueryExpr {
         let left_size = Self::estimate_size(&query.left);
         let right_size = Self::estimate_size(&query.right);
-
         if left_size > right_size && query.join_type == JoinType::Inner {
             let JoinQuery {
                 left,
@@ -584,7 +583,6 @@ mod tests {
         });
 
         let (optimized, passes) = optimizer.optimize(join);
-
         assert!(passes.iter().any(|pass| pass == "JoinReordering"));
         if let QueryExpr::Join(jq) = optimized {
             if let QueryExpr::Table(left) = jq.left.as_ref() {

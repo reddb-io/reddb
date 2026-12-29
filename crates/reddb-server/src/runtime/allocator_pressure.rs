@@ -686,7 +686,6 @@ RssAnon:	       3 kB
     fn b35b_pressure_classification_separates_proactive_from_critical_and_paces_ineffective_trims()
     {
         const MIB: u64 = 1024 * 1024;
-
         assert_eq!(
             classify_checkpoint_pressure(
                 10 * MIB,
@@ -700,7 +699,6 @@ RssAnon:	       3 kB
             ),
             PressureCheckpointLevel::None
         );
-
         assert_eq!(
             classify_checkpoint_pressure(
                 5 * MIB,
@@ -714,7 +712,6 @@ RssAnon:	       3 kB
             ),
             PressureCheckpointLevel::Proactive
         );
-
         assert_eq!(
             classify_checkpoint_pressure(
                 90 * MIB,
@@ -728,7 +725,6 @@ RssAnon:	       3 kB
             ),
             PressureCheckpointLevel::Critical
         );
-
         assert_eq!(
             classify_checkpoint_pressure(
                 10 * MIB,
@@ -742,7 +738,6 @@ RssAnon:	       3 kB
             ),
             PressureCheckpointLevel::Critical
         );
-
         assert_eq!(
             proactive_checkpoint_cooldown(Duration::from_secs(2), 100 * MIB, 50 * MIB),
             Duration::from_secs(15)
@@ -797,7 +792,6 @@ RssAnon:	       3 kB
         pool.retire_tile(idle_tile);
         assert_eq!(pool.stats().free_tiles, 1);
         assert_eq!(pool.stats().live_tiles, 2);
-
         pressure.adjust_with_pressure_and_refaults(&runtime, Some((20, 100)), false, 15);
         assert_eq!(pool.stats().free_tiles, 0);
         assert_eq!(pool.stats().live_tiles, 1);

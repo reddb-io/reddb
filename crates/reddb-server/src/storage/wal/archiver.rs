@@ -41,7 +41,6 @@ impl WalArchiver {
         prev_hash: Option<String>,
     ) -> Result<WalSegmentMeta, BackendError> {
         let size_bytes = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
-
         let sha = sha256_file_hex(wal_path).ok();
 
         let key = reddb_file::archived_wal_segment_key(&self.prefix, lsn_start, lsn_end);
@@ -346,7 +345,6 @@ pub fn archive_change_records(
         size_bytes,
         sha256: Some(sha),
     };
-
     if let Err(err) =
         publish_wal_segment_manifest(backend, &WalSegmentManifest::from_meta(&meta, prev_hash))
     {
@@ -440,7 +438,6 @@ mod tests {
         let backend = Arc::new(LocalBackend);
         let wal_prefix = reddb_file::backup_wal_prefix(&format!("{}/", temp_dir.to_string_lossy()));
         let archiver = WalArchiver::new(backend, &wal_prefix);
-
         let wal_path = reddb_file::layout::wal_component_temp_path(
             &temp_dir,
             "archiver",
@@ -451,13 +448,11 @@ mod tests {
             let mut f = std::fs::File::create(&wal_path).unwrap();
             f.write_all(b"fake wal data").unwrap();
         }
-
         let meta = archiver.archive_segment(&wal_path, 8, 500, None).unwrap();
         assert_eq!(meta.lsn_start, 8);
         assert_eq!(meta.lsn_end, 500);
         assert!(meta.key.starts_with(&wal_prefix));
         assert!(is_archived_wal_segment_key(&meta.key));
-
         let dest = reddb_file::layout::wal_component_temp_path(
             &temp_dir,
             "archiver",
@@ -646,14 +641,12 @@ mod tests {
         let parsed = reddb_file::decode_unified_manifest_json(&json).unwrap();
         assert_eq!(parsed, manifest);
         assert_eq!(parsed.latest_lsn, 250);
-
         assert_eq!(parsed.wal_segments[0].prev_hash.as_deref(), Some("9f8b"));
         let wal_wire = String::from_utf8(json.clone()).unwrap();
         assert!(
             wal_wire.contains("\"prev_hash\":\"sha256:9f8b\""),
             "wire form must include sha256: prefix on prev_hash; got: {wal_wire}"
         );
-
         let body = String::from_utf8(json).unwrap();
         assert!(
             body.contains("\"sha256:9f8b\""),

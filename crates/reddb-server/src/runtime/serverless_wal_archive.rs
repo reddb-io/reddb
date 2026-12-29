@@ -1661,14 +1661,12 @@ mod tests {
         let err = restore_generation(&LocalBackend, &fx.head, tempfile::tempdir().unwrap().path())
             .expect_err("gap between 2 and 5");
         assert!(err.contains("gap"), "{err}");
-
         let fx = fixture(0, &[(1, 1)]);
         segment(&fx, 1, 1, 2, None);
         segment(&fx, 1, 3, 4, Some([9u8; 32]));
         let err = restore_generation(&LocalBackend, &fx.head, tempfile::tempdir().unwrap().path())
             .expect_err("chain mismatch");
         assert!(err.contains("link"), "{err}");
-
         let fx = fixture(0, &[(1, 1)]);
         segment(&fx, 1, 1, 2, None);
         let key = reddb_file::serverless_wal_segment_key(&fx.database_key, 1, 1, 2);
@@ -1679,14 +1677,12 @@ mod tests {
         let err = restore_generation(&LocalBackend, &fx.head, tempfile::tempdir().unwrap().path())
             .expect_err("corruption");
         assert!(err.contains("checksum"), "{err}");
-
         let fx = fixture(0, &[(1, 1), (2, 5)]);
         let s1 = segment(&fx, 1, 1, 2, None);
         segment(&fx, 2, 5, 6, Some(s1));
         let err = restore_generation(&LocalBackend, &fx.head, tempfile::tempdir().unwrap().path())
             .expect_err("epoch 1 ends at 2, epoch 2 starts at 5");
         assert!(err.contains("gap"), "{err}");
-
         let fx = fixture(0, &[(1, 1)]);
         let generation = fx.head.generation.as_ref().unwrap();
         let data_key = generation

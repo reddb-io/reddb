@@ -10,7 +10,6 @@ pub use reddb_file::{
 #[derive(Debug, Clone)]
 pub struct EncryptionHeader {
     pub salt: [u8; SALT_SIZE],
-
     pub key_check: Vec<u8>,
 }
 
@@ -22,10 +21,8 @@ impl EncryptionHeader {
         salt[0..16].copy_from_slice(b);
         let uuid2 = Uuid::new_v4();
         salt[16..32].copy_from_slice(uuid2.as_bytes());
-
         let known_value = [0xAAu8; KEY_CHECK_LEN];
         let encryptor = PageEncryptor::new(key.clone());
-
         let check_blob = encryptor.encrypt(u32::MAX, &known_value);
 
         Self {

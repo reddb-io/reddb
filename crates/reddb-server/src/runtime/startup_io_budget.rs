@@ -135,12 +135,10 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
     }
     seed.flush().expect("checkpoint startup fixture");
     drop(seed);
-
     let prepared = RedDBRuntime::with_options(options.clone()).expect("prepare cold reopen");
     assert_eq!(count_rows(&prepared), "64");
     prepared.flush().expect("publish prepared roots");
     drop(prepared);
-
     let compact_path = path.with_file_name("compact.rdb");
     std::fs::copy(path, &compact_path).expect("copy prepared generation");
     let mut compact_options = options.clone();

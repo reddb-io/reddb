@@ -89,7 +89,6 @@ fn views_give_the_same_rows_after_a_restart() {
     };
     let before = answers(&runtime);
     assert!(before.iter().all(|rows| !rows.is_empty()), "{before:?}");
-
     let killed = directory.path().join("killed");
     std::fs::create_dir(&killed).expect("folder");
     for file in std::fs::read_dir(directory.path()).expect("files") {

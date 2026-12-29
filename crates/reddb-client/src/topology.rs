@@ -151,7 +151,6 @@ impl TopologyConsumer {
             primary,
             replicas,
         } = payload;
-
         let _ = uri_seed;
 
         ClusterMembership {
@@ -521,7 +520,6 @@ mod tests {
             let _ = TopologyConsumer::consume_bytes(&bytes, None);
         }
     }
-
     #[derive(Debug)]
     struct FakeClock {
         ms: std::sync::Mutex<u64>,

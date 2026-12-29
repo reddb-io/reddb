@@ -22,9 +22,7 @@ impl NaturalExecutor {
         query: &str,
     ) -> Result<(UnifiedResult, String), ExecutionError> {
         let parsed = NaturalParser::parse(query).map_err(|e| ExecutionError::new(e.to_string()))?;
-
         let explanation = self.generate_explanation(&parsed, query);
-
         let result = self.execute_natural(&parsed)?;
 
         Ok((result, explanation))
@@ -71,7 +69,6 @@ impl NaturalExecutor {
 
         for node in self.graph.iter_nodes() {
             stats.nodes_scanned += 1;
-
             let type_matches = match entity_label {
                 Some(label) => node.node_type.as_str() == label,
                 None => true,
@@ -80,11 +77,9 @@ impl NaturalExecutor {
             if !type_matches {
                 continue;
             }
-
             if !self.node_matches_filters(&node, &query.entities) {
                 continue;
             }
-
             let mut rel_match = true;
             for entity in &query.entities {
                 if let Some(ref value) = entity.value {
@@ -101,7 +96,6 @@ impl NaturalExecutor {
                 result.push(record);
             }
         }
-
         if let Some(limit) = query.limit {
             if result.len() > limit as usize {
                 result.records.truncate(limit as usize);
@@ -118,7 +112,6 @@ impl NaturalExecutor {
         stats: &mut QueryStats,
     ) -> Result<(), ExecutionError> {
         let (source, target) = self.extract_path_endpoints(query)?;
-
         use crate::storage::query::unified::{GraphPath, MatchedEdge};
         use std::collections::{HashSet, VecDeque};
 
@@ -175,7 +168,6 @@ impl NaturalExecutor {
 
         for node in self.graph.iter_nodes() {
             stats.nodes_scanned += 1;
-
             let type_matches = match entity_label {
                 Some(label) => node.node_type.as_str() == label,
                 None => true,
@@ -201,7 +193,6 @@ impl NaturalExecutor {
         stats: &mut QueryStats,
     ) -> Result<(), ExecutionError> {
         self.execute_find(query, result, stats)?;
-
         if result.len() == 1 {
             if let Some(node) = result.records.first().and_then(|r| r.nodes.get("_")) {
                 for (edge_type, target, _) in self.graph.outgoing_edges(&node.id) {
@@ -229,7 +220,6 @@ impl NaturalExecutor {
         stats: &mut QueryStats,
     ) -> Result<(), ExecutionError> {
         let (source, target) = self.extract_path_endpoints(query)?;
-
         let mut found = false;
         for (edge_type, neighbor, weight) in self.graph.outgoing_edges(&source) {
             stats.edges_scanned += 1;
@@ -379,7 +369,6 @@ impl NaturalExecutor {
                 .collect();
             explanation.push(format!("Entities: {}", entities.join(", ")));
         }
-
         let rql = self.to_rql(query);
         explanation.push(format!("Equivalent RQL: {}", rql));
 

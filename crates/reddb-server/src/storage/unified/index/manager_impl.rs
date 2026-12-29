@@ -12,7 +12,6 @@ impl IntegratedIndexManager {
             .unwrap_or(0);
 
         let mut status = HashMap::new();
-
         if config.enable_hnsw {
             status.insert((IndexType::Hnsw, None), IndexStatus::Ready);
         } else {
@@ -60,7 +59,6 @@ impl IntegratedIndexManager {
                     vectors: HashMap::new(),
                     entry_point: None,
                 });
-
             if info.dimension != vector.len() && !info.vectors.is_empty() {
                 return;
             }
@@ -88,7 +86,6 @@ impl IntegratedIndexManager {
         if query.len() != info.dimension {
             return Vec::new();
         }
-
         let mut results: Vec<VectorSearchResult> = info
             .vectors
             .iter()
@@ -182,14 +179,12 @@ impl IntegratedIndexManager {
 
     pub fn remove_entity(&self, id: EntityId) {
         self.text_index.remove_document(id);
-
         {
             let mut indices = self.hnsw_indices.write();
             for info in indices.values_mut() {
                 info.vectors.remove(&id);
             }
         }
-
         self.graph_index.remove_edge(id);
     }
 
@@ -240,22 +235,18 @@ impl IntegratedIndexManager {
         collection: Option<&str>,
     ) -> Result<(), String> {
         let key = (index_type, collection.map(|s| s.to_string()));
-
         {
             let status = self.index_status.read();
             if let Some(IndexStatus::Ready) = status.get(&key) {
                 return Err(format!("Index {:?} already exists", index_type));
             }
         }
-
         self.index_status
             .write()
             .insert(key.clone(), IndexStatus::Building { progress: 0.0 });
-
         self.index_status
             .write()
             .insert(key.clone(), IndexStatus::Ready);
-
         self.record_event(IndexEvent {
             index_type,
             collection: collection.map(|s| s.to_string()),
@@ -272,7 +263,6 @@ impl IntegratedIndexManager {
         collection: Option<&str>,
     ) -> Result<(), String> {
         let key = (index_type, collection.map(|s| s.to_string()));
-
         match index_type {
             IndexType::Hnsw => {
                 if let Some(coll) = collection {
@@ -286,9 +276,7 @@ impl IntegratedIndexManager {
             }
             _ => {}
         }
-
         self.index_status.write().remove(&key);
-
         self.record_event(IndexEvent {
             index_type,
             collection: collection.map(|s| s.to_string()),
@@ -305,11 +293,9 @@ impl IntegratedIndexManager {
         collection: Option<&str>,
     ) -> Result<(), String> {
         let key = (index_type, collection.map(|s| s.to_string()));
-
         self.index_status
             .write()
             .insert(key.clone(), IndexStatus::Building { progress: 0.0 });
-
         match index_type {
             IndexType::Hnsw => {
                 if let Some(coll) = collection {
@@ -325,11 +311,9 @@ impl IntegratedIndexManager {
             }
             _ => {}
         }
-
         self.index_status
             .write()
             .insert(key.clone(), IndexStatus::Ready);
-
         self.record_event(IndexEvent {
             index_type,
             collection: collection.map(|s| s.to_string()),

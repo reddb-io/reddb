@@ -53,22 +53,18 @@ fn concurrent_versioned_kv_put_conflicts_on_second_commit() {
     exec(&rt, "KV PUT wc.'k' = 'v0'");
     vcs(&rt).set_versioned("wc", true).unwrap();
     exec(&rt, "KV PUT wc.'k' = 'v0'");
-
     set_current_connection_id(51002);
     exec(&rt, "BEGIN");
     set_current_connection_id(51003);
     exec(&rt, "BEGIN");
-
     set_current_connection_id(51002);
     exec(&rt, "KV PUT wc.'k' = 'v1'");
     set_current_connection_id(51003);
     exec(&rt, "KV PUT wc.'k' = 'v1b'");
-
     set_current_connection_id(51002);
     exec(&rt, "COMMIT");
     set_current_connection_id(51003);
     assert_conflict(&exec_err(&rt, "COMMIT"));
-
     set_current_connection_id(51004);
     let live = live_values(&rt, "wc", "k");
     assert_eq!(
@@ -86,7 +82,6 @@ fn serialized_versioned_kv_put_does_not_conflict() {
     exec(&rt, "KV PUT wcs.'k' = 'v0'");
     vcs(&rt).set_versioned("wcs", true).unwrap();
     exec(&rt, "KV PUT wcs.'k' = 'v0'");
-
     set_current_connection_id(52002);
     exec(&rt, "BEGIN");
     exec(&rt, "KV PUT wcs.'k' = 'v1'");
@@ -129,7 +124,6 @@ fn concurrent_versioned_kv_delete_then_put_conflicts() {
     exec(&rt, "COMMIT");
     set_current_connection_id(53003);
     assert_conflict(&exec_err(&rt, "COMMIT"));
-
     set_current_connection_id(53004);
     let live = live_values(&rt, "wcd", "k");
     assert!(

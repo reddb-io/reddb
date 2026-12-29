@@ -298,7 +298,6 @@ fn a_cached_answer_returns_only_to_its_user_tenant_and_namespace() {
         "SELECT id FROM plain WHERE SEMANTIC_CACHE_GET('mine', [1.0, 0.0]) = 'ANSWER-CLERK'";
     assert!(as_tenant(None, "clerk", filter).contains("id"));
     assert!(!as_tenant(None, "owner", filter).contains("id"));
-
     let store = runtime.auth_store().expect("auth store");
     store.delete_user("clerk").expect("delete");
     store.create_user("clerk", "p", Role::Write).expect("user");
@@ -376,7 +375,6 @@ fn a_function_describes_only_what_the_user_may_select() {
     }
     let seen = run(&runtime, "clerk", describes[0]).expect("chunks");
     assert!(seen.contains("readings:"), "{seen}");
-
     root(
         &runtime,
         &["SELECT CA_REGISTER('visible_sum', 'plain', '1s', 'total', 'sum', 'amount')"],

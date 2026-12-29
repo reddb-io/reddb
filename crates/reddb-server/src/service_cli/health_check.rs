@@ -311,7 +311,6 @@ mod tests {
         };
         healthy("starting");
         assert!(check_health(&addresses[0], HealthCheck::HttpReady).is_err());
-
         let mut early = TcpStream::connect(&addresses[0]).expect("connect");
         early
             .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")

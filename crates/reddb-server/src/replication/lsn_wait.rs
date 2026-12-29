@@ -131,12 +131,10 @@ impl LsnWaitRegistry {
             targeted_wakeups: AtomicU64::new(0),
         }
     }
-
     #[inline]
     pub fn current(&self) -> Option<LsnWatermark> {
         *self.watermark.lock()
     }
-
     #[inline]
     pub fn min_waited_lsn(&self) -> u64 {
         self.min_waited_lsn.load(Ordering::Acquire)
@@ -308,12 +306,10 @@ mod tests {
     fn zero_waiters_and_below_min_publish_take_lock_free_fast_path() {
         let reg = LsnWaitRegistry::new();
         assert_eq!(reg.min_waited_lsn(), u64::MAX);
-
         reg.publish(Some(wm(1, 10)));
         reg.publish(Some(wm(1, 20)));
         assert_eq!(reg.fast_path_skips(), 2);
         assert_eq!(reg.targeted_wakeups(), 0);
-
         let waiter = reg.register(100);
         assert_eq!(reg.min_waited_lsn(), 100);
         assert_eq!(reg.active_waiters(), 1);
@@ -326,7 +322,6 @@ mod tests {
             waiter.wait_for(Duration::from_millis(1)),
             WaitParkOutcome::TimedOut
         );
-
         reg.publish(Some(wm(1, 100)));
         assert_eq!(reg.targeted_wakeups(), 1);
         assert_eq!(reg.min_waited_lsn(), u64::MAX);
@@ -347,7 +342,6 @@ mod tests {
         let w200 = reg.register(200);
         assert_eq!(reg.min_waited_lsn(), 50);
         assert_eq!(reg.active_waiters(), 3);
-
         reg.publish(Some(wm(1, 75)));
         assert_eq!(reg.targeted_wakeups(), 1);
         assert_eq!(reg.min_waited_lsn(), 100);
@@ -364,11 +358,9 @@ mod tests {
             w200.wait_for(Duration::from_millis(1)),
             WaitParkOutcome::TimedOut
         );
-
         drop(w100);
         assert_eq!(reg.min_waited_lsn(), 200);
         assert_eq!(reg.active_waiters(), 1);
-
         let skips_before = reg.fast_path_skips();
         reg.publish(Some(wm(1, 150)));
         assert_eq!(reg.fast_path_skips(), skips_before + 1);
@@ -376,7 +368,6 @@ mod tests {
             w200.wait_for(Duration::from_millis(1)),
             WaitParkOutcome::TimedOut
         );
-
         reg.publish(Some(wm(2, 10)));
         assert_eq!(reg.min_waited_lsn(), u64::MAX);
         assert_eq!(

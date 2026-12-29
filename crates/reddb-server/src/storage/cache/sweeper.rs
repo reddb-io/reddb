@@ -119,11 +119,9 @@ impl BlobCacheSweeper {
     pub fn reclaim_orphans(cache: &BlobCache, limit: SweepLimit) -> OrphanReport {
         let started = Instant::now();
         let budget = Budget::new(limit, started);
-
         let _ = cache.stats();
 
         let mut report = OrphanReport::default();
-
         budget.observe(&mut report.elapsed_ms);
         report.truncated_due_to_limit = false;
         report
@@ -161,7 +159,6 @@ impl Budget {
             entries_seen: 0,
         }
     }
-
     #[allow(dead_code)]
     fn exhausted(&self) -> bool {
         if let Some(cap) = self.entries_cap {
@@ -176,7 +173,6 @@ impl Budget {
         }
         false
     }
-
     #[allow(dead_code)]
     fn tick(&mut self) -> bool {
         self.entries_seen = self.entries_seen.saturating_add(1);
@@ -282,7 +278,6 @@ mod tests {
         let started = Instant::now();
         let report = BlobCacheSweeper::sweep_expired(&cache, SweepLimit::Millis(limit_ms));
         let observed_ms = started.elapsed().as_millis() as u32;
-
         assert!(
             observed_ms <= limit_ms + 50,
             "sweep_expired should not block beyond limit; observed {observed_ms}ms vs cap {limit_ms}ms",
@@ -303,7 +298,6 @@ mod tests {
             .unwrap();
 
         let _ = BlobCacheSweeper::sweep_expired(&cache, SweepLimit::Entries(100));
-
         let hit = cache.get("alive", "k").expect("entry survives sweep");
         assert_eq!(hit.value(), b"v");
     }
@@ -356,7 +350,6 @@ mod tests {
         assert_eq!(report.namespace, "ns");
         assert_eq!(report.generation_before, 0);
         assert_eq!(report.generation_after, 1);
-
         assert!(
             observed < Duration::from_millis(5),
             "flush_namespace should be foreground-fast; observed {observed:?}",
@@ -366,7 +359,6 @@ mod tests {
             "report.elapsed_micros should be <5ms; observed {}µs",
             report.elapsed_micros,
         );
-
         assert!(
             cache.get("ns", "k").is_none(),
             "entry should be invisible after generation bump",
@@ -396,7 +388,6 @@ mod tests {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-
         let sweeper_cache = Arc::clone(&cache);
         let sweeper_stop = Arc::clone(&stop);
         let (ready, running) = std::sync::mpsc::sync_channel(0);
@@ -431,7 +422,6 @@ mod tests {
                 })
             })
             .collect();
-
         let readers: Vec<_> = reader_handles
             .into_iter()
             .map(|handle| handle.join())

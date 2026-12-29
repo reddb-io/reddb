@@ -165,7 +165,6 @@ fn alter_collection_add_revoke_signer_round_trip_with_history() {
     let sk1 = signing_key(1);
     let sk2 = signing_key(2);
     create_signed_collection(&rt, "sc", &[&sk1]);
-
     let payload = canonical_for(&[("name", "from-sk2")]);
     let pk2 = pubkey_of(&sk2);
     let sig2 = sign_payload(&sk2, &payload);
@@ -176,22 +175,18 @@ fn alter_collection_add_revoke_signer_round_trip_with_history() {
         err,
         RedDBError::InvalidOperation(ref m) if m.starts_with("SignedWriteError:UnknownSigner")
     ));
-
     rt.execute_query(&format!(
         "ALTER COLLECTION sc ADD SIGNER '{}'",
         hex_encode(&pk2)
     ))
     .expect("add signer");
-
     rt.execute_query(&signed_insert_sql("sc", "from-sk2", &pk2, &sig2))
         .expect("after ADD SIGNER, sk2 accepted");
-
     rt.execute_query(&format!(
         "ALTER COLLECTION sc REVOKE SIGNER '{}'",
         hex_encode(&pk2)
     ))
     .expect("revoke signer");
-
     let res = rt
         .execute_query(&format!(
             "SELECT * FROM sc WHERE signer_pubkey = '{}'",
@@ -199,7 +194,6 @@ fn alter_collection_add_revoke_signer_round_trip_with_history() {
         ))
         .expect("query by pubkey");
     assert_eq!(res.result.records.len(), 1, "past row remains readable");
-
     let stored_pk_hex = match res.result.records[0].get("signer_pubkey") {
         Some(Value::Text(s)) => s.to_string(),
         other => panic!("expected Text signer_pubkey, got {other:?}"),
@@ -216,7 +210,6 @@ fn alter_collection_add_revoke_signer_round_trip_with_history() {
     sig_arr.copy_from_slice(&stored_sig);
     reverify_row(&pk_arr, &sig_arr, &payload)
         .expect("standalone Ed25519 verifier accepts the stored row");
-
     let payload2 = canonical_for(&[("name", "after-revoke")]);
     let sig2b = sign_payload(&sk2, &payload2);
     let err = rt
@@ -229,7 +222,6 @@ fn alter_collection_add_revoke_signer_round_trip_with_history() {
         msg.starts_with("SignedWriteError:RevokedSigner"),
         "got {msg}"
     );
-
     let payload1 = canonical_for(&[("name", "from-sk1")]);
     let sig1 = sign_payload(&sk1, &payload1);
     rt.execute_query(&signed_insert_sql(
@@ -258,7 +250,6 @@ fn where_signer_pubkey_filter_returns_only_matching_rows() {
         .expect("insert a");
     rt.execute_query(&signed_insert_sql("sc", "from-b", &pk_b, &sig_b))
         .expect("insert b");
-
     let res = rt
         .execute_query(&format!(
             "SELECT * FROM sc WHERE signer_pubkey = '{}'",

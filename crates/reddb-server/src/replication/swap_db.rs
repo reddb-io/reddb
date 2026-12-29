@@ -61,7 +61,6 @@ impl<D> SwapDb<D> {
             rebootstrapping: AtomicBool::new(false),
         }
     }
-
     #[inline]
     fn shard_index() -> usize {
         LOCAL_SWAP_SHARD.try_with(|idx| *idx).unwrap_or(0)
@@ -70,7 +69,6 @@ impl<D> SwapDb<D> {
     pub fn is_rebootstrapping(&self) -> bool {
         self.rebootstrapping.load(Ordering::Acquire)
     }
-
     #[inline]
     pub fn snapshot(&self) -> Arc<D> {
         let idx = Self::shard_index();
@@ -81,7 +79,6 @@ impl<D> SwapDb<D> {
                 .expect("invariant: SwapDb always holds an installed dataset outside cutover"),
         )
     }
-
     #[inline]
     pub fn read_noncausal(&self) -> Arc<D> {
         self.snapshot()

@@ -143,20 +143,17 @@ impl TursoBackend {
                 ))
             }
         };
-
         let after_rows = &response[rows_start..];
         let arr_start = match after_rows.find("[[") {
             Some(pos) => pos,
             None => return Ok(None),
         };
-
         if let Some(bracket_pos) = after_rows.find('[') {
             let after_bracket = after_rows[bracket_pos + 1..].trim_start();
             if after_bracket.starts_with(']') {
                 return Ok(None);
             }
         }
-
         let row_data = &after_rows[arr_start..];
         if let Some(b64_key) = row_data.find("\"base64\"") {
             let after_key = &row_data[b64_key + 8..];
@@ -168,7 +165,6 @@ impl TursoBackend {
                 }
             }
         }
-
         if let Some(val_key) = row_data.find("\"value\"") {
             let after_key = &row_data[val_key + 7..];
             if let Some(quote_start) = after_key.find('"') {

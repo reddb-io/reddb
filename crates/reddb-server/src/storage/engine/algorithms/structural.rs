@@ -65,7 +65,6 @@ impl HITS {
                 converged: true,
             };
         }
-
         let mut outgoing: HashMap<String, Vec<String>> = HashMap::new();
         let mut incoming: HashMap<String, Vec<String>> = HashMap::new();
 
@@ -84,7 +83,6 @@ impl HITS {
                 .collect();
             incoming.insert(node.clone(), inc);
         }
-
         let init = 1.0 / (n as f64).sqrt();
         let mut hub: HashMap<String, f64> = nodes.iter().map(|id| (id.clone(), init)).collect();
         let mut auth: HashMap<String, f64> = nodes.iter().map(|id| (id.clone(), init)).collect();
@@ -94,7 +92,6 @@ impl HITS {
 
         for iter in 0..self.max_iterations {
             iterations = iter + 1;
-
             let mut new_auth: HashMap<String, f64> = HashMap::new();
             for node in &nodes {
                 let sum: f64 = incoming
@@ -103,14 +100,12 @@ impl HITS {
                     .unwrap_or(0.0);
                 new_auth.insert(node.clone(), sum);
             }
-
             let auth_norm: f64 = new_auth.values().map(|v| v * v).sum::<f64>().sqrt();
             if auth_norm > 0.0 {
                 for v in new_auth.values_mut() {
                     *v /= auth_norm;
                 }
             }
-
             let mut new_hub: HashMap<String, f64> = HashMap::new();
             for node in &nodes {
                 let sum: f64 = outgoing
@@ -123,14 +118,12 @@ impl HITS {
                     .unwrap_or(0.0);
                 new_hub.insert(node.clone(), sum);
             }
-
             let hub_norm: f64 = new_hub.values().map(|v| v * v).sum::<f64>().sqrt();
             if hub_norm > 0.0 {
                 for v in new_hub.values_mut() {
                     *v /= hub_norm;
                 }
             }
-
             let hub_diff: f64 = nodes
                 .iter()
                 .map(|id| {
@@ -225,7 +218,6 @@ impl StronglyConnectedComponents {
                     *node_ll = (*node_ll).min(neighbor_idx);
                 }
             }
-
             if lowlinks.get(node) == indices.get(node) {
                 let mut component = Vec::new();
                 loop {
@@ -254,7 +246,6 @@ impl StronglyConnectedComponents {
                 );
             }
         }
-
         components.sort_by_key(|b| std::cmp::Reverse(b.len()));
 
         SCCResult {
@@ -288,7 +279,6 @@ impl WCCResult {
 impl WeaklyConnectedComponents {
     pub fn find(graph: &GraphStore) -> WCCResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
-
         let mut neighbors: HashMap<String, Vec<String>> = HashMap::new();
         for node in &nodes {
             let mut nbrs: Vec<String> = Vec::new();
@@ -304,7 +294,6 @@ impl WeaklyConnectedComponents {
             }
             neighbors.insert(node.clone(), nbrs);
         }
-
         let mut visited: HashSet<String> = HashSet::new();
         let mut components: Vec<Vec<String>> = Vec::new();
         let mut node_to_component: HashMap<String, usize> = HashMap::new();
@@ -338,10 +327,8 @@ impl WeaklyConnectedComponents {
             }
             components.push(component);
         }
-
         let mut indexed: Vec<(usize, Vec<String>)> = components.into_iter().enumerate().collect();
         indexed.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
-
         let mut new_node_to_component: HashMap<String, usize> = HashMap::new();
         let new_components: Vec<Vec<String>> = indexed
             .into_iter()
@@ -374,7 +361,6 @@ pub struct TriangleResult {
 impl TriangleCounting {
     pub fn count(graph: &GraphStore) -> TriangleResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
-
         let mut neighbors: HashMap<String, HashSet<String>> = HashMap::new();
         for node in &nodes {
             let mut nbrs: HashSet<String> = HashSet::new();
@@ -389,7 +375,6 @@ impl TriangleCounting {
 
         let mut triangles: Vec<(String, String, String)> = Vec::new();
         let mut per_node: HashMap<String, usize> = nodes.iter().map(|n| (n.clone(), 0)).collect();
-
         for node in &nodes {
             if let Some(node_nbrs) = neighbors.get(node) {
                 let nbr_list: Vec<&String> = node_nbrs.iter().collect();
@@ -397,11 +382,9 @@ impl TriangleCounting {
                     for j in (i + 1)..nbr_list.len() {
                         let a = nbr_list[i];
                         let b = nbr_list[j];
-
                         if neighbors.get(a).map(|s| s.contains(b)).unwrap_or(false) {
                             let mut triple = vec![node.clone(), a.clone(), b.clone()];
                             triple.sort();
-
                             let is_new = !triangles.iter().any(|(x, y, z)| {
                                 let mut existing = vec![x.clone(), y.clone(), z.clone()];
                                 existing.sort();
@@ -452,7 +435,6 @@ impl ClusteringResult {
 impl ClusteringCoefficient {
     pub fn compute(graph: &GraphStore) -> ClusteringResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
-
         let mut neighbors: HashMap<String, HashSet<String>> = HashMap::new();
         for node in &nodes {
             let mut nbrs: HashSet<String> = HashSet::new();
@@ -478,7 +460,6 @@ impl ClusteringCoefficient {
                     local.insert(node.clone(), 0.0);
                     continue;
                 }
-
                 let mut edges_between = 0;
                 let nbr_list: Vec<&String> = node_nbrs.iter().collect();
                 for i in 0..nbr_list.len() {
@@ -492,7 +473,6 @@ impl ClusteringCoefficient {
                         }
                     }
                 }
-
                 let max_edges = k * (k - 1) / 2;
                 let cc = if max_edges > 0 {
                     edges_between as f64 / max_edges as f64
@@ -504,7 +484,6 @@ impl ClusteringCoefficient {
                 local.insert(node.clone(), 0.0);
             }
         }
-
         let global = if !local.is_empty() {
             local.values().sum::<f64>() / local.len() as f64
         } else {

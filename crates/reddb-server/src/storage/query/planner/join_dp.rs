@@ -65,7 +65,6 @@ pub fn reorder(rels: &[RelStats], edges: &[JoinEdge]) -> Result<DpEntry, DpError
             max: MAX_DP_RELATIONS,
         });
     }
-
     let mut by_position: Vec<&RelStats> = rels.iter().collect();
     by_position.sort_by_key(|r| r.id);
     let positions: HashMap<RelId, usize> = by_position
@@ -75,7 +74,6 @@ pub fn reorder(rels: &[RelStats], edges: &[JoinEdge]) -> Result<DpEntry, DpError
         .collect();
     let n = by_position.len();
     let full_mask: RelMask = ((1u32 << n) - 1) as RelMask;
-
     let mut adj: HashMap<(usize, usize), f64> = HashMap::new();
     for edge in edges {
         let Some(&l) = positions.get(&edge.left) else {
@@ -87,9 +85,7 @@ pub fn reorder(rels: &[RelStats], edges: &[JoinEdge]) -> Result<DpEntry, DpError
         adj.insert((l, r), edge.selectivity);
         adj.insert((r, l), edge.selectivity);
     }
-
     let mut dp: HashMap<RelMask, DpEntry> = HashMap::with_capacity(1 << n);
-
     for (i, rel) in by_position.iter().enumerate() {
         let mask: RelMask = 1 << i;
         dp.insert(
@@ -102,7 +98,6 @@ pub fn reorder(rels: &[RelStats], edges: &[JoinEdge]) -> Result<DpEntry, DpError
             },
         );
     }
-
     for size in 2..=n {
         for mask in subsets_of_size(full_mask, size) {
             let mut best: Option<DpEntry> = None;
@@ -152,18 +147,14 @@ fn cost_join(
             }
         }
     }
-
     let selectivity = min_selectivity.unwrap_or(1.0);
     let out_rows = left.rows * right.rows * selectivity;
-
     let build = left.rows.min(right.rows);
     let probe = left.rows.max(right.rows);
     let join_cost = build * 1.5 + probe + out_rows;
     let total_cost = left.cost + right.cost + join_cost;
-
     let mut order = left.order.clone();
     order.extend(&right.order);
-
     if min_selectivity.is_none() && !left_positions.is_empty() && !right_positions.is_empty() {
         if left_positions.len() > 1 || right_positions.len() > 1 {
             return None;

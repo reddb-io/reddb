@@ -685,7 +685,6 @@ mod tests {
         );
         let counter = u64_stream(&(0..1000).map(|i| (i * 7) as u64).collect::<Vec<_>>());
         let strings = str_stream(&["a", "a", "b", "c", "a", "b", "b", "a", "c", "a"]);
-
         for (sem, ty, raw) in [
             (ColumnSemantics::Timestamp, 2u8, &ts),
             (ColumnSemantics::Gauge, 3u8, &gauge),
@@ -700,7 +699,6 @@ mod tests {
             assert_eq!(from_words, bytes, "typed/byte mismatch for {sem:?}");
             assert_eq!(words.len() * 8, bytes.len());
         }
-
         for (sem, ty, raw) in [
             (ColumnSemantics::LowCardinality, 4u8, &strings),
             (ColumnSemantics::Generic, 4u8, &strings),
@@ -727,7 +725,6 @@ mod tests {
             ts.len(),
             enc.len()
         );
-
         let gauge = f64_stream(
             &(0..4000)
                 .map(|i| 95.0 + (i % 5) as f64 * 0.1)
@@ -740,7 +737,6 @@ mod tests {
             gauge.len(),
             enc.len()
         );
-
         let counter = u64_stream(&(0..4000).map(|i| (i * 3) as u64).collect::<Vec<_>>());
         let enc = encode_bytes(&select_codecs(2, ColumnSemantics::Counter), &counter).unwrap();
         assert!(
@@ -749,7 +745,6 @@ mod tests {
             counter.len(),
             enc.len()
         );
-
         let labels: Vec<&str> = (0..4000)
             .map(|i| ["us-east-1", "eu-west-1", "apac-south-1"][i % 3])
             .collect();

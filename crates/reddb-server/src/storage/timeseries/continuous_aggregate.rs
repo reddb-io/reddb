@@ -486,7 +486,6 @@ impl ContinuousAggregateEngine {
             incarnation,
             active: true,
         };
-
         let mut max_span = spec.max_interval_per_job_ns;
         let mut start_bucket = captured_watermark;
         if lookback_ns > 0 {
@@ -757,10 +756,8 @@ mod tests {
     fn refresh_is_incremental_across_two_calls() {
         let engine = ContinuousAggregateEngine::new();
         engine.register(spec());
-
         let source1 = points(vec![(MINUTE, 10.0), (2 * MINUTE, 20.0)]);
         engine.refresh("five_min_load", 5 * MINUTE, &source1);
-
         let source2 = points(vec![(6 * MINUTE, 100.0), (7 * MINUTE, 50.0)]);
         engine.refresh("five_min_load", 10 * MINUTE, &source2);
 
@@ -932,7 +929,6 @@ mod tests {
             });
             (t1.join().unwrap(), t2.join().unwrap())
         });
-
         assert_eq!(a1 + a2, 1, "expected 1 total absorbed, got a1={a1} a2={a2}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(10.0));
@@ -944,7 +940,6 @@ mod tests {
             Some(10.0)
         );
         assert_eq!(engine.summary("p"), Some((120, 1)));
-
         let b_stagger = Arc::new(Barrier::new(2));
         let (s1, s2) = std::thread::scope(|s| {
             let b1 = Arc::clone(&b_stagger);
@@ -1006,7 +1001,6 @@ mod tests {
     fn b77_reregister_during_inflight_refresh_discards_stale_worker() {
         let engine = ContinuousAggregateEngine::new();
         engine.register(b77_sum_spec("p", "s_old", 60));
-
         let seed_source: ContinuousAggregateSource = Arc::new(|_, _, _| {
             vec![RefreshPoint {
                 ts_ns: 5,
@@ -1046,7 +1040,6 @@ mod tests {
         assert_eq!(engine.spec("p").unwrap().source, "s_new");
         assert_eq!(engine.spec("p").unwrap().bucket_size_ns, 120);
         assert_eq!(engine.query_bucket("p", 60, "v"), None);
-
         let new_source: ContinuousAggregateSource = Arc::new(|src, _, _| {
             assert_eq!(src, "s_new");
             vec![RefreshPoint {
@@ -1075,16 +1068,13 @@ mod tests {
             "panicking refresh must not advance watermark"
         );
         assert!(!engine.state("p").unwrap().is_initialized());
-
         let err: Result<u64, &str> = engine.try_refresh("p", 120, |_, _, _| Err("io_error"));
         assert_eq!(err, Err("io_error"));
         assert_eq!(engine.summary("p"), Some((0, 0)));
-
         let empty_source: ContinuousAggregateSource = Arc::new(|_, _, _| Vec::new());
         assert_eq!(engine.refresh("p", 60, &empty_source), 0);
         assert_eq!(engine.summary("p"), Some((60, 0)));
         assert!(engine.state("p").unwrap().is_initialized());
-
         let good_source: ContinuousAggregateSource = Arc::new(|_, start, end| {
             assert_eq!((start, end), (60, 120));
             vec![RefreshPoint {
@@ -1116,30 +1106,24 @@ mod tests {
                 })
                 .collect()
         });
-
         assert_eq!(engine.refresh("p", 120, &source), 1);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(10.0));
         assert_eq!(engine.summary("p"), Some((120, 1)));
-
         {
             let mut guard = rows.lock().unwrap();
             guard.push((15, 7.0));
             guard.push((125, 4.0));
         }
-
         assert_eq!(engine.refresh("p", 180, &source), 1);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(10.0));
         assert_eq!(engine.query_bucket("p", 120, "v"), Some(4.0));
         assert_eq!(engine.summary("p"), Some((180, 2)));
-
         assert_eq!(engine.refresh_window("p", 0, 60, &source), 2);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(17.0));
         assert_eq!(engine.query_bucket("p", 120, "v"), Some(4.0));
         assert_eq!(engine.summary("p"), Some((180, 2)));
-
         assert_eq!(engine.refresh_window("p", 0, 60, &source), 2);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(17.0));
-
         rows.lock().unwrap().retain(|(ts, _)| *ts >= 60);
         assert_eq!(engine.refresh_window("p", 0, 60, &source), 0);
         assert_eq!(engine.query_bucket("p", 0, "v"), None);

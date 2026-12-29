@@ -275,7 +275,6 @@ impl BindingIterator for QueryIterJoin {
                     }
                 }
             }
-
             match self.left.next_binding()? {
                 Some(left_binding) => {
                     self.current_left = Some(left_binding);
@@ -379,7 +378,6 @@ impl BindingIterator for QueryIterProject {
         if self.cancelled {
             return Err(IterError::Cancelled);
         }
-
         match self.upstream.next_binding()? {
             Some(binding) => Ok(Some(binding.project(&self.project_vars))),
             None => Ok(None),
@@ -432,13 +430,11 @@ impl BindingIterator for QueryIterSlice {
         if self.cancelled {
             return Err(IterError::Cancelled);
         }
-
         if let Some(limit) = self.limit {
             if self.returned >= limit {
                 return Ok(None);
             }
         }
-
         while self.skipped < self.offset {
             match self.upstream.next_binding()? {
                 Some(_) => {
@@ -447,7 +443,6 @@ impl BindingIterator for QueryIterSlice {
                 None => return Ok(None),
             }
         }
-
         match self.upstream.next_binding()? {
             Some(binding) => {
                 self.returned += 1;
@@ -518,7 +513,6 @@ impl QueryIterSort {
         while let Some(b) = self.upstream.next_binding()? {
             bindings.push(b);
         }
-
         let comparators = self.comparators.clone();
         bindings.sort_by(|a, b| {
             for key in &comparators {
@@ -725,7 +719,6 @@ mod tests {
                 .map(|i| i > 1)
                 .unwrap_or(false)
         });
-
         let b1 = iter.next_binding().unwrap().unwrap();
         assert_eq!(b1.get(&Var::new("x")), Some(&Value::Integer(2)));
 
@@ -739,7 +732,6 @@ mod tests {
     fn test_slice_iterator() {
         let bindings: Vec<_> = (1..=10).map(make_binding).collect();
         let base = Box::new(QueryIterBase::new(bindings));
-
         let mut iter = QueryIterSlice::new(base, 2, Some(3));
 
         let b1 = iter.next_binding().unwrap().unwrap();
@@ -826,12 +818,9 @@ mod tests {
     fn test_cancel_iterator() {
         let bindings: Vec<_> = (1..=100).map(make_binding).collect();
         let mut iter = QueryIterBase::new(bindings);
-
         iter.next_binding().unwrap();
         iter.next_binding().unwrap();
-
         iter.cancel();
-
         assert!(matches!(iter.next_binding(), Err(IterError::Cancelled)));
     }
 
@@ -846,7 +835,6 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| r.is_ok()));
     }
-
     #[derive(Debug)]
     struct InfiniteScan {
         n: i64,

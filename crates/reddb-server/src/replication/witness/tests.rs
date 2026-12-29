@@ -124,7 +124,6 @@ fn durable_witness_does_not_double_vote_across_restart() {
     ));
     let path = dir.join("witness.lastvote.json");
     let id = identity("CN=witness-1");
-
     {
         let w = WitnessSupervisor::with_durable_store(id.clone(), &path);
         assert!(w

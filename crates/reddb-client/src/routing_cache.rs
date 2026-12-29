@@ -254,7 +254,6 @@ mod tests {
                 "http://127.0.0.1:8002"
             }
         );
-
         let mut moved_ev = moved("http://127.0.0.1:8003", 2, 2);
         moved_ev.range_id = route.range_id;
         cache.apply_moved(&moved_ev);
@@ -269,7 +268,6 @@ mod tests {
         let mut cache = RoutingCache::new();
         assert!(cache.route_key("missing", b"k").is_none());
         assert!(cache.route_slot("missing", 0).is_none());
-
         let mut routes = Vec::with_capacity(512);
         for idx in (0..512u16).rev() {
             let slot_start = idx * 32;
@@ -288,7 +286,6 @@ mod tests {
             });
         }
         cache.apply_topology_ranges(routes);
-
         assert_eq!(cache.route_slot("orders", 0).unwrap().range_id, 1);
         assert_eq!(cache.route_slot("orders", 8_191).unwrap().range_id, 256);
         assert_eq!(cache.route_slot("orders", 8_192).unwrap().range_id, 257);
@@ -313,7 +310,6 @@ mod tests {
             let linear = all_routes.iter().find(|r| r.contains_slot(slot));
             assert_eq!(binary, linear, "mismatch for key {key}");
         }
-
         cache.apply_topology_ranges(vec![
             ClusterRangeRoute {
                 collection: "gapped".into(),

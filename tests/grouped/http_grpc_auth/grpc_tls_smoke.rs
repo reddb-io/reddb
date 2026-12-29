@@ -104,12 +104,10 @@ async fn grpc_tls_rejects_plaintext_client() {
         server.serve_on(listener).await.expect("gRPC server");
     });
     wait_for_port(port, 5000).await;
-
     let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
         .unwrap()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(2));
-
     match tokio::time::timeout(Duration::from_secs(3), endpoint.connect()).await {
         Ok(Ok(channel)) => {
             let mut client = RedDbClient::new(channel);

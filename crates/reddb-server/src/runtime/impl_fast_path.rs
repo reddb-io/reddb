@@ -263,7 +263,6 @@ impl FastPointLookupPlan {
             } => Some(filter_col_name.as_str()),
         }
     }
-
     #[inline]
     fn is_document(&self) -> bool {
         matches!(self.source, FastPointLookupSource::Document { .. })
@@ -311,7 +310,6 @@ impl<P> TlsPlanCache<P> {
         }
         None
     }
-
     #[inline]
     fn insert(&mut self, runtime_id: u64, epoch: u64, sql: &str, plan: Option<&Arc<P>>) {
         let cached = plan.map_or(TlsCachedPlan::None, |p| {
@@ -1948,7 +1946,6 @@ impl RedDBRuntime {
         ints.dedup();
         self.execute_fast_int_in_lookup_plan(query, &plan, &ints)
     }
-
     #[inline]
     fn fast_path_session_is_plain(&self, conn_id: u64) -> bool {
         !(has_scope_override_active()
@@ -1960,7 +1957,6 @@ impl RedDBRuntime {
             || self.graph_insert_xid().is_some()
             || self.inner.transaction_state.local_tenant(conn_id).is_some())
     }
-
     #[inline]
     fn fast_path_base_context_eligible(&self, conn_id: u64) -> bool {
         if !self.fast_path_session_is_plain(conn_id) || current_auth_identity().is_some() {
@@ -1981,7 +1977,6 @@ impl RedDBRuntime {
         }
         true
     }
-
     #[inline]
     fn fast_write_context_eligible(&self, conn_id: u64) -> bool {
         #[cfg(test)]
@@ -2021,14 +2016,12 @@ impl RedDBRuntime {
             }
             && !self.values_need_check(statement, values)
     }
-
     #[inline]
     pub(crate) fn fast_point_lookup_context_eligible(&self) -> bool {
         let conn_id = current_connection_id();
         !self.inner.transaction_state.in_transaction(conn_id)
             && self.fast_path_base_context_eligible(conn_id)
     }
-
     #[inline]
     fn fast_param_insert_context_eligible(&self) -> bool {
         let conn_id = current_connection_id();
@@ -2050,7 +2043,6 @@ impl RedDBRuntime {
         }
         true
     }
-
     #[inline]
     fn fast_param_update_context_eligible(&self) -> bool {
         !self
@@ -2059,7 +2051,6 @@ impl RedDBRuntime {
             .in_transaction(current_connection_id())
             && self.fast_param_insert_context_eligible()
     }
-
     #[inline]
     fn try_fast_write_lock(&self) -> Option<Option<crate::runtime::locking::LockerGuard>> {
         if !self.config_bool("concurrency.locking.enabled", true) {
@@ -2068,7 +2059,6 @@ impl RedDBRuntime {
         crate::runtime::locking::LockerGuard::try_fast_intent(self.inner.lock_manager.clone(), 2)
             .map(Some)
     }
-
     #[inline]
     fn runtime_cache_id(&self) -> u64 {
         self.inner.runtime_cache_id
@@ -2144,7 +2134,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     #[allow(clippy::result_unit_err)]
     pub fn resolve_prepared_fast_select_token(
         &self,
@@ -2277,7 +2266,6 @@ impl RedDBRuntime {
         {
             return None;
         }
-
         let table_name = tq.table.as_str();
         let table_alias = tq.alias.as_deref();
         let matches_table = |qualifier: &str| -> bool {
@@ -2314,7 +2302,6 @@ impl RedDBRuntime {
         } else {
             return None;
         };
-
         if tq
             .select_items
             .iter()
@@ -2782,7 +2769,6 @@ impl RedDBRuntime {
                 }
             }
         };
-
         let max_attempts = if plan.is_unique_index { 4usize } else { 1usize };
         let mut records: Vec<T> = Vec::new();
         let mut scanned = 0u64;
@@ -2803,7 +2789,6 @@ impl RedDBRuntime {
             } else {
                 0
             };
-
             let mut stack_ids = [crate::storage::unified::EntityId::new(0); 4];
             let mut stack_len = 0usize;
             let mut spill_ids: Option<Vec<crate::storage::unified::EntityId>> = None;
@@ -3062,7 +3047,6 @@ impl RedDBRuntime {
 
         let snap_mgr = self.snapshot_manager();
         let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
-
         let encoded_keys: Vec<[u8; 8]> = sorted_ints.iter().map(|n| n.to_le_bytes()).collect();
         let mut candidates: Vec<crate::storage::unified::EntityId> =
             Vec::with_capacity(sorted_ints.len());
@@ -3288,7 +3272,6 @@ impl RedDBRuntime {
         {
             return None;
         }
-
         let table_name = tq.table.as_str();
         let table_alias = tq.alias.as_deref();
         let matches_table = |qualifier: &str| -> bool {
@@ -3399,7 +3382,6 @@ impl RedDBRuntime {
         {
             return None;
         }
-
         let (descending, tie_break_col) = match tq.order_by.as_slice() {
             [] => (false, None),
             [primary] => {
@@ -3444,7 +3426,6 @@ impl RedDBRuntime {
             }
             _ => return None,
         };
-
         if tq
             .select_items
             .iter()
@@ -3638,7 +3619,6 @@ impl RedDBRuntime {
             return None;
         }
         let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
-
         if compare_values_ordering(lo_val.as_ref(), hi_val.as_ref()) == std::cmp::Ordering::Greater
         {
             return Some(Ok(RuntimeQueryResult {
@@ -3674,7 +3654,6 @@ impl RedDBRuntime {
                 let lo_key = crate::runtime::index_store::value_to_sorted_key(lo_val.as_ref())?;
                 let hi_key = crate::runtime::index_store::value_to_sorted_key(hi_val.as_ref())?;
                 let prefix = [eq_key];
-
                 let mut winners: Vec<(Value, Option<Value>, crate::storage::unified::EntityId)> =
                     Vec::with_capacity(need.min(64) + 8);
                 let mut seen_logical: Vec<crate::storage::unified::EntityId> =
@@ -4074,7 +4053,6 @@ impl RedDBRuntime {
         if !selects_all_columns(head) || !self.entity_lookup_needs_no_check(table_name) {
             return None;
         }
-
         let store = self.inner.db.snapshot().store();
         let entity = store
             .get(
@@ -4364,7 +4342,6 @@ impl RedDBRuntime {
                 DataType::from_sql_name(&c.data_type)
                     .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
             });
-
         let matches_table = |q: &str| q.is_empty() || q.eq_ignore_ascii_case(&uq.table);
         let pk_param_idx: usize = match uq.where_expr.as_ref()? {
             Expr::BinaryOp {
@@ -4643,7 +4620,6 @@ impl RedDBRuntime {
         if first_cands.as_slice().is_empty() {
             return None;
         }
-
         let mut target_logical: Option<crate::storage::unified::EntityId> = None;
         let mut cached_cold: Option<(
             crate::storage::unified::EntityId,
@@ -4691,7 +4667,6 @@ impl RedDBRuntime {
             };
         let rmw_lock = self.inner.rmw_locks.lock_row(&plan.table, logical_id);
         let _rmw_guard = rmw_lock.lock();
-
         let live_cands = if !pk_active_before
             && !idx_store.indexed_mutation_active_for(&plan.table)
             && idx_store.indexed_mutation_generation_for(&plan.table) == pk_gen_before
@@ -4895,7 +4870,6 @@ impl RedDBRuntime {
         new_version.set_xmin(xid);
         new_version.set_xmax(0);
         new_version.set_logical_id(logical_id);
-
         let secondary_fields: Vec<(String, Value)> = if plan.unmodified_secondary_cols.is_empty() {
             Vec::new()
         } else {
@@ -4981,7 +4955,6 @@ impl RedDBRuntime {
         if let Some(pause) = FAST_UPDATE_LOGGED.take() {
             pause();
         }
-
         {
             let _idx_mut = self.begin_row_mutation(&plan.table);
             let _ = plan
@@ -5008,7 +4981,6 @@ impl RedDBRuntime {
             }
         }
         drop(topology_guard);
-
         self.inner.cdc.emit_with_columns(
             crate::replication::cdc::ChangeOperation::Update,
             &plan.table,
@@ -5199,7 +5171,6 @@ impl RedDBRuntime {
                 return Some(Err(err));
             }
         }
-
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&plan.table);
         let _table_lock = InsertTableLock::because(plan.table_lock);
         let inserted_res = if plan.row_count == 1 {
@@ -5276,7 +5247,6 @@ impl RedDBRuntime {
             Err(err) => Some(Err(err)),
         }
     }
-
     #[inline]
     pub(super) fn can_preparse_fast_literal_batch_insert(&self) -> bool {
         if !self.fast_point_lookup_context_eligible()
@@ -5784,7 +5754,6 @@ mod tests {
              (1, 10, 'alpha', 'p1'), (2, 10, 'beta', 'p2'), (3, 20, 'gamma', 'p3')",
         )
         .expect("seed");
-
         let sql = "SELECT id, title FROM fp_items WHERE id = $1";
         let r1 = rt
             .execute_query_with_params(sql, &[Value::BigInt(2)])
@@ -5819,7 +5788,6 @@ mod tests {
             r2.result.records[0].get("title"),
             Some(&Value::text("gamma"))
         );
-
         let lit = rt
             .execute_query("SELECT id, title FROM fp_items WHERE id = 1")
             .expect("literal lookup");
@@ -5828,17 +5796,14 @@ mod tests {
             lit.result.records[0].get("title"),
             Some(&Value::text("alpha"))
         );
-
         let null_res = rt
             .execute_query_with_params(sql, &[Value::Null])
             .expect("null param");
         assert!(null_res.result.records.is_empty());
-
         let miss = rt
             .execute_query_with_params(sql, &[Value::BigInt(999)])
             .expect("miss");
         assert!(miss.result.records.is_empty());
-
         crate::runtime::mvcc::set_current_connection_id(910_001);
         rt.execute_query("BEGIN").expect("begin");
         rt.execute_query("UPDATE fp_items SET title = 'beta-tx' WHERE id = 2")
@@ -5863,14 +5828,12 @@ mod tests {
         crate::runtime::mvcc::set_current_connection_id(910_001);
         rt.execute_query("ROLLBACK").expect("rollback");
         crate::runtime::mvcc::clear_current_connection_id();
-
         rt.execute_query("DELETE FROM fp_items WHERE id = 1")
             .expect("delete");
         let after_del = rt
             .execute_query("SELECT id, title FROM fp_items WHERE id = 1")
             .expect("after delete");
         assert!(after_del.result.records.is_empty());
-
         let cancel = crate::runtime::query_budget::RequestCancellation::new();
         cancel.cancel();
         let _scope = cancel.install();
@@ -5890,7 +5853,6 @@ mod tests {
             "CREATE TABLE gb_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)",
         )
         .expect("create");
-
         let dup_batch = rt
             .execute_query(
                 "INSERT INTO gb_items (id, org_id, score) VALUES (1, 1, 10.0), (1, 2, 20.0)",
@@ -5916,7 +5878,6 @@ mod tests {
             ))
             .expect("seed 500");
         }
-
         let dup_existing = rt
             .execute_query("INSERT INTO gb_items (id, org_id, score) VALUES (500, 1, 99.0)")
             .expect_err("duplicate against existing must fail");
@@ -5925,7 +5886,6 @@ mod tests {
                 || dup_existing.to_string().to_lowercase().contains("primary"),
             "unexpected error: {dup_existing}"
         );
-
         let res = rt
             .execute_query(
                 "SELECT org_id, COUNT(*) AS cnt, SUM(score) AS sum_s, AVG(score) AS avg_s \
@@ -5968,7 +5928,6 @@ mod tests {
              (1, 1, 100.0, 'a'), (2, 1, 600.0, 'b'), (3, 2, 700.0, 'c')",
         )
         .expect("insert items");
-
         rt.execute_query("UPDATE upd_items SET score = 800.0 WHERE id = 1")
             .expect("update id=1");
         rt.execute_query("UPDATE upd_items SET score = 900.0 WHERE id = 3")
@@ -6005,7 +5964,6 @@ mod tests {
             true
         });
         assert_eq!(live_checked, 3);
-
         let fast = rt
             .try_fast_param_indexed_lookup(
                 "SELECT id, score, title FROM upd_items WHERE id = $1",
@@ -6018,7 +5976,6 @@ mod tests {
             fast.result.records[0].get("score"),
             Some(&Value::Float(800.0))
         );
-
         let join = rt
             .execute_query(
                 "SELECT o.plan AS plan, COUNT(*) AS cnt, AVG(i.score) AS avg_s \
@@ -6092,24 +6049,20 @@ mod tests {
             .expect("create");
         rt.execute_query("INSERT INTO conc_pk (id, name) VALUES (1, 'one'), (2, 'two')")
             .expect("seed");
-
         let sql = "SELECT id, name FROM conc_pk WHERE id = $1";
         let warm = rt
             .try_fast_param_indexed_lookup(sql, &[Value::BigInt(2)])
             .expect("warm fast path")
             .expect("warm ok");
         assert_eq!(warm.result.records.len(), 1);
-
         let snap_mgr = rt.snapshot_manager();
         let active_xid = snap_mgr.begin();
-
         let hit = rt
             .try_fast_param_indexed_lookup(sql, &[Value::BigInt(2)])
             .expect("unique PK lookup of untouched row must stay on fast path under active writer")
             .expect("hit ok");
         assert_eq!(hit.result.records.len(), 1);
         assert_eq!(hit.result.records[0].get("name"), Some(&Value::text("two")));
-
         let snap_mgr_bg = Arc::clone(&snap_mgr);
         let t0 = std::time::Instant::now();
         let handle = std::thread::spawn(move || {
@@ -6216,7 +6169,6 @@ mod tests {
                 vals.join(", ")
             ))
             .expect("seed 200");
-
             let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut handles = Vec::new();
             for w in 0..2i64 {
@@ -6259,7 +6211,6 @@ mod tests {
                 h.join().expect("reader join");
             }
         }
-
         let rt = RedDBRuntime::with_options(opts).expect("cold reopen embedded");
         for id in [1i64, 50, 100, 101, 150, 200] {
             let res = rt
@@ -6372,7 +6323,6 @@ mod tests {
         .expect("create table");
         rt.execute_query("CREATE INDEX items_org_score_idx ON items (org_id, score)")
             .expect("create composite index");
-
         for i in 1..=120i64 {
             let score = ((i % 25) as f64) * 10.0 + 50.0;
             rt.execute_query(&format!(
@@ -6384,7 +6334,6 @@ mod tests {
             .expect("update");
         rt.execute_query("DELETE FROM items WHERE id IN (2, 15, 25)")
             .expect("delete");
-
         let sql = "SELECT id, title, score FROM items WHERE org_id = $1 AND score BETWEEN $2 AND $3 ORDER BY score DESC, id ASC LIMIT 12 OFFSET 5";
         let params = [Value::BigInt(7), Value::Float(100.0), Value::Float(270.0)];
         let fast = rt
@@ -6419,7 +6368,6 @@ mod tests {
                 );
             }
         }
-
         rt.execute_query("BEGIN").expect("begin");
         assert!(
             rt.try_fast_param_range_limit_lookup(sql, &params).is_none(),
@@ -6446,7 +6394,6 @@ mod tests {
             .expect("update");
         rt.execute_query("DELETE FROM items WHERE id = 20")
             .expect("delete");
-
         let in_sql = "SELECT id, title FROM items WHERE id IN (3, 12, 12, 20, 35, 999, 1)";
         let fast = rt
             .try_fast_literal_in_lookup(in_sql)
@@ -6475,7 +6422,6 @@ mod tests {
                 (35, "t-35".to_string()),
             ]
         );
-
         assert!(
             rt.try_fast_literal_in_lookup("SELECT id, title FROM items WHERE id NOT IN (1, 2, 3)")
                 .is_none(),
@@ -6516,7 +6462,6 @@ mod tests {
             true
         });
         assert_eq!(columnar_rows, 20, "single-row INSERT must stay columnar");
-
         for id in 1..=10i64 {
             rt.execute_query(&format!(
                 "UPDATE accounts SET balance = {} WHERE (id = {id})",
@@ -6586,7 +6531,6 @@ mod tests {
             hit.result.records[0].get("name"),
             Some(&Value::text("u-17"))
         );
-
         rt.execute_query("UPDATE users SET score = 999 WHERE id = 17")
             .expect("update");
         rt.execute_query("DELETE FROM users WHERE id = 5")
@@ -6630,7 +6574,6 @@ mod tests {
             "INSERT INTO accounts (id, balance, note) VALUES {vals}"
         ))
         .expect("seed");
-
         let warm = rt
             .try_fast_param_indexed_lookup(
                 "SELECT id, balance FROM accounts WHERE id = $1",
@@ -6720,7 +6663,6 @@ mod tests {
     fn wave_2_fast_kv_command_roundtrip_and_fallback() {
         let rt = RedDBRuntime::in_memory().expect("in_memory");
         rt.execute_query("CREATE KV cache_kv").expect("create kv");
-
         let put_plain = rt
             .try_fast_kv_command("KV PUT cache_kv.user_42 = 'hello-plain'")
             .expect("plain KV PUT hits fast path")
@@ -6736,7 +6678,6 @@ mod tests {
             get_plain.result.records[0].get("value"),
             Some(&Value::text("hello-plain"))
         );
-
         let put_res = rt
             .try_fast_kv_command("KV PUT cache_kv.'user:42' = 'hello-world'")
             .expect("quoted KV PUT hits fast path")
@@ -6752,7 +6693,6 @@ mod tests {
             get_res.result.records[0].get("value"),
             Some(&Value::text("hello-world"))
         );
-
         assert!(rt
             .try_fast_kv_command("KV PUT cache_kv.user:42 = 'v'")
             .is_none());
@@ -6770,7 +6710,6 @@ mod tests {
             del.affected_rows, 1,
             "KV DELETE must match KV PUT for RQL keyword-token keys like `k`"
         );
-
         assert!(rt
             .try_fast_kv_command("KV PUT cache_kv.user_42 = 'v' TTL 60s")
             .is_none());
@@ -6787,7 +6726,6 @@ mod tests {
             "CREATE TABLE fast_orders (id BIGINT PRIMARY KEY, amount BIGINT, status TEXT)",
         )
         .expect("create table");
-
         let sql = "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3)";
         let first = rt
             .execute_query_with_params(
@@ -6797,7 +6735,6 @@ mod tests {
             .expect("first fast param insert");
         assert_eq!(first.affected_rows, 1);
         assert_eq!(first.engine, "runtime-dml-fast");
-
         let dup = rt.execute_query_with_params(
             sql,
             &[Value::Integer(1), Value::Integer(900), Value::text("paid")],
@@ -6825,7 +6762,6 @@ mod tests {
             read.result.records[0].get("status"),
             Some(&Value::text("open"))
         );
-
         rt.execute_query("CREATE UNIQUE INDEX idx_fast_orders_status ON fast_orders (status)")
             .expect("create unique index");
         let dup_unique = rt.execute_query_with_params(
@@ -6836,10 +6772,8 @@ mod tests {
             dup_unique.is_err(),
             "standalone unique index conflict must still be rejected"
         );
-
         let bad_params = rt.execute_query_with_params(sql, &[Value::Integer(4)]);
         assert!(bad_params.is_err());
-
         let with_ret = rt
             .execute_query_with_params(
                 "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3) RETURNING id",
@@ -6863,7 +6797,6 @@ mod tests {
             "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT, payload TEXT)",
         )
         .expect("create table");
-
         let sql = "INSERT INTO accounts (id, tenant, balance, payload) VALUES ($1, $2, $3, $4)";
         let warm = rt
             .execute_query_with_params(
@@ -6922,7 +6855,6 @@ mod tests {
             count_res.result.records[0].get("cnt"),
             Some(&Value::Integer((1 + WORKERS * ROWS_PER_WORKER) as i64))
         );
-
         let total_writes = (WORKERS * ROWS_PER_WORKER) as u64;
         if burst_fsyncs > 0 {
             assert!(
@@ -6942,7 +6874,6 @@ mod tests {
             "CREATE TABLE race_items (id BIGINT PRIMARY KEY, worker TEXT, payload TEXT)",
         )
         .expect("create table");
-
         let sql = "INSERT INTO race_items (id, worker, payload) VALUES ($1, $2, $3)";
         let warm = rt
             .execute_query_with_params(
@@ -7012,7 +6943,6 @@ mod tests {
             cnt.result.records[0].get("cnt"),
             Some(&Value::Integer((1 + ROUNDS) as i64))
         );
-
         rt.execute_query("CREATE UNIQUE INDEX idx_race_worker ON race_items (worker)")
             .expect("create unique index");
         let dup_worker = rt.execute_query_with_params(
@@ -7040,7 +6970,6 @@ mod tests {
             "CREATE TABLE ledger_items (id BIGINT PRIMARY KEY, acct TEXT, amount BIGINT, memo TEXT)",
         )
         .expect("create table");
-
         let sql = "INSERT INTO ledger_items (id, acct, amount, memo) VALUES ($1, $2, $3, $4)";
         rt.execute_query_with_params(
             sql,
@@ -7122,7 +7051,6 @@ mod tests {
             )",
         )
         .expect("create table");
-
         let mut tuples = Vec::with_capacity(100);
         for i in 1..=100i64 {
             let note = if i == 1 {
@@ -7176,7 +7104,6 @@ mod tests {
             r3.result.records[0].get("score"),
             Some(&Value::Float(-125.0))
         );
-
         let dup = rt
             .execute_query(
                 "INSERT INTO lit_batch (id, score, active, note) VALUES (50, 1.0, TRUE, 'dup')",
@@ -7187,7 +7114,6 @@ mod tests {
                 || dup.to_string().to_lowercase().contains("primary"),
             "unexpected dup err: {dup}"
         );
-
         let esc_res = rt
             .execute_query(
                 "INSERT INTO lit_batch (id, score, active, note) VALUES (101, 12.5, TRUE, 'a\\nb')",
@@ -7201,7 +7127,6 @@ mod tests {
             .expect("fallback subset columns");
         assert_eq!(subset_res.affected_rows, 1);
         assert_ne!(subset_res.engine, "runtime-dml-fast");
-
         let expr_err = rt
             .execute_query(
                 "INSERT INTO lit_batch (id, score, active, note) VALUES (104, 10.0 + 2.5, TRUE, 'x')",
@@ -7255,7 +7180,6 @@ mod tests {
             )
             .expect("seed row");
         }
-
         let fsyncs_before = rt.db().store().wal_fsync_count();
         const WORKERS: usize = 8;
         const ROUNDS: usize = 12;
@@ -7304,7 +7228,6 @@ mod tests {
                 Some(&Value::BigInt(ROUNDS as i64))
             );
         }
-
         const INC_ROUNDS: usize = 8;
         let barrier2 = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
         let mut handles2 = Vec::with_capacity(WORKERS);
@@ -7350,7 +7273,6 @@ mod tests {
                     "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT)",
                 )
                 .expect("create accounts");
-
                 let mut seed_vals = Vec::with_capacity(200);
                 for id in 0..200_i64 {
                     seed_vals.push(format!("({id}, 't{}', {})", id % 10, id * 10));
@@ -7366,7 +7288,6 @@ mod tests {
                 let stop_readers = std::sync::Arc::new(AtomicBool::new(false));
                 let reads_done = std::sync::Arc::new(AtomicU64::new(0));
                 let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS + 5));
-
                 let mut reader_handles = Vec::new();
                 for r_idx in 0..4_usize {
                     let rt_c = std::sync::Arc::clone(&rt);
@@ -7399,7 +7320,6 @@ mod tests {
                             .expect("spawn reader"),
                     );
                 }
-
                 let ckpt_handle = {
                     let rt_c = std::sync::Arc::clone(&rt);
                     let stop_c = std::sync::Arc::clone(&stop_readers);
@@ -7418,7 +7338,6 @@ mod tests {
                         })
                         .expect("spawn checkpoint")
                 };
-
                 let mut writer_handles = Vec::with_capacity(WRITERS);
                 for w in 0..WRITERS {
                     let rt_c = std::sync::Arc::clone(&rt);
@@ -7465,7 +7384,6 @@ mod tests {
                 for h in reader_handles {
                     h.join().expect("reader");
                 }
-
                 rt.checkpoint().expect("final checkpoint");
                 assert!(reads_done.load(Ordering::Relaxed) > 0);
                 for id in 0..200_i64 {
@@ -7552,7 +7470,6 @@ mod tests {
             hit.result.records[0].get("val"),
             Some(&Value::Text("lucky".into()))
         );
-
         assert!(
             rt.try_fast_point_select_inline("UPDATE kv_pts SET val = 'x' WHERE id = 7", &[])
                 .is_none(),
@@ -7598,7 +7515,6 @@ mod tests {
                         )
                         .expect("seed");
                     }
-
                     assert!(
                         rt.resolve_fast_param_update_plan(
                             "UPDATE accounts SET balance = balance + $1 WHERE id = $2"
@@ -7724,7 +7640,6 @@ mod tests {
                         other => panic!("unexpected SUM(balance): {other:?}"),
                     };
                     assert_eq!(total, expected_sum, "lost update detected under concurrency");
-
                     rt.checkpoint().expect("checkpoint");
                     let post_ckpt = rt
                         .execute_query_with_params(
@@ -7742,7 +7657,6 @@ mod tests {
                         .expect("post-checkpoint point read");
                     assert_eq!(read_after.result.records.len(), 1);
                 }
-
                 let reopened = RedDBRuntime::with_options(options).expect("reopen");
                 let expected_sum = ROWS * 1_000 + 2 + (WRITERS * UPDATES_PER_WRITER) as i64 + 10;
                 let sum_res = reopened
@@ -7782,7 +7696,6 @@ mod tests {
                         "CREATE TABLE events (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, amount BIGINT NOT NULL)",
                     )
                     .expect("create");
-
                     let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
                     let mut handles = Vec::with_capacity(THREADS);
                     for t in 0..THREADS {
@@ -7844,7 +7757,6 @@ mod tests {
                     for h in handles {
                         h.join().expect("batch worker");
                     }
-
                     assert!(
                         rt.execute_query(
                             "INSERT INTO events (id, tenant, amount) VALUES (90001, 't1', 10), (90001, 't2', 20)"
@@ -7856,7 +7768,6 @@ mod tests {
                         .execute_query("SELECT id FROM events WHERE id = 90001")
                         .expect("check leak");
                     assert_eq!(leak.result.records.len(), 0);
-
                     assert!(
                         rt.execute_query(
                             "INSERT INTO events (id, tenant, amount) VALUES (90002, 't1', 10), (0, 't0', 99)"
@@ -7868,7 +7779,6 @@ mod tests {
                         .execute_query("SELECT id FROM events WHERE id = 90002")
                         .expect("check leak2");
                     assert_eq!(leak2.result.records.len(), 0);
-
                     let race_barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
                     let wins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                     let mut race_handles = Vec::with_capacity(4);
@@ -7903,7 +7813,6 @@ mod tests {
                         1,
                         "exactly 1 competing duplicate batch must win"
                     );
-
                     rt.checkpoint().expect("checkpoint after parallel batches");
                     let cnt = rt
                         .execute_query("SELECT COUNT(*) AS cnt FROM events")
@@ -7926,7 +7835,6 @@ mod tests {
                         );
                     }
                 }
-
                 let reopened = RedDBRuntime::with_options(options).expect("reopen");
                 let cnt = reopened
                     .execute_query("SELECT COUNT(*) AS cnt FROM events")
@@ -7956,7 +7864,6 @@ mod tests {
             .expect("create secondary index");
         rt.execute_query("INSERT INTO acct (id, tenant, balance) VALUES (1, 'alpha', 100)")
             .expect("seed");
-
         let upd_idx = rt
             .execute_query_with_params(
                 "UPDATE acct SET tenant = $1 WHERE id = $2",
@@ -7972,7 +7879,6 @@ mod tests {
             .execute_query("SELECT id FROM acct WHERE tenant = 'beta'")
             .expect("new tenant lookup");
         assert_eq!(by_new.result.records.len(), 1);
-
         rt.execute_query("BEGIN").expect("begin");
         rt.execute_query_with_params(
             "UPDATE acct SET balance = balance + $1 WHERE id = $2",
@@ -7990,7 +7896,6 @@ mod tests {
             after_rb.result.records[0].get("balance"),
             Some(&Value::BigInt(100))
         );
-
         assert!(
             rt.execute_query_with_params(
                 "UPDATE acct SET balance = $1 WHERE id = $2",
@@ -7999,7 +7904,6 @@ mod tests {
             .is_err(),
             "NOT NULL violation must fail"
         );
-
         let ret = rt
             .execute_query_with_params(
                 "UPDATE acct SET balance = balance + $1 WHERE id = $2 RETURNING id, balance",
@@ -8011,7 +7915,6 @@ mod tests {
             ret.result.records[0].get("balance"),
             Some(&Value::BigInt(125))
         );
-
         rt.execute_query("ALTER TABLE acct ADD COLUMN note TEXT")
             .expect("alter table");
         let after_ddl = rt
@@ -8254,7 +8157,6 @@ mod tests {
                         !mgr.has_backing(),
                         "table must start resident (no paged backing before first checkpoint)"
                     );
-
                     let snap_v1 = capture_reference_snapshot(&rt, "b34_accounts");
                     let absent_pre = rt
                         .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(9999)])
@@ -8267,7 +8169,6 @@ mod tests {
                         "absent key pre-checkpoint",
                     )
                     .expect("oracle: absent key pre-checkpoint");
-
                     {
                         let row7_entity_id = snap_v1[&7].entity_id;
                         assert!(
@@ -8313,7 +8214,6 @@ mod tests {
                                 );
                             })
                             .expect("spawn checkpointer");
-
                         ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
                             .expect("reader parked at CandidateReady");
                         ctrl.expect_and_decide(
@@ -8337,7 +8237,6 @@ mod tests {
                             mgr.get_with(row7_entity_id, |_| ()).is_none(),
                             "checkpoint must have drained row 7 from growing/sealed into backing"
                         );
-
                         ctrl.expect_and_decide(
                             Step::new(0, Point::CandidateReady, 0),
                             Decision::Continue,
@@ -8365,7 +8264,6 @@ mod tests {
                             "Scenario A: CandidateReady -> checkpoint -> ResidentMiss -> BeforeBackingRetry",
                         )
                         .expect("oracle: Scenario A");
-
                         let trace = ctrl.trace("b34_scenario_a_ok");
                         let replay = ReplaySchedule::from_trace(&trace);
                         for (step, decision) in &trace.decisions {
@@ -8375,7 +8273,6 @@ mod tests {
                             .verify_complete()
                             .expect("Scenario A replay must pass");
                     }
-
                     {
                         rt.execute_query(
                             "INSERT INTO b34_accounts (id, tenant, balance, version) VALUES (17, 't17', 170, 1)",
@@ -8433,7 +8330,6 @@ mod tests {
                                 );
                             })
                             .expect("spawn writer B");
-
                         ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
                             .expect("reader B parked at CandidateReady(0)");
                         ctrl.expect_and_decide(
@@ -8447,7 +8343,6 @@ mod tests {
                             mgr.get_with(old_eid_17, |_| ()).is_none(),
                             "old id=17 must have drained to backing"
                         );
-
                         ctrl.expect_and_decide(
                             Step::new(0, Point::CandidateReady, 0),
                             Decision::Continue,
@@ -8455,7 +8350,6 @@ mod tests {
                         .expect("advance to ResidentMiss(0)");
                         ctrl.wait_for_parked(Step::new(0, Point::ResidentMiss, 0))
                             .expect("reader B parked at ResidentMiss(0)");
-
                         ctrl.expect_and_decide(
                             Step::new(1, Point::BeforeCutover, 1),
                             Decision::Continue,
@@ -8473,7 +8367,6 @@ mod tests {
                         let snap_after_upd = capture_reference_snapshot(&rt, "b34_accounts");
                         assert_eq!(snap_after_upd[&17].version, 2);
                         assert_ne!(snap_after_upd[&17].entity_id, old_eid_17);
-
                         ctrl.expect_and_decide(
                             Step::new(0, Point::ResidentMiss, 0),
                             Decision::Continue,
@@ -8511,7 +8404,6 @@ mod tests {
                         )
                         .expect("oracle: Scenario B updated key");
                     }
-
                     {
                         rt.execute_query(
                             "INSERT INTO b34_accounts (id, tenant, balance, version) VALUES (18, 't18', 180, 1)",
@@ -8565,7 +8457,6 @@ mod tests {
                                 );
                             })
                             .expect("spawn writer C");
-
                         ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
                             .expect("reader C parked CandidateReady");
                         ctrl.expect_and_decide(
@@ -8575,7 +8466,6 @@ mod tests {
                         .expect("checkpoint id=18");
                         ctrl.wait_for_parked(Step::new(1, Point::BeforeCutover, 1))
                             .expect("checkpoint id=18 done");
-
                         ctrl.expect_and_decide(
                             Step::new(0, Point::CandidateReady, 0),
                             Decision::Continue,
@@ -8588,7 +8478,6 @@ mod tests {
                         .expect("pass ResidentMiss");
                         ctrl.wait_for_parked(Step::new(0, Point::BeforeBackingRetry, 0))
                             .expect("reader C parked at BeforeBackingRetry(0)");
-
                         ctrl.expect_and_decide(
                             Step::new(1, Point::BeforeCutover, 1),
                             Decision::Continue,
@@ -8608,7 +8497,6 @@ mod tests {
                             !snap_after_del.contains_key(&18),
                             "id=18 must be absent from reference snapshot after DELETE"
                         );
-
                         ctrl.expect_and_decide(
                             Step::new(0, Point::BeforeBackingRetry, 0),
                             Decision::Continue,
@@ -8626,7 +8514,6 @@ mod tests {
                         )
                         .expect("oracle: Scenario C deleted key");
                     }
-
                     let snap_pre_reopen = capture_reference_snapshot(&rt, "b34_accounts");
                     let absent_post = rt
                         .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(9999)])
@@ -8639,7 +8526,6 @@ mod tests {
                         "absent key post-checkpoint",
                     )
                     .expect("oracle: absent key post-checkpoint");
-
                     drop(mgr);
                     drop(rt);
                     let mut reopened =
@@ -8682,7 +8568,6 @@ mod tests {
                     let (rt, _options) = seed_b34_runtime(&path);
                     let rt = Arc::new(rt);
                     let snap_v1 = capture_reference_snapshot(&rt, "b34_accounts");
-
                     let cfg = SimConfig::new("b34_neg_stale_backing", 3409, "id=7:stale")
                         .with_deadline(Duration::from_secs(5));
                     let mut ctrl = ChannelSimController::new(cfg);
@@ -8721,7 +8606,6 @@ mod tests {
                             );
                         })
                         .expect("spawn neg ckpt");
-
                     ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
                         .expect("neg reader parked CandidateReady");
                     ctrl.expect_and_decide(
@@ -8736,7 +8620,6 @@ mod tests {
                         Decision::Continue,
                     )
                     .expect("finish neg ckpt");
-
                     ctrl.expect_and_decide(
                         Step::new(0, Point::CandidateReady, 0),
                         Decision::Continue,
@@ -8769,7 +8652,6 @@ mod tests {
                         err.contains("missing committed row id=7"),
                         "unexpected oracle error: {err}"
                     );
-
                     let row8 = rt
                         .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(8)])
                         .expect("read id=8")
@@ -8862,7 +8744,6 @@ mod tests {
                     let store = rt.db().store();
                     let mgr = store.get_collection("accounts").expect("accounts");
                     let backing_before = mgr.has_backing();
-
                     let idx_store = rt.index_store_ref();
                     let pk_idx = idx_store.unique_indexes("accounts");
                     let pk_pocket = pk_idx[0].hash_lookup_name();
@@ -8893,7 +8774,6 @@ mod tests {
                         ),
                         "{label}: existing PK id=42 must be reported present"
                     );
-
                     let start_id = seed_batches * 100 + 1;
                     let mut sqls: Vec<String> = Vec::with_capacity(total_batches);
                     for b in 0..total_batches {
@@ -8955,7 +8835,6 @@ mod tests {
                     eprintln!(
                         "[B35a {label}] batches={total_batches} w={workers} rows/s={rows_per_s:.0} elapsed={elapsed:.3}s p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms | backing={backing_before}->{backing_after} ckpts={ckpts} rdb={rdb_mb:.1}MB republished={republished:?}"
                     );
-
                     let dup_err = rt
                         .execute_query(&format!(
                             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (42,'t-00',1,'{payload}'),(999998,'t-01',2,'{payload}')"
@@ -8967,7 +8846,6 @@ mod tests {
                             || dup_err.to_string().to_lowercase().contains("primary key"),
                         "{label}: unexpected duplicate error: {dup_err}"
                     );
-
                     let expected_total = (seed_batches + total_batches) * 100;
                     let count_res = rt
                         .execute_query("SELECT COUNT(*) AS n FROM accounts")
@@ -9016,7 +8894,6 @@ mod tests {
                 let published = run_case("published_50b_w4", 160, true, false, 50, 4);
                 let reopened = run_case("reopened_50b_w4", 160, true, true, 50, 4);
                 let scale4 = run_case("scale4_32800_post_pub_240b_w8", 328, true, false, 240, 8);
-
                 assert!(
                     published.p50_ms <= virgin.p50_ms * 3.0 + 15.0,
                     "post-publication batch latency cliff: published p50={:.2}ms ({:.0}/s) vs virgin p50={:.2}ms ({:.0}/s)",
@@ -9080,7 +8957,6 @@ mod tests {
                         .expect("create ledger");
                         rt.execute_query("CREATE INDEX idx_ledger_tenant ON ledger (tenant)")
                             .expect("create idx_ledger_tenant");
-
                         let mut handles = Vec::new();
                         for w in 0..4usize {
                             let rt_c = Arc::clone(&rt);
@@ -9116,7 +8992,6 @@ mod tests {
                         }
                         rt.checkpoint().expect("baseline checkpoint");
                         let _ = take_republished_collections();
-
                         let mut handles = Vec::new();
                         for w in 0..8usize {
                             let rt_c = Arc::clone(&rt);
@@ -9182,7 +9057,6 @@ mod tests {
                         for h in handles {
                             h.join().expect("join wave2");
                         }
-
                         assert!(
                             rt.execute_query(
                                 "INSERT INTO ledger (id, tenant, amount, note) VALUES (9001,'t-1',1,'a'),(9002,'t-2',2,'b'),(9001,'t-1',3,'dup')"
@@ -9197,7 +9071,6 @@ mod tests {
                             .is_err(),
                             "duplicate colliding with published base must be rejected"
                         );
-
                         rt.checkpoint().expect("post-wave2 sparse checkpoint");
                         let republished: Vec<String> = take_republished_collections()
                             .into_iter()
@@ -9208,7 +9081,6 @@ mod tests {
                             "mode={mode:?}: preframed proofs triggered full republish: {republished:?}"
                         );
                     }
-
                     let reopened = RedDBRuntime::with_options(options).expect("reopen");
                     let count = reopened
                         .execute_query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM ledger")
@@ -9390,7 +9262,6 @@ mod tests {
             o.bounded_disk_residency = true;
             o
         };
-
         {
             let rt = RedDBRuntime::with_options(open_opts()).expect("open");
             rt.execute_query(
@@ -9425,14 +9296,12 @@ mod tests {
         let rt = std::sync::Arc::new(RedDBRuntime::with_options(open_opts()).expect("reopen"));
         let pk_sql = "SELECT id, grp, payload FROM items WHERE id = $1";
         let grp_sql = "SELECT id, grp, payload FROM items WHERE grp = $1";
-
         let warm = rt
             .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
             .expect("warm fast hit")
             .expect("warm ok");
         assert_eq!(warm.result.records.len(), 1);
         assert_eq!(warm.result.records[0].get("id"), Some(&Value::Integer(420)));
-
         let (fast_res, fast_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
             rt.try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
                 .expect("fast hit")
@@ -9477,7 +9346,6 @@ mod tests {
             fast_metrics.logical_page_reads,
             double_probe_metrics.logical_page_reads
         );
-
         let big_res = rt
             .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(5000)])
             .expect("oversized fast hit")
@@ -9492,13 +9360,11 @@ mod tests {
                 }),
             Some(80 * 1024)
         );
-
         let miss = rt
             .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(999_999)])
             .expect("miss fast hit")
             .expect("miss ok");
         assert!(miss.result.records.is_empty());
-
         let small_grp = rt
             .try_fast_param_indexed_lookup(grp_sql, &[Value::Integer(10)])
             .expect("small grp fast hit")
@@ -9509,7 +9375,6 @@ mod tests {
             .expect("large grp fast hit")
             .expect("large grp ok");
         assert_eq!(large_grp.result.records.len(), 12);
-
         rt.execute_query("UPDATE items SET payload = 'updated-420' WHERE id = 420")
             .expect("update 420");
         rt.execute_query("DELETE FROM items WHERE id = 421")
@@ -9535,7 +9400,6 @@ mod tests {
             .expect("grp with overlay insert")
             .expect("grp ok");
         assert_eq!(new_grp.result.records.len(), 5);
-
         let handles: Vec<_> = (0..8usize)
             .map(|tid| {
                 let rt = std::sync::Arc::clone(&rt);
@@ -9578,7 +9442,6 @@ mod tests {
         .expect("create table");
 
         let insert_sql = "INSERT INTO items (id, tag, val, n) VALUES ($1, $2, $3, $4)";
-
         reset_fast_param_insert_test_counters();
         rt.execute_query("BEGIN").expect("begin tx 1");
         for i in 1..=100i64 {
@@ -9599,7 +9462,6 @@ mod tests {
         let (total_hits, tx_hits) = fast_param_insert_test_counters();
         assert_eq!(total_hits, 100, "all 100 rows must hit typed fast path");
         assert_eq!(tx_hits, 100, "all 100 rows must execute in tx fast path");
-
         let ryw_cnt = rt
             .execute_query("SELECT COUNT(*) AS n FROM items")
             .expect("ryw count");
@@ -9619,7 +9481,6 @@ mod tests {
             ryw_row.result.records[0].get("n"),
             Some(&Value::Integer(570))
         );
-
         let prev_conn = super::mvcc::current_connection_id();
         super::mvcc::set_current_connection_id(prev_conn.wrapping_add(777));
         let other_cnt = rt
@@ -9633,7 +9494,6 @@ mod tests {
         super::mvcc::set_current_connection_id(prev_conn);
 
         rt.execute_query("COMMIT").expect("commit tx 1");
-
         rt.checkpoint().expect("checkpoint after tx 1");
         drop(rt);
 
@@ -9652,7 +9512,6 @@ mod tests {
             after_reopen.result.records[0].get("total"),
             Some(&Value::Integer(50_500))
         );
-
         reset_fast_param_insert_test_counters();
         rt2.execute_query("BEGIN").expect("begin tx 2");
         for i in 101..=200i64 {
@@ -9705,7 +9564,6 @@ mod tests {
         )
         .expect("create table");
         let insert_sql = "INSERT INTO entries (id, code, val) VALUES ($1, $2, $3)";
-
         reset_fast_param_insert_test_counters();
         rt.execute_query("BEGIN").expect("begin conflict tx");
         for i in 1..=49i64 {
@@ -9768,7 +9626,6 @@ mod tests {
             Some(&Value::Integer(0)),
             "ROLLBACK must leave 0 rows"
         );
-
         rt.execute_query("BEGIN").expect("begin savepoint tx");
         rt.execute_query_with_params(
             insert_sql,
@@ -9818,7 +9675,6 @@ mod tests {
             rows.result.records[1].get("val"),
             Some(&Value::Integer(202))
         );
-
         rt.execute_query("BEGIN READ ONLY")
             .expect("begin read only");
         let ro_err = rt
@@ -9844,7 +9700,6 @@ mod tests {
         rt.execute_query("CREATE TABLE drift (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
             .expect("create drift");
         let insert_sql = "INSERT INTO drift (id, val) VALUES ($1, $2)";
-
         reset_fast_param_insert_test_counters();
         rt.execute_query("BEGIN").expect("begin 1");
         let r1 = rt
@@ -9853,7 +9708,6 @@ mod tests {
         assert_eq!(r1.engine, "runtime-dml-fast");
         rt.execute_query("COMMIT").expect("commit 1");
         assert_eq!(fast_param_insert_test_counters(), (1, 1));
-
         rt.execute_query("ALTER TABLE drift ADD COLUMN extra INTEGER DEFAULT 77")
             .expect("alter table");
         reset_fast_param_insert_test_counters();
@@ -9877,7 +9731,6 @@ mod tests {
             check.result.records[0].get("extra"),
             Some(&Value::Integer(77))
         );
-
         rt.execute_query("DROP TABLE drift").expect("drop drift");
         rt.execute_query(
             "CREATE TABLE drift (id INTEGER PRIMARY KEY, val INTEGER NOT NULL UNIQUE)",
@@ -9930,7 +9783,6 @@ mod tests {
             .expect("create hash index");
         rt.execute_query("CREATE INDEX idx_items_meta_id ON items_doc (meta.id)")
             .expect("create nested btree+hash index");
-
         reset_fast_point_lookup_test_counters();
         let sql =
             "SELECT doc_id, region, score, meta.tier, missing FROM items_doc WHERE doc_id = $1";
@@ -9956,7 +9808,6 @@ mod tests {
         assert_eq!(rows[0][3], Value::text("gold"));
         assert_eq!(rows[0][4], Value::Null);
         assert_eq!(fast_point_lookup_test_counters(), (1, 1));
-
         let nested_sql = "SELECT doc_id, meta.tier AS tier FROM items_doc WHERE meta.id = $1";
         let (_, nested_token) = rt
             .resolve_prepared_fast_select_token(nested_sql)
@@ -9973,7 +9824,6 @@ mod tests {
         assert_eq!(nrows[0][0], Value::text("a2"));
         assert_eq!(nrows[0][1], Value::text("silver"));
         assert_eq!(fast_point_lookup_test_counters(), (2, 2));
-
         let via_sql = rt
             .execute_query_with_params(sql, &[Value::text("a2")])
             .expect("sql param query");
@@ -9983,7 +9833,6 @@ mod tests {
             Some(&Value::text("eu"))
         );
         assert_eq!(fast_point_lookup_test_counters(), (3, 3));
-
         rt.execute_query("DROP INDEX idx_items_doc_id ON items_doc")
             .expect("drop index");
         assert!(
@@ -9997,7 +9846,6 @@ mod tests {
                 .is_none(),
             "unindexed DOCUMENT query must not compile fast token"
         );
-
         rt.execute_query(
             "CREATE TABLE pii_guard (id INTEGER PRIMARY KEY, email TEXT MASKED WITH EMAIL)",
         )
@@ -10033,7 +9881,6 @@ mod tests {
                 .position(|&b| b == b'\'' || b == b'\\')
                 .map(|off| start + off)
         }
-
         let mut swar_cases = 0usize;
         for len in 0..=40usize {
             for target_pos in 0..=len {
@@ -10057,7 +9904,6 @@ mod tests {
             }
         }
         assert!(swar_cases > 720);
-
         let mut parse_cases = 0usize;
         let prefixes = [
             "",
@@ -10112,7 +9958,6 @@ mod tests {
             }
         }
         assert!(parse_cases >= 576);
-
         for offset in [0usize, 1, 7, 8, 9, 4095, 4096, 8184, 8191] {
             let mut body = "a".repeat(8192);
             body.insert_str(offset, "''🚀東京''");
@@ -10122,7 +9967,6 @@ mod tests {
             assert_eq!(parsed.rows[0][1], Value::text(expected));
             parse_cases += 1;
         }
-
         for pad in 0..=24usize {
             for prefix_quote in [false, true] {
                 let lead = "q".repeat(pad);
@@ -10135,7 +9979,6 @@ mod tests {
                 parse_cases += 1;
             }
         }
-
         for bad in [
             "INSERT INTO t (id, s) VALUES (1, 'unterminated)",
             "INSERT INTO t (id, s) VALUES (1, 'ok''still_open)",

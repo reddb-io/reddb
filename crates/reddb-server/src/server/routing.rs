@@ -223,7 +223,6 @@ impl RedDBServer {
                 return Ok(true);
             }
         };
-
         let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
             resolved_caller.map(|caller| (caller.id, caller.role)),
             self.auth_store
@@ -466,7 +465,6 @@ impl RedDBServer {
             headers,
             body,
         } = request;
-
         if method == "OPTIONS" {
             return HttpResponse {
                 status: 204,
@@ -475,7 +473,6 @@ impl RedDBServer {
                 extra_headers: Vec::new(),
             };
         }
-
         if !self.surface_allows(&method, &path) {
             return json_error(404, "not found on this listener");
         }
@@ -484,7 +481,6 @@ impl RedDBServer {
             Ok(caller) => caller,
             Err(response) => return response,
         };
-
         let _identity = crate::server::request_identity::RequestIdentityGuard::install_request(
             resolved_caller.map(|caller| (caller.id, caller.role)),
             self.auth_store
@@ -501,7 +497,6 @@ impl RedDBServer {
                 "read-only violation: session is in read-only mode; write request rejected",
             );
         }
-
         if !self.discovered_route_uses_middleware(
             &method,
             &path,
@@ -535,7 +530,6 @@ impl RedDBServer {
         if let Some(deny) = red_config_collection_guard(&method, &path, reads_config) {
             return deny;
         }
-
         let matched = Self::discovered_route(&method, &path);
         if let Some(matched) = &matched {
             let request = route_catalog::RouteRequest {
@@ -556,7 +550,6 @@ impl RedDBServer {
         if matched.is_some() {
             return json_error(404, "not found");
         }
-
         if method == "GET" {
             if let Some(ui_dir) = self.ui_dir() {
                 if let Some(response) = crate::server::ui_static::serve_bundle_asset(ui_dir, &path)
@@ -2240,7 +2233,6 @@ mod tests {
         );
         assert_ne!(response.status, 403);
     }
-
     #[derive(Default)]
     struct CountingLedger(std::sync::atomic::AtomicU64);
 
@@ -2317,7 +2309,6 @@ mod tests {
         );
         let clock = ManualClock::new();
         store.set_login_rate_limiter(login_limiter((2, 0.5), (0, 0.0), clock.clone()));
-
         assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
         assert_eq!(server.route(login_request("svc", "bad", None)).status, 401);
         let hashes = store.password_verification_count();
@@ -2344,7 +2335,6 @@ mod tests {
         assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(false));
         assert_eq!(store.password_verification_count(), hashes);
         assert_eq!(ledger.0.load(std::sync::atomic::Ordering::SeqCst), events);
-
         clock.advance(std::time::Duration::from_secs(2));
         assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
         assert_eq!(server.route(login_request("svc", "pw", None)).status, 429);
@@ -2522,7 +2512,6 @@ mod tests {
             .store()
             .get_config("backup.destination")
             .is_none());
-
         assert_eq!(
             call("PUT", "/config/durability.mode", r#"{"value":"sync"}"#, "").0,
             403
@@ -2532,7 +2521,6 @@ mod tests {
             let response = call("PUT", &path, r#"{"value":"sync"}"#, &writer);
             assert_eq!(response.0, status, "PUT {path} as writer: {response:?}");
         }
-
         for key in &sensitive[..7] {
             let path = format!("/config/{key}");
             let response = call("PUT", &path, r#"{"value":"x"}"#, &boss);
@@ -2558,7 +2546,6 @@ mod tests {
         let response = call("POST", "/query", body, &boss);
         assert_eq!(response.0, 200, "{response:?}");
         assert_eq!(store.login_rate_limiter().config().principal.burst, 7);
-
         assert_eq!(call("GET", "/config", "", &reader).0, 200);
         assert_eq!(
             call("GET", "/config/backup.destination", "", &reader).0,
@@ -2789,7 +2776,6 @@ mod tests {
             before,
             "no surface may write red.config"
         );
-
         st.create_collection("red_config").unwrap();
         for (who, tok) in [
             ("admin", &boss),
@@ -3698,7 +3684,6 @@ mod tests {
             assert_eq!(&st.get_config(key), before, "red.config[{key:?}] changed");
         }
         assert_eq!(store.login_rate_limiter().config().principal.burst, 10);
-
         assert_eq!(
             call(
                 "PUT",
@@ -3785,7 +3770,6 @@ mod tests {
         assert_eq!(call("POST", "/config", import, &writer).status, 403);
         assert_eq!(call("POST", "/config", import, &boss).status, 200);
         assert_eq!(store.login_rate_limiter().config().principal.burst, 4);
-
         let mode = "/config/policy.enforcement_mode";
         let answer = call("PUT", mode, br#"{"value": "legacy_rbac"}"#, &boss);
         assert_eq!(answer.status, 400);
@@ -3812,7 +3796,6 @@ mod tests {
             .execute_query("SET CONFIG policy.enforcement_mode = 'legacy_rbac'")
             .expect_err("no setting");
         assert!(refusal.to_string().contains("MIGRATE POLICY MODE"));
-
         assert_eq!(call("DELETE", key, b"", &writer).status, 403);
         assert_eq!(store.login_guard().config().source.max_retry, 3);
 
@@ -4022,7 +4005,6 @@ mod tests {
     fn http_request_counter_collapses_raw_paths_to_route_template() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         let server = RedDBServer::new(runtime);
-
         let _ = server.route(request("/catalog/collections/users"));
         let _ = server.route(request("/catalog/collections/orders"));
 
@@ -4038,7 +4020,6 @@ mod tests {
             collapsed, 2,
             "both raw collection paths must collapse to one route-template series: {snapshot:?}"
         );
-
         assert!(
             snapshot
                 .iter()
@@ -4054,7 +4035,6 @@ mod tests {
 
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         let server = RedDBServer::new(runtime);
-
         let _ = server.route(request("/no/such/path/aaaa"));
         let _ = server.route(request("/no/such/path/bbbb"));
 
@@ -4081,7 +4061,6 @@ mod tests {
         let response = principal_inflight_refusal_response(&err, 5);
         assert_eq!(response.status, 429);
         assert_eq!(response.content_type, "application/json");
-
         assert!(
             response
                 .extra_headers
@@ -4167,7 +4146,6 @@ mod tests {
         let probes = ["/ready/write", "/ready/serverless/write"];
         assert_eq!(server.route(request("/ready/write")).status, 200);
         let query_status = server.route(request("/ready/query")).status;
-
         let role = crate::replication::ReplicationRole::Replica {
             primary_addr: "http://127.0.0.1:55055".to_string(),
         };
@@ -4297,7 +4275,6 @@ mod tests {
             }
             return;
         }
-
         let directory = tempfile::tempdir().expect("temporary token directory");
         let empty = directory.path().join("empty");
         let whitespace = directory.path().join("whitespace");
@@ -4476,7 +4453,6 @@ mod tests {
             assert_eq!(open(Some("second")), case == "changed", "{case}");
             return;
         }
-
         let directory = tempfile::tempdir().expect("directory");
         let (_, module) = module_path!().split_once("::").expect("test module path");
         let test = format!("{module}::an_admin_token_file_keeps_its_routes_closed");
@@ -5140,7 +5116,6 @@ mod tests {
             waiting.is_empty(),
             "write a request for these routes: {waiting:?}"
         );
-
         let page = runtime.scan_collection("t", None, 100).expect("scan");
         assert_eq!(page.items.len(), 4);
         let (status, body) = send("POST", "/collections/t/rows", text("[]"));
@@ -5155,7 +5130,6 @@ mod tests {
                 "no route has the name {name}"
             );
         }
-
         let input = concat!(
             "{\"open\":{\"target\":\"t\",\"columns\":[\"id\",\"name\"]}}\n",
             "{\"row\":{\"id\":9,\"name\":\"i\"}}\n"
@@ -5568,7 +5542,6 @@ mod tests {
         assert!(auth.get_user(None, "second").is_none());
         let id = crate::auth::UserId::platform("limited");
         assert!(auth.user_attributes(&id).groups.is_empty());
-
         for (path, body) in [
             (
                 "/auth/api-keys",
@@ -5636,7 +5609,6 @@ mod tests {
             let request = request_with_bearer("PUT", "/admin/policies/p-new", body, token);
             server.route(request).status
         };
-
         for value in [None, Some(""), Some("   ")] {
             match value {
                 Some(value) => std::env::set_var("RED_ADMIN_TOKEN", value),
@@ -6329,7 +6301,6 @@ mod tests {
             .runtime
             .execute_query("SET CONFIG stream.max_per_principal = 1")
             .expect("set per-principal cap");
-
         let cap_registry = Arc::clone(server.stream_capacity());
         let _hold = cap_registry.try_acquire("anon", 1, 1).expect("first slot");
 
@@ -6382,7 +6353,6 @@ mod tests {
             .runtime
             .execute_query("SET CONFIG stream.max_per_principal = 1")
             .expect("set per-principal cap");
-
         let cap_registry = Arc::clone(server.stream_capacity());
         let alice_principal = super::super::routing::principal_for(&{
             let mut h = BTreeMap::new();
@@ -6395,7 +6365,6 @@ mod tests {
         let _hold = cap_registry
             .try_acquire(&alice_principal, 100, 1)
             .expect("Alice's first slot");
-
         let alice_request = ndjson_request_with_bearer("SELECT 1", Some("alice-token"));
         let raw = dispatch_streaming(&server, &alice_request);
         let text = String::from_utf8_lossy(&raw);
@@ -6408,7 +6377,6 @@ mod tests {
             "expected per-principal code: {text}"
         );
         assert!(text.contains("\"principal\":"), "principal missing: {text}");
-
         let bob_request = ndjson_request_with_bearer("SELECT 1 as n", Some("bob-token"));
         let raw = dispatch_streaming(&server, &bob_request);
         let text = String::from_utf8_lossy(&raw);
@@ -6503,7 +6471,6 @@ mod tests {
             "single line must be end envelope: {end_line}"
         );
         assert!(end_line.contains("\"row_count\":3"));
-
         let response = server.route(request_with(
             "POST",
             "/query",
@@ -6546,7 +6513,6 @@ mod tests {
         assert!(last.contains("\"code\":\"invalid_row\""));
         assert!(last.contains("\"chunk_seq\":"));
         assert!(last.contains("\"recoverable_rid\":"));
-
         let response = server.route(request_with(
             "POST",
             "/query",
@@ -6669,7 +6635,6 @@ mod tests {
             &server,
             "INSERT INTO rows766 (id, name) VALUES (1, 'a'), (2, 'b')",
         );
-
         let raw = ndjson_query(&server, "SELECT id, name FROM rows766");
         let lines = decode_ndjson(&raw);
         let open_ack = &lines[0];
@@ -6715,7 +6680,6 @@ mod tests {
             &server,
             "INSERT INTO rows766_agg (id, name) VALUES (1, 'a')",
         );
-
         let raw = ndjson_query(&server, "SELECT COUNT(*) FROM rows766_agg");
         let lines = decode_ndjson(&raw);
         let open_ack = &lines[0];
@@ -6736,7 +6700,6 @@ mod tests {
             &server,
             "INSERT INTO rows766_res (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
         );
-
         let raw = ndjson_query(&server, "SELECT id, name FROM rows766_res");
         let lines = decode_ndjson(&raw);
         let open_ack = lines.first().expect("open_ack");
@@ -6744,23 +6707,19 @@ mod tests {
             .expect("snapshot_lsn")
             .parse()
             .expect("snapshot_lsn integer");
-
         let row_lines: Vec<&str> = lines
             .iter()
             .filter(|l| l.starts_with("{\"row\":"))
             .map(String::as_str)
             .collect();
         assert!(row_lines.len() >= 2, "need ≥2 rows: {lines:?}");
-
         let first_row = row_lines[0];
         let rid_str = extract_json_field(first_row, "rid").expect("rid present in row metadata");
         let resume_after_rid: u64 = rid_str.parse().expect("rid integer");
-
         use crate::server::output_stream::PrefixHasher;
         let mut hasher = PrefixHasher::new();
         hasher.update(first_row.as_bytes());
         let prefix_hash = hasher.finalize_hex();
-
         let body = format!(
             "{{\"query\":\"SELECT id, name FROM rows766_res\",\"resume\":{{\"snapshot_lsn\":{snapshot_lsn},\"resume_after_rid\":{resume_after_rid},\"prefix_hash\":\"{prefix_hash}\"}}}}"
         );
@@ -6886,7 +6845,6 @@ mod tests {
             &server,
             "INSERT INTO rows766_mis (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
         );
-
         let raw = ndjson_query(&server, "SELECT id, name FROM rows766_mis");
         let lines = decode_ndjson(&raw);
         let open_ack = lines.first().expect("open_ack");
@@ -6966,7 +6924,6 @@ mod tests {
             &server,
             "INSERT INTO rows766_exp (id, name) VALUES (1, 'a'), (2, 'b')",
         );
-
         let bogus_snapshot_lsn: u64 = 1;
         server.lease_registry().record(bogus_snapshot_lsn, 0, 1);
 
@@ -7207,7 +7164,6 @@ mod tests {
         let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
         let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
         let (server, _store, admin_key, writer_key) = server_with_users();
-
         assert_eq!(
             server
                 .route(authed_request("POST", "/admin/readonly", "{}", None))
@@ -7323,7 +7279,6 @@ mod tests {
             200
         );
         assert!(server.runtime().write_gate().is_read_only());
-
         assert_eq!(
             b108_http(&server, Some(&tenant_admin), "GET", "/auth/tenants", "").0,
             200
@@ -7498,7 +7453,6 @@ mod tests {
             "/admin/audit",
             "/admin/blob_cache/stats",
         ];
-
         for path in admin_paths {
             assert_eq!(status(Some(&platform_admin), path), 200, "{path}");
             assert!(matches!(status(Some(&writer), path), 401 | 403), "{path}");
@@ -7654,7 +7608,6 @@ mod tests {
     #[test]
     fn write_role_user_cannot_mint_an_api_key_for_another_principal() {
         let (server, store, _admin_key, writer_key) = server_with_users();
-
         assert_eq!(
             server
                 .route(authed_request(
@@ -7821,7 +7774,6 @@ mod tests {
         assert_eq!(change(&eve, own("bob", "pw")), 403);
         assert_eq!(change(&eve, own("eve", "old")), 200);
         assert!(login(None, "eve", "new").is_ok() && login(None, "eve", "old").is_err());
-
         let ann = login(Some("acme"), "ann", "old").expect("login").token;
         let mut elsewhere = own("ann", "platform");
         if let crate::json::Value::Object(fields) = &mut elsewhere {
@@ -7831,7 +7783,6 @@ mod tests {
         assert_eq!(change(&ann, own("ann", "old")), 200);
         assert!(login(Some("acme"), "ann", "new").is_ok());
         assert!(login(None, "ann", "platform").is_ok());
-
         assert_eq!(change(&writer_key, own("ann", "platform")), 403);
         assert_eq!(change(&admin_key, own("ann", "platform")), 200);
         assert!(login(None, "ann", "new").is_ok());
@@ -7938,7 +7889,6 @@ mod tests {
                 body: body.as_bytes().to_vec(),
             }
         };
-
         let health = server.route(make_req("GET", "/health", "", true));
         assert_eq!(health.status, 200);
 
@@ -7954,7 +7904,6 @@ mod tests {
             "SELECT with X-RedDB-Read-Only: true must succeed: {}",
             String::from_utf8_lossy(&select_resp.body)
         );
-
         for blocked_sql in [
             "INSERT INTO http_b118a (id, val) VALUES (2, 'blocked')",
             "UPDATE http_b118a SET val = 'mut' WHERE id = 1",
@@ -7972,7 +7921,6 @@ mod tests {
                 String::from_utf8_lossy(&resp.body)
             );
         }
-
         for (method, path, body) in [
             (
                 "POST",
@@ -8016,7 +7964,6 @@ mod tests {
             raw_text.starts_with("HTTP/1.1 403"),
             "POST /streams/input with X-RedDB-Read-Only: true must return 403, got: {raw_text}"
         );
-
         let rw_resp = server.route(make_req(
             "POST",
             "/query",

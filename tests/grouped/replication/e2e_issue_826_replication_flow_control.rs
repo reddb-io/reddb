@@ -90,7 +90,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
             .with_replication(ReplicationConfig::primary().with_quorum(QuorumConfig::sync(1))),
     )
     .expect("runtime");
-
     runtime
         .write_gate()
         .flow_control()
@@ -121,12 +120,10 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         server.serve_on(listener).await.expect("serve gRPC");
     });
     let mut client = connect_client(port).await;
-
     client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
         .expect("replica_a registers");
-
     runtime
         .execute_query("CREATE TABLE issue_826_flow (id INTEGER, name TEXT)")
         .expect("create table");
@@ -136,7 +133,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         1024
     );
     assert!(!runtime.write_gate().is_flow_throttled());
-
     for id in 1..=8 {
         runtime
             .execute_query(&format!(
@@ -144,7 +140,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
             ))
             .expect("insert row");
     }
-
     runtime.write_gate().flow_control().configure_soft_target(2);
     let (status, metrics) = get(runtime.clone(), "/metrics");
     assert_eq!(
@@ -164,13 +159,11 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         ) > 2,
         "observed in-quorum lag should exceed soft target:\n{metrics}"
     );
-
     let throttled = runtime.execute_query("INSERT INTO issue_826_flow (id, name) VALUES (99, 'x')");
     assert!(
         throttled.is_err(),
         "write must be throttled while in-quorum replica lags: {throttled:?}"
     );
-
     let pull = client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
@@ -187,7 +180,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         ))
         .await
         .expect("replica_a acks current LSN");
-
     assert!(
         !runtime.write_gate().is_flow_throttled(),
         "throttle must release once the in-quorum replica catches up"
@@ -198,7 +190,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         0,
         "throttle metric should clear after recovery:\n{metrics}"
     );
-
     runtime
         .execute_query("INSERT INTO issue_826_flow (id, name) VALUES (100, 'ok')")
         .expect("write admitted after recovery");

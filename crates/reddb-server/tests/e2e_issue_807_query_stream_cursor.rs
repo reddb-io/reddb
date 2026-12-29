@@ -206,7 +206,6 @@ const PRINCIPAL_MALLORY: (&str, &str) = ("Authorization", "Bearer mallory-token"
 fn stream_prelude_carries_an_opaque_cursor_after_the_descriptor() {
     let h = start_server();
     seed_users(h.addr);
-
     let raw = post_stream(
         h.addr,
         &format!(
@@ -217,7 +216,6 @@ fn stream_prelude_carries_an_opaque_cursor_after_the_descriptor() {
     );
     let (head, lines) = stream_lines(&raw);
     assert!(head.starts_with("HTTP/1.1 200"), "head=\n{head}");
-
     assert!(
         lines[0].starts_with("{\"descriptor\":"),
         "descriptor must remain the first frame: {}",
@@ -239,7 +237,6 @@ fn stream_prelude_carries_an_opaque_cursor_after_the_descriptor() {
     let token = cursor_token(&lines);
     assert_eq!(token.len(), 48, "opaque 192-bit hex token: {token}");
     assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "hex: {token}");
-
     let rows = lines.iter().filter(|l| l.starts_with("{\"row\":")).count();
     assert_eq!(
         rows, 2,
@@ -256,7 +253,6 @@ fn stream_prelude_carries_an_opaque_cursor_after_the_descriptor() {
 fn resume_against_unexpired_cursor_restreams_the_pinned_view() {
     let h = start_server();
     seed_users(h.addr);
-
     let raw = post_stream(
         h.addr,
         &format!(
@@ -267,7 +263,6 @@ fn resume_against_unexpired_cursor_restreams_the_pinned_view() {
     );
     let (_head, lines) = stream_lines(&raw);
     let token = cursor_token(&lines);
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -304,7 +299,6 @@ fn resume_against_unexpired_cursor_restreams_the_pinned_view() {
 fn resume_from_a_different_tenant_is_masked_as_not_found() {
     let h = start_server();
     seed_users(h.addr);
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"query\": {}}}", json_string("SELECT id FROM users")),
@@ -312,7 +306,6 @@ fn resume_from_a_different_tenant_is_masked_as_not_found() {
     );
     let (_head, lines) = stream_lines(&raw);
     let token = cursor_token(&lines);
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -338,7 +331,6 @@ fn resume_from_a_different_tenant_is_masked_as_not_found() {
         !body.contains(&token) && !body.to_ascii_lowercase().contains("forbidden"),
         "refusal must not confirm the cursor's existence, body={body}"
     );
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -355,7 +347,6 @@ fn resume_from_a_different_tenant_is_masked_as_not_found() {
 fn resume_from_a_different_principal_is_masked_as_not_found() {
     let h = start_server();
     seed_users(h.addr);
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"query\": {}}}", json_string("SELECT id FROM users")),
@@ -363,7 +354,6 @@ fn resume_from_a_different_principal_is_masked_as_not_found() {
     );
     let (_head, lines) = stream_lines(&raw);
     let token = cursor_token(&lines);
-
     let raw = post_stream(
         h.addr,
         &format!("{{\"cursor\": {}}}", json_string(&token)),
@@ -385,7 +375,6 @@ fn resume_from_a_different_principal_is_masked_as_not_found() {
 fn resume_after_ttl_is_refused_with_cursor_expired() {
     let h = start_server();
     seed_users(h.addr);
-
     let (s, b) = put_config(h.addr, "stream.snapshot.ttl_ms", "1");
     assert_eq!(s, 200, "set ttl config: {b}");
 
@@ -396,7 +385,6 @@ fn resume_after_ttl_is_refused_with_cursor_expired() {
     );
     let (_head, lines) = stream_lines(&raw);
     let token = cursor_token(&lines);
-
     thread::sleep(Duration::from_millis(20));
 
     let raw = post_stream(

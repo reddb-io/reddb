@@ -393,7 +393,6 @@ fn w2_cold_l2_miss(c: &mut Criterion) {
     let tmp = tempfile::tempdir().unwrap();
     const KEY_COUNT: usize = 512;
     const PAYLOAD_SIZE: usize = 16 * 1024;
-
     let full_cache = make_cache_with_l2(L1, &tmp.path().join("cache.rdb"));
     let p = payload(PAYLOAD_SIZE);
     for i in 0..KEY_COUNT {
@@ -402,7 +401,6 @@ fn w2_cold_l2_miss(c: &mut Criterion) {
             .ok();
     }
     drop(full_cache);
-
     let cold_cache = make_cache_with_l2(1024, &tmp.path().join("cache.rdb"));
 
     let mut g = c.benchmark_group("w2-cold-l2-miss");
@@ -480,7 +478,6 @@ fn w3_cold_absent(c: &mut Criterion) {
     }
 
     g.finish();
-
     let s = cache.stats();
     let total_misses = s.misses();
     let synopsis_skips = s.l2_negative_skips();
@@ -629,7 +626,6 @@ fn w6_dependency_invalidation(c: &mut Criterion) {
     let p = payload(PAYLOAD_SIZE);
 
     let mut rc = ResultCache::new(L1);
-
     let last_invalidated = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let last_inv_ref = last_invalidated.clone();
 
@@ -711,7 +707,6 @@ fn w7_restart_warm_cache(c: &mut Criterion) {
     let tmp = tempfile::tempdir().unwrap();
     const KEY_COUNT: usize = 128;
     const PAYLOAD_SIZE: usize = 8 * 1024;
-
     {
         let cache = make_cache_with_l2(L1, &tmp.path().join("cache.rdb"));
         let p = payload(PAYLOAD_SIZE);
@@ -847,7 +842,6 @@ fn w8_mixed_blob_admission(c: &mut Criterion) {
     }
 
     g.finish();
-
     eprintln!("\n[w8 hit-rate stats]");
     for (label, ws_bytes) in workloads {
         let small_count = (ws_bytes * 70 / 100) / 1024;

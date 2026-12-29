@@ -170,13 +170,11 @@ fn http_query_tags_match_sql_shape() {
         .expect("result.records array");
     assert_eq!(records.len(), 1, "expected one row, got {records:?}");
     let row = &records[0];
-
     let tags_value = row
         .get("values")
         .and_then(|v| v.get("tags"))
         .or_else(|| row.get("tags"))
         .unwrap_or_else(|| panic!("tags column missing from HTTP row: {row}"));
-
     let parsed: JsonValue = reddb::json::from_str(&tags_value.to_string())
         .unwrap_or_else(|err| panic!("HTTP tags must be valid JSON: {err}"));
     assert_representative_payload(&parsed);

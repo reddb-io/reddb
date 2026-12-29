@@ -156,7 +156,6 @@ impl RedDBRuntime {
                 )
             })
             .collect::<RedDBResult<Vec<_>>>()?;
-
         let transactional = function.definition.effect != FunctionEffect::Pure;
         let owns_transaction = transactional
             && !self

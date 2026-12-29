@@ -24,7 +24,6 @@ impl<'a> Parser<'a> {
         let mut retry_delay_ms: Option<u64> = None;
         let mut dedup_window_ms: Option<u64> = None;
         let mut lease_durability = QueueLeaseDurability::Durable;
-
         loop {
             if let Some(parsed_mode) = self.consume_queue_mode()? {
                 mode = parsed_mode;

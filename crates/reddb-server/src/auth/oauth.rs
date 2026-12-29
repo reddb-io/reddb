@@ -202,7 +202,6 @@ impl OAuthValidator {
         if !self.config.enabled {
             return Err(OAuthError::Disabled);
         }
-
         let jwk = {
             let jwks = self.jwks.read();
             let kid = token.header.kid.as_deref();
@@ -218,7 +217,6 @@ impl OAuthValidator {
         };
         (self.verifier)(&jwk, &token.signing_input, &token.signature)
             .map_err(OAuthError::BadSignature)?;
-
         match &token.claims.iss {
             Some(iss) if iss == &self.config.issuer => {}
             Some(iss) => {
@@ -247,7 +245,6 @@ impl OAuthValidator {
                 return Err(OAuthError::NotYetValid { nbf });
             }
         }
-
         let username = match &self.config.identity_mode {
             OAuthIdentityMode::SubClaim => {
                 token
@@ -266,7 +263,6 @@ impl OAuthValidator {
                     OAuthError::MissingIdentityClaim(OAuthIdentityMode::ClaimField(name.clone()))
                 })?,
         };
-
         let role = if self.config.map_to_existing_users {
             match lookup_user(&username) {
                 Some(user) => user.role,
@@ -275,7 +271,6 @@ impl OAuthValidator {
         } else {
             self.derive_role_from_claims(&token.claims)?
         };
-
         let tenant = self
             .config
             .tenant_claim

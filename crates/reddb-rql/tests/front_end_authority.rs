@@ -153,7 +153,6 @@ fn rql_crate_owns_the_query_front_end() {
 fn server_must_not_redeclare_the_query_front_end() {
     let root = repo_root();
     let server_src = root.join("crates/reddb-server/src");
-
     const TYPE_NAMES: &[&str] = &[
         "Lexer",
         "LexerError",

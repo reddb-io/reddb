@@ -34,7 +34,6 @@ pub enum TraversalSource {
 pub enum GremlinStep {
     V(Option<String>),
     E(Option<String>),
-
     Out(Option<String>),
     In(Option<String>),
     Both(Option<String>),
@@ -45,7 +44,6 @@ pub enum GremlinStep {
     InV,
     BothV,
     OtherV,
-
     Has(String, Option<GremlinValue>),
     HasNot(String),
     HasLabel(String),
@@ -56,7 +54,6 @@ pub enum GremlinStep {
     Limit(u64),
     Skip(u64),
     Range(u64, u64),
-
     Values(Vec<String>),
     ValueMap(Vec<String>),
     Id,
@@ -72,7 +69,6 @@ pub enum GremlinStep {
     Path,
     SimplePath,
     CyclicPath,
-
     Repeat(Box<GremlinTraversal>),
     Times(u32),
     Until(Box<GremlinTraversal>),
@@ -84,14 +80,12 @@ pub enum GremlinStep {
         Option<Box<GremlinTraversal>>,
     ),
     Coalesce(Vec<GremlinTraversal>),
-
     As(String),
     By(ByModifier),
     Aggregate(String),
     Store(String),
     Group,
     GroupCount,
-
     ToList,
     ToSet,
     Next,
@@ -156,7 +150,6 @@ impl<'a> GremlinParser<'a> {
 
     fn parse_traversal(&mut self) -> Result<GremlinTraversal, GremlinError> {
         self.skip_whitespace();
-
         let source = if self.consume_if("g.") {
             TraversalSource::Graph
         } else if self.consume_if("__.") {
@@ -168,14 +161,12 @@ impl<'a> GremlinParser<'a> {
         };
 
         let mut steps = Vec::new();
-
         loop {
             self.skip_whitespace();
 
             if self.is_at_end() || self.peek() == Some(')') || self.peek() == Some(',') {
                 break;
             }
-
             self.consume_if(".");
 
             self.skip_whitespace();
@@ -207,7 +198,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::E(id))
             }
-
             "out" => {
                 self.expect('(')?;
                 let label = self.parse_optional_string_arg()?;
@@ -264,7 +254,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::OtherV)
             }
-
             "has" => {
                 self.expect('(')?;
                 let key = self.parse_string()?;
@@ -322,7 +311,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::Range(from, to))
             }
-
             "values" => {
                 self.expect('(')?;
                 let keys = self.parse_string_list()?;
@@ -403,7 +391,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::CyclicPath)
             }
-
             "repeat" => {
                 self.expect('(')?;
                 let inner = self.parse_inner_traversal()?;
@@ -427,7 +414,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::Emit)
             }
-
             "as" => {
                 self.expect('(')?;
                 let label = self.parse_string()?;
@@ -456,7 +442,6 @@ impl<'a> GremlinParser<'a> {
                 self.expect(')')?;
                 Ok(GremlinStep::GroupCount)
             }
-
             "toList" => {
                 self.expect('(')?;
                 self.expect(')')?;
@@ -484,20 +469,16 @@ impl<'a> GremlinParser<'a> {
 
     fn parse_inner_traversal(&mut self) -> Result<GremlinTraversal, GremlinError> {
         self.skip_whitespace();
-
         if self.input[self.pos..].starts_with("__") || self.input[self.pos..].starts_with("g.") {
             return self.parse_traversal();
         }
-
         let mut steps = Vec::new();
-
         loop {
             self.skip_whitespace();
 
             if self.is_at_end() || self.peek() == Some(')') {
                 break;
             }
-
             self.consume_if(".");
 
             self.skip_whitespace();
@@ -669,18 +650,15 @@ impl<'a> GremlinParser<'a> {
 
     fn parse_value(&mut self) -> Result<GremlinValue, GremlinError> {
         self.skip_whitespace();
-
         if self.peek() == Some('\'') || self.peek() == Some('"') {
             return Ok(GremlinValue::String(self.parse_string()?));
         }
-
         if self.consume_if("true") {
             return Ok(GremlinValue::Boolean(true));
         }
         if self.consume_if("false") {
             return Ok(GremlinValue::Boolean(false));
         }
-
         let start = self.pos;
         if self.peek() == Some('-') {
             self.pos += 1;
@@ -785,7 +763,6 @@ impl GremlinTraversal {
                         GremlinStep::Both(_) => EdgeDirection::Both,
                         _ => EdgeDirection::Outgoing,
                     };
-
                     let edge_label = label.as_ref().map(|l| {
                         let lower = l.to_lowercase();
                         match lower.as_str() {
@@ -846,13 +823,11 @@ impl GremlinTraversal {
                 _ => {}
             }
         }
-
         if projections.is_empty() {
             projections.push(Projection::from_field(FieldRef::NodeId {
                 alias: current_alias.clone(),
             }));
         }
-
         let combined_filter = if filters.is_empty() {
             None
         } else {

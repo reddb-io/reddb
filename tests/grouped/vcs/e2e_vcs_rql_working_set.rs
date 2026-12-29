@@ -135,7 +135,6 @@ fn rql_merge_fast_forward_then_checkpoint_round_trip() {
 
     rt.execute_query("CHECKOUT main").expect("checkout main");
     rt.execute_query("MERGE 'feature'").expect("merge via rql");
-
     assert_eq!(head_field(&rt, "head_ref"), "refs/heads/main");
     assert_eq!(head_field(&rt, "head_commit"), feat);
 
@@ -192,7 +191,6 @@ fn rql_resolve_conflict_reaches_port() {
     let rt = rt();
     set_current_connection_id(7);
     commit(&rt, 7, "root");
-
     let theirs = rt
         .execute_query("RESOLVE CONFLICT 'missing/1' USING THEIRS")
         .expect_err("no such conflict");

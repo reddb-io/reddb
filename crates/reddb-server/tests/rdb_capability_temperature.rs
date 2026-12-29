@@ -51,7 +51,6 @@ fn temperature_schema_fences_format_before_values_and_survives_restart() {
 
         runtime.checkpoint().expect("checkpoint temperature schema");
     }
-
     assert_temperature_capability_in_both_superblocks(&path);
 
     {
@@ -65,7 +64,6 @@ fn temperature_schema_fences_format_before_values_and_survives_restart() {
         );
         runtime.checkpoint().expect("checkpoint temperature rows");
     }
-
     assert_temperature_capability_in_both_superblocks(&path);
 
     let runtime = RedDBRuntime::with_options(native_options(&path)).expect("reopen database");

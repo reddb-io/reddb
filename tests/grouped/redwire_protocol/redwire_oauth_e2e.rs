@@ -85,13 +85,11 @@ fn happy_claims(issuer: &str) -> Claims {
 async fn run_handshake(addr: std::net::SocketAddr, jwt: &str) -> Frame {
     let mut sock = TcpStream::connect(addr).await.expect("connect");
     sock.write_all(&[REDWIRE_MAGIC, 0x01]).await.expect("magic");
-
     let hello_body = br#"{"versions":[1],"auth_methods":["oauth-jwt"],"features":0,"client_name":"oauth-smoke"}"#.to_vec();
     let hello = Frame::new(MessageKind::Hello, 1, hello_body);
     sock.write_all(&encode_frame(&hello))
         .await
         .expect("write hello");
-
     let ack = read_frame(&mut sock).await;
     assert_eq!(
         ack.kind,
@@ -104,14 +102,12 @@ async fn run_handshake(addr: std::net::SocketAddr, jwt: &str) -> Frame {
         Some("oauth-jwt"),
         "server should pick oauth-jwt; got {ack_obj}"
     );
-
     let body = serde_json::json!({ "jwt": jwt });
     let body_bytes = serde_json::to_vec(&body).expect("encode auth body");
     let resp = Frame::new(MessageKind::AuthResponse, 2, body_bytes);
     sock.write_all(&encode_frame(&resp))
         .await
         .expect("write auth response");
-
     read_frame(&mut sock).await
 }
 
@@ -233,7 +229,6 @@ async fn oauth_jwt_handshake_rejects_unknown_kid() {
     let server = start_server().await;
     let claims = happy_claims(&server.issuer);
     let jwt = jwt_mint::mint_rs256(&claims);
-
     let parts: Vec<&str> = jwt.split('.').collect();
     let mut new_header = serde_json::Map::new();
     new_header.insert("alg".into(), serde_json::Value::String("RS256".into()));

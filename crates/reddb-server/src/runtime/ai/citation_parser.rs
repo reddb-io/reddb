@@ -123,7 +123,6 @@ fn read_marker(bytes: &[u8], start: usize) -> MarkerScan {
     if body_start >= bytes.len() {
         return MarkerScan::NotAMarker;
     }
-
     let mut j = body_start;
     while j < bytes.len() && bytes[j] != b']' {
         if !bytes[j].is_ascii_digit() {
@@ -170,7 +169,6 @@ fn read_marker(bytes: &[u8], start: usize) -> MarkerScan {
             ),
         };
     }
-
     let digits = &bytes[body_start..j];
     let mut acc: u64 = 0;
     for &d in digits {

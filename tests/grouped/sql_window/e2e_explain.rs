@@ -78,14 +78,12 @@ fn explain_select_returns_plan_tree_rows() {
     assert_eq!(result.statement, "explain");
     assert_eq!(result.statement_type, "select");
     assert_eq!(result.affected_rows, 0);
-
     assert_eq!(result.result.columns, EXPLAIN_PLAN_COLUMNS);
 
     assert!(
         !result.result.records.is_empty(),
         "plan must have at least a root node"
     );
-
     let root = &result.result.records[0];
     match root.get("depth") {
         Some(Value::Integer(0)) => {}

@@ -94,27 +94,20 @@ async fn bulk_stream_rows_success_emits_no_response_frame() {
     runtime
         .execute_query("CREATE TABLE target (id INT, name TEXT)")
         .expect("create table");
-
     let (server_io, mut client) = tokio::io::duplex(64 * 1024);
 
     let server_task = tokio::spawn(async move {
         let _ = handle_session(server_io, runtime, None, None).await;
     });
-
     client.write_all(&[1u8]).await.expect("write minor");
-
     let hello = encode_frame(&hello_frame(1, Some("test")));
     client.write_all(&hello).await.expect("write hello");
-
     let ack = read_one_frame(&mut client).await;
     assert_eq!(ack.kind, MessageKind::HelloAck);
-
     let authresp = encode_frame(&anonymous_auth_response_frame(2));
     client.write_all(&authresp).await.expect("write authresp");
-
     let auth_ok = read_one_frame(&mut client).await;
     assert_eq!(auth_ok.kind, MessageKind::AuthOk);
-
     let start = encode_frame(&request_frame(
         3,
         MessageKind::BulkStreamStart,
@@ -124,14 +117,12 @@ async fn bulk_stream_rows_success_emits_no_response_frame() {
     let start_ack = read_one_frame(&mut client).await;
     assert_eq!(start_ack.kind, MessageKind::BulkStreamAck);
     assert_eq!(start_ack.correlation_id, 3);
-
     let rows = encode_frame(&request_frame(
         4,
         MessageKind::BulkStreamRows,
         stream_rows_payload(&[(1, "a"), (2, "b")]),
     ));
     client.write_all(&rows).await.expect("write rows");
-
     let commit = encode_frame(&request_frame(5, MessageKind::BulkStreamCommit, vec![]));
     client.write_all(&commit).await.expect("write commit");
 
@@ -146,7 +137,6 @@ async fn bulk_stream_rows_success_emits_no_response_frame() {
         next.correlation_id, 5,
         "commit response must carry the commit's correlation id"
     );
-
     let bye = encode_frame(&request_frame(6, MessageKind::Bye, vec![]));
     client.write_all(&bye).await.expect("write bye");
     let _ = read_one_frame(&mut client).await;
@@ -174,7 +164,6 @@ async fn bulk_stream_rows_error_still_emits_error_frame() {
         .await
         .unwrap();
     let _auth_ok = read_one_frame(&mut client).await;
-
     let rows = encode_frame(&request_frame(
         7,
         MessageKind::BulkStreamRows,

@@ -169,7 +169,6 @@ pub async fn run_output_stream(
             return;
         }
     };
-
     let ack = match reddb_wire::redwire::stream::build_open_ack_frame(
         correlation_id,
         stream_id,
@@ -183,7 +182,6 @@ pub async fn run_output_stream(
     if send.send_frame(ack).await.is_err() {
         return;
     }
-
     let task_runtime = Arc::clone(&runtime);
     let result = match super::session::redwire_spawn_blocking(runtime.as_ref(), move || {
         super::session::execute_with_redwire_context(&operation_context, role, || {
@@ -206,7 +204,6 @@ pub async fn run_output_stream(
             return;
         }
     };
-
     let mut seq: u64 = 0;
     let mut row_count: u64 = 0;
     let mut cancelled = false;
@@ -273,7 +270,6 @@ pub async fn run_output_stream(
             let _ = send.send_frame(frame).await;
         }
     }
-
     if let Ok(frame) = reddb_wire::redwire::stream::build_stream_end_frame(
         correlation_id,
         stream_id,

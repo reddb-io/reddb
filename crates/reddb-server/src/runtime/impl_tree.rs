@@ -197,7 +197,6 @@ impl RedDBRuntime {
                 query.collection, query.name
             )));
         };
-
         if self.current_xid().is_none() {
             self.remove_tree_definition(&definition)?;
         }
@@ -392,7 +391,6 @@ impl RedDBRuntime {
                     ));
                 }
                 self.require_tree_parent(&definition, &state, &validation, new_parent_id)?;
-
                 let old_parent = state
                     .parent_by_child
                     .get(&node_id)
@@ -973,7 +971,6 @@ impl RedDBRuntime {
         let mut candidate_links = Vec::new();
         let mut member_node_ids = BTreeSet::new();
         let root_id = EntityId::new(definition.root_id);
-
         self.for_each_tree_row(&manager, |entity, metadata| {
             let metadata = metadata.unwrap_or_default();
             match &entity.kind {
@@ -2765,7 +2762,6 @@ mod tests {
             assert_eq!(nodes, if repair.contains("MOVE") { 5 } else { 3 });
             run(&format!("DROP TREE org IN {graph}"));
         }
-
         let sql = grown(
             &runtime,
             "rootless",

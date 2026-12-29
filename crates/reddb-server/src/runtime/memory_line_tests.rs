@@ -81,7 +81,6 @@ fn a_primary_at_its_limit_refuses_growth_and_still_reads_and_deletes() {
     assert_eq!(count(&runtime, "t"), 2);
     let seen = runtime.memory_line().expect("measured");
     assert!(seen.refuses && seen.refused_total >= GROWTH.len() as u64);
-
     use_memory(&runtime, RESUME_PERCENT);
     refused(&runtime, GROWTH[0]);
     use_memory(&runtime, RESUME_PERCENT - 1);
@@ -156,7 +155,6 @@ fn a_statement_must_fit_into_the_rest() {
     assert!(error.to_string().contains("smaller statements"), "{error}");
     check(40 * MIB).expect("80 MiB fit");
     assert!(!runtime.memory_line().expect("measured").refuses);
-
     let counted = runtime.memory_accounting().admission_committed_bytes();
     let accepted = runtime
         .inner

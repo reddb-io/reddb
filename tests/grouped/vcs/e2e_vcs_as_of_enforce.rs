@@ -164,7 +164,6 @@ fn as_of_branch_after_checkout_divergent_history() {
         })
         .unwrap();
     let main_head = commit(&rt, 1, "main-1");
-
     let side_xid = vcs(&rt)
         .resolve_as_of(AsOfSpec::Branch("side".to_string()))
         .unwrap();

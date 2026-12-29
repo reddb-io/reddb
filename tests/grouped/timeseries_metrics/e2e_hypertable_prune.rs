@@ -157,14 +157,12 @@ fn prune_chunks_returns_overlapping_window() {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
     })
     .expect("create ok");
-
     let db = rt.db();
     let reg = db.hypertables();
     reg.route("metrics", 0).expect("route 0");
     reg.route("metrics", HOUR_NS).expect("route 1");
     reg.route("metrics", 2 * HOUR_NS).expect("route 2");
     assert_eq!(reg.show_chunks("metrics").len(), 3);
-
     let r = q
         .execute(ExecuteQueryInput {
             query: format!(
@@ -282,7 +280,6 @@ fn insert_routes_rows_into_chunks_automatically() {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
     })
     .expect("create ok");
-
     q.execute(ExecuteQueryInput {
         query: "INSERT INTO metrics (ts, load) VALUES (0, 1.0)".into(),
     })
@@ -298,7 +295,6 @@ fn insert_routes_rows_into_chunks_automatically() {
         ),
     })
     .expect("ins3");
-
     let db = rt.db();
     let chunks = db.hypertables().show_chunks("metrics");
     assert_eq!(
@@ -329,7 +325,6 @@ fn select_temporal_predicate_matches_unpruned_full_scan() {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
     })
     .expect("create ok");
-
     for hour in 0..6u64 {
         q.execute(ExecuteQueryInput {
             query: format!(
@@ -340,7 +335,6 @@ fn select_temporal_predicate_matches_unpruned_full_scan() {
         })
         .expect("insert");
     }
-
     let lo = 2 * HOUR_NS;
     let hi = 4 * HOUR_NS;
     let pruned = q
@@ -348,7 +342,6 @@ fn select_temporal_predicate_matches_unpruned_full_scan() {
             query: format!("SELECT ts FROM metrics WHERE ts >= {lo} AND ts < {hi}"),
         })
         .expect("pruned select");
-
     let full = q
         .execute(ExecuteQueryInput {
             query: "SELECT ts FROM metrics".into(),
@@ -407,7 +400,6 @@ fn geo_within_time_range_matches_unindexed_timeseries_scan() {
             query: query.clone(),
         })
         .expect("unindexed scan query");
-
     q.execute(ExecuteQueryInput {
         query: "CREATE INDEX idx_vehicle_location ON vehicle_positions (location) USING H3 (9)"
             .into(),

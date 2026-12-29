@@ -535,7 +535,6 @@ impl SupervisorNode {
         );
         let watermark_store = FileWatermarkStore::new(&watermark_path);
         let control_log = FileControlPlaneLog::new(&cp_log_path);
-
         if let Ok(vote) = last_vote_store.load() {
             if vote.term > runtime.current_replication_term() {
                 let _ = runtime.adopt_replication_term(vote.term);
@@ -1303,7 +1302,6 @@ impl SupervisorNode {
         }
         let watermark = self.current_watermark();
         let required_lsn = watermark.max(self.local_applied_lsn());
-
         if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
             if self.config.mode != SupervisorMode::ShardedCluster
                 && matches!(runtime.replication_role(), ReplicationRole::Primary)
@@ -1322,7 +1320,6 @@ impl SupervisorNode {
                 };
             }
         }
-
         if req.dry_run {
             let leader_alive = match &self.profile {
                 SupervisorProfileInner::Data { runtime, .. } => {
@@ -1522,10 +1519,8 @@ impl SupervisorNode {
                 ..Default::default()
             };
         }
-
         let _ = self.adopt_term(req.term);
         let new_watermark = self.advance_watermark(req.commit_watermark);
-
         let (cp_last_index, cp_ok) = if req.control_plane_entries.is_empty()
             && req.control_plane_commit_index <= local_commit_index
         {
@@ -1592,14 +1587,12 @@ impl SupervisorNode {
             }
         };
         drop(ballot);
-
         let peer_range_watermarks = if let Some(coord) = self.cluster_coordinator() {
             coord.sync_from_supervisor_log();
             coord.local_range_watermarks_proto()
         } else {
             Vec::new()
         };
-
         let _ballot = managed.then(|| self.managed_ballot.lock());
         if managed && self.current_term() != req.term {
             return SupervisorHeartbeatReply {
@@ -1642,7 +1635,6 @@ impl SupervisorNode {
                 }
             }
         }
-
         if self.config.mode == SupervisorMode::PrimaryReplica {
             if let SupervisorProfileInner::Data { runtime, .. } = &self.profile {
                 if !req.leader_addr.is_empty() && req.leader_id != self.config.node_id {
@@ -1801,7 +1793,6 @@ impl SupervisorNode {
                 };
             }
         };
-
         let needed = quorum_threshold(&self.voting_members());
         let mut acks = 0usize;
         for attempt in 0..3 {
@@ -1889,7 +1880,6 @@ impl SupervisorNode {
                 .map(|p| p.addr.clone())
                 .unwrap_or_default()
         };
-
         if req.target_node_id == self.config.node_id
             && matches!(runtime.replication_role(), ReplicationRole::Replica { .. })
         {
@@ -1915,7 +1905,6 @@ impl SupervisorNode {
                 }
             }
         }
-
         if !matches!(runtime.replication_role(), ReplicationRole::Primary) {
             return SupervisorSwitchoverReply {
                 ok: false,
@@ -1934,7 +1923,6 @@ impl SupervisorNode {
                 error: format!("unknown switchover target `{}`", req.target_node_id),
             };
         }
-
         runtime.fence_supervisor_lease_loss();
         let target_lsn = runtime
             .primary_replication()
@@ -1955,7 +1943,6 @@ impl SupervisorNode {
                 }
             }
         }
-
         let current_term = self.current_term();
         if let Err(err) = runtime.demote_to_replica_in_process(target_addr.clone(), current_term) {
             return SupervisorSwitchoverReply {
@@ -1971,7 +1958,6 @@ impl SupervisorNode {
             tracker.leader_id = None;
             tracker.lease_deadline = None;
         }
-
         let rpc_res = self
             .send_switchover_rpc(
                 &target_addr,
@@ -2356,7 +2342,6 @@ impl SupervisorNode {
                     ReplicationRole::Standalone => {}
                 }
             }
-
             let delay = supervisor_loop_sleep_delay(
                 self.inventory_id.is_some(),
                 self.config.mode,
@@ -4013,12 +3998,10 @@ mod tests {
             tracker.is_control_leader = true;
             tracker.cluster_lease_deadline = None;
         }
-
         for _ in 0..3 {
             assert_eq!(leader.broadcast_heartbeat_once().await, 2);
             assert!(!owner.has_valid_cluster_lease());
         }
-
         let lease = Instant::now() + Duration::from_secs(60);
         leader.tracker.lock().cluster_lease_deadline = Some(lease);
         assert_eq!(leader.broadcast_heartbeat_once().await, 2);
@@ -4116,7 +4099,6 @@ mod tests {
         .with_mode(SupervisorMode::ShardedCluster);
         let node = SupervisorNode::new_data_with_inventory(runtime, cfg, Some("abc".into()));
         let timeout = Duration::from_secs(3);
-
         let channel = Endpoint::from_shared(addr.clone()).unwrap().connect_lazy();
         node.peer_channels.lock().insert(addr.clone(), channel);
         let reset = async {
@@ -4131,7 +4113,6 @@ mod tests {
         let ((), result) = tokio::join!(reset, forward);
         assert!(matches!(result, Err(ForwardQueryError::Connect(_))));
         assert!(!node.peer_channels.lock().contains_key(&addr));
-
         let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&node));
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
@@ -4582,7 +4563,6 @@ mod tests {
         assert!(!may_write_after(Some(answered + 60_000)).0);
         assert!(!may_write_after(Some(1)).0, "from before a restart");
         assert!(may_write_after(Some(answered)).0);
-
         node.tracker.lock().cluster_lease_deadline = None;
         assert!(may_write_after(None).0);
     }
@@ -4684,7 +4664,6 @@ mod tests {
         sup.persist_self_vote_and_term(4)
             .expect("self-vote in term 4 persists");
         assert_eq!(sup.current_term(), 4);
-
         let reply = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-b".into(),
             term: 4,
@@ -4714,7 +4693,6 @@ mod tests {
             FailoverProfile::AGGRESSIVE,
         );
         let sup = SupervisorNode::new_data(runtime.clone(), cfg);
-
         runtime.renew_supervisor_lease(Instant::now() + Duration::from_secs(5));
         let refused = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-b".into(),
@@ -4725,7 +4703,6 @@ mod tests {
         });
         assert!(!refused.granted);
         assert_eq!(refused.refusal_reason, "leader_alive");
-
         runtime.fence_supervisor_lease_loss();
         let granted = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-b".into(),
@@ -4789,7 +4766,6 @@ mod tests {
         let witness = SupervisorNode::new_witness(dir.path(), cfg.clone()).expect("witness");
         assert!(!witness.boots_data_plane());
         assert_eq!(witness.profile(), RuntimeProfile::Witness);
-
         let hb = witness.handle_heartbeat(SupervisorHeartbeatRequest {
             leader_id: "primary-1".into(),
             leader_addr: "http://127.0.0.1:5001".into(),
@@ -4803,11 +4779,9 @@ mod tests {
         });
         assert!(hb.accepted);
         assert_eq!(hb.peer_watermark, 42);
-
         drop(witness);
         let reopened = SupervisorNode::new_witness(dir.path(), cfg).expect("reopen witness");
         assert_eq!(reopened.current_watermark(), 42);
-
         let refused = reopened.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-lagging".into(),
             term: 2,
@@ -4818,7 +4792,6 @@ mod tests {
         assert!(!refused.granted);
         assert_eq!(refused.refusal_reason, "watermark_not_covered");
         assert_eq!(refused.voter_watermark, 42);
-
         let granted = reopened.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-caught-up".into(),
             term: 2,
@@ -4828,7 +4801,6 @@ mod tests {
         });
         assert!(granted.granted);
         assert_eq!(granted.voter_term, 2);
-
         let has_rdb = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
@@ -4903,7 +4875,6 @@ mod tests {
         );
         let sup = SupervisorNode::new_data(runtime.clone(), cfg);
         assert_eq!(runtime.current_replication_term(), 1);
-
         let reply = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-b".into(),
             term: 2,
@@ -4941,7 +4912,6 @@ mod tests {
             FailoverProfile::AGGRESSIVE,
         );
         let sup = SupervisorNode::new_data(runtime, cfg);
-
         let pre_vote = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-jittery".into(),
             term: 2,
@@ -4951,7 +4921,6 @@ mod tests {
         });
         assert!(!pre_vote.granted);
         assert_eq!(pre_vote.refusal_reason, "leader_alive");
-
         let lagging_real_vote = sup.handle_request_vote(SupervisorVoteRequest {
             candidate_id: "replica-lagging".into(),
             term: 2,
@@ -4988,14 +4957,12 @@ mod tests {
         let follower = open("follower");
         let term = leader.current_term();
         let kind = DurableControlPlaneKind::OwnershipTransition;
-
         for i in 1..=3u8 {
             let entry = leader.control_log().append(term, kind, vec![i]).unwrap();
             leader.control_log().commit_entry(&entry).unwrap();
         }
         let leader_reads_after_seed = leader.control_log().disk_read_count();
         let follower_reads_before = follower.control_log().disk_read_count();
-
         let mut full_cache = None;
         let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
         let plan1 = leader.prepare_peer_heartbeat(
@@ -5033,7 +5000,6 @@ mod tests {
 
         let follower_writes_after_sync = follower.control_log().disk_write_count();
         assert_eq!(follower_writes_after_sync, 1);
-
         for _ in 0..5 {
             let mut cache = None;
             let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
@@ -5071,7 +5037,6 @@ mod tests {
             follower_writes_after_sync,
             "steady-state heartbeats must perform 0 disk rewrites"
         );
-
         let e4 = leader.control_log().append(term, kind, vec![4]).unwrap();
         let e5 = leader.control_log().append(term, kind, vec![5]).unwrap();
         let mut cache = None;
@@ -5107,7 +5072,6 @@ mod tests {
             leader.control_log().entries().unwrap()
         );
         assert_eq!(follower.control_log().commit_index().unwrap(), 3);
-
         leader.control_log().commit_entry(&e4).unwrap();
         leader.control_log().commit_entry(&e5).unwrap();
         let mut cache = None;
@@ -5149,7 +5113,6 @@ mod tests {
         let leader = open("leader");
         let follower = open("follower");
         let kind = DurableControlPlaneKind::OwnershipTransition;
-
         let e1 = leader.control_log().append(1, kind, vec![1]).unwrap();
         leader.control_log().commit_entry(&e1).unwrap();
         follower
@@ -5173,7 +5136,6 @@ mod tests {
                 1,
             )
             .unwrap();
-
         leader.adopt_term(2).unwrap();
         let e2 = leader
             .control_log()
@@ -5203,7 +5165,6 @@ mod tests {
             Some(&reply),
             true,
         );
-
         let e3 = leader
             .control_log()
             .append(2, kind, b"new-3".to_vec())
@@ -5253,7 +5214,6 @@ mod tests {
             Some(&gap_reply),
             true,
         );
-
         let mut cache = None;
         let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
         let catchup = leader
@@ -5267,7 +5227,6 @@ mod tests {
             follower.control_log().load_state().unwrap(),
             leader.control_log().load_state().unwrap()
         );
-
         let legacy_reply = |accepted: bool| SupervisorHeartbeatReply {
             accepted,
             peer_term: 2,
@@ -5289,7 +5248,6 @@ mod tests {
                 Some(&legacy_reply(true)),
                 true,
             );
-
             let mut cache = None;
             let delta = leader.prepare_peer_heartbeat("legacy", 2, 0, 0, 5_000, 5, 5, &mut cache);
             assert!(delta.sent_is_delta);

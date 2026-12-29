@@ -46,16 +46,13 @@ pub enum SqliteType {
 impl SqliteReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, SqliteError> {
         let mut file = File::open(path)?;
-
         let mut header = [0u8; 100];
         if file.read(&mut header)? != 100 {
             return Err(SqliteError::InvalidFormat);
         }
-
         if &header[0..16] != b"SQLite format 3\0" {
             return Err(SqliteError::InvalidFormat);
         }
-
         let page_size_be = u16::from_be_bytes([header[16], header[17]]);
         let page_size = if page_size_be == 1 {
             65536
@@ -99,7 +96,6 @@ impl SqliteReader {
     fn parse_record(data: &[u8]) -> Result<Vec<SqliteValue>, SqliteError> {
         let mut pos = 0;
         let _header_len = Self::read_varint(data, &mut pos);
-
         let header_start = 0;
         pos = 0;
         let header_len = Self::read_varint(data, &mut pos) as usize;
@@ -156,7 +152,6 @@ impl SqliteReader {
         while let Some(page_id) = queue.pop() {
             let raw_page = self.read_page(page_id)?;
             let page = &raw_page;
-
             let header_offset = if page_id == 1 { 100 } else { 0 };
 
             if page.len() < header_offset + 8 {
@@ -168,7 +163,6 @@ impl SqliteReader {
                 u16::from_be_bytes([page[header_offset + 3], page[header_offset + 4]]) as usize;
 
             let cell_arr_start = header_offset + 8;
-
             match page_type {
                 0x0D => {
                     for i in 0..cell_count {
@@ -178,11 +172,9 @@ impl SqliteReader {
                         if cell_ptr >= page.len() {
                             continue;
                         }
-
                         let mut pos = cell_ptr;
                         let _payload_len = Self::read_varint(page, &mut pos);
                         let _row_id = Self::read_varint(page, &mut pos);
-
                         if pos < page.len() {
                             if let Ok(record) = Self::parse_record(&page[pos..]) {
                                 records.push(record);

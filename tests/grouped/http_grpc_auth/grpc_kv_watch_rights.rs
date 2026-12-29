@@ -98,7 +98,6 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
     ] {
         assert_eq!(next(watch).await.expect("a change"), "open");
     }
-
     auth.detach_policy(user("loses_right"), "may_read")
         .expect("detach");
     auth.delete_user("gets_deleted").expect("delete");
@@ -110,7 +109,6 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
     let error = next(&mut gets_deleted).await.expect_err("no change");
     assert_eq!(error.code(), Code::Unauthenticated, "{error}");
     assert_eq!(next(&mut stays).await.expect("a change"), "open");
-
     run("CREATE POLICY only_open ON cache USING (key = 'open')");
     run("ALTER TABLE cache ENABLE ROW LEVEL SECURITY");
     run("KV PUT cache.secret = 'hidden'");

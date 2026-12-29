@@ -693,7 +693,6 @@ impl LeaseRegistry {
             }
         }
     }
-
     #[doc(hidden)]
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
@@ -756,7 +755,6 @@ impl CursorRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn register(
         &self,
@@ -836,12 +834,10 @@ impl CursorRegistry {
             expires_at_ms: entry.opened_at_ms.saturating_add(entry.ttl_ms),
         })
     }
-
     #[doc(hidden)]
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
-
     #[doc(hidden)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -1247,7 +1243,6 @@ mod tests {
             }
         );
         assert_eq!(err.code(), "principal_stream_quota_exhausted");
-
         let _b1 = reg.try_acquire("bob", 100, 2).unwrap();
         let _b2 = reg.try_acquire("bob", 100, 2).unwrap();
     }
@@ -1729,7 +1724,6 @@ mod tests {
         };
         let sink = SizeSink::new();
         let mut producer = ChunkProducer::new(&cfg, &clock);
-
         let mut first_flush_after: Option<u64> = None;
         let mut row = 0u64;
         while row < 1_000_000 {

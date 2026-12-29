@@ -3,21 +3,13 @@ use std::time::Duration;
 #[derive(Debug, Clone, Default)]
 pub struct ResourceLimits {
     pub max_db_size_bytes: Option<u64>,
-
     pub max_connections: Option<u64>,
-
     pub max_memory_bytes: Option<u64>,
-
     pub max_qps: Option<u64>,
-
     pub max_query_duration: Option<Duration>,
-
     pub max_concurrent_queries: Option<u64>,
-
     pub max_result_bytes: Option<u64>,
-
     pub max_batch_size: Option<u64>,
-
     pub disk_reserve_bytes: Option<u64>,
 }
 
@@ -40,7 +32,6 @@ impl ResourceLimits {
             max_batch_size: Self::read_u64("MAX_BATCH_SIZE"),
             disk_reserve_bytes: Self::read_u64("DISK_RESERVE_BYTES"),
         };
-
         if out.max_memory_bytes.is_none() {
             out.max_memory_bytes = read_cgroup_memory_max();
         }

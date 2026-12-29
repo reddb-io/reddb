@@ -140,22 +140,18 @@ impl LazyTsBlockSummary {
         self.consecutive_no_prune_queries = 0;
         self.auto_disabled = false;
     }
-
     #[inline]
     pub fn closed_block_count(&self) -> usize {
         self.closed_blocks.len()
     }
-
     #[inline]
     pub fn memory_bytes(&self) -> usize {
         self.closed_blocks.len() * std::mem::size_of::<ClosedBlockSummary>()
     }
-
     #[inline]
     pub fn is_auto_disabled(&self) -> bool {
         self.auto_disabled
     }
-
     #[inline]
     pub fn closed_blocks(&self) -> &[ClosedBlockSummary] {
         &self.closed_blocks
@@ -215,7 +211,6 @@ impl LazyTsBlockSummary {
         }
         (target_closed - reused, reused)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn top_k_latest_desc<V, FTs, FRow, FOverlay>(
         &mut self,
@@ -239,14 +234,12 @@ impl LazyTsBlockSummary {
         }
 
         let mut heap: BinaryHeap<MinHeapItem<V>> = BinaryHeap::with_capacity(k);
-
         for ov_idx in 0..overlay_count {
             stats.overlay_rows_inspected += 1;
             if let Some(entry) = eval_overlay(ov_idx) {
                 push_bounded(&mut heap, k, tie_order, entry);
             }
         }
-
         let closed_count = total_rows / TS_BLOCK_ROWS;
         let closed_rows = closed_count * TS_BLOCK_ROWS;
         for row_idx in (closed_rows..total_rows).rev() {
@@ -256,7 +249,6 @@ impl LazyTsBlockSummary {
                 push_bounded(&mut heap, k, tie_order, entry);
             }
         }
-
         let (built, reused) = self.sync_closed_blocks(generation, total_rows, &mut ts_at);
         stats.closed_blocks_total = closed_count;
         stats.closed_blocks_built = built;
@@ -461,7 +453,6 @@ mod tests {
         let rows = build_dataset(100_500, 0);
         let empty = std::collections::HashSet::new();
         let mut summary = LazyTsBlockSummary::new();
-
         for dev in 0..16u32 {
             let expected = oracle_top_k(&rows, &[], &empty, dev, 10, TieBreakOrder::Desc);
             let (got, stats) = run_summary_top_k(
@@ -503,7 +494,6 @@ mod tests {
         let mut rows = build_dataset(100_500, 1);
         let empty = std::collections::HashSet::new();
         let mut summary = LazyTsBlockSummary::new();
-
         for dev in 0..16u32 {
             let expected = oracle_top_k(&rows, &[], &empty, dev, 10, TieBreakOrder::Desc);
             let (got, stats) = run_summary_top_k(
@@ -524,7 +514,6 @@ mod tests {
                 stats.rows_inspected
             );
         }
-
         let before_blocks = summary.closed_block_count();
         for j in 0..269usize {
             let ts = if j % 10 == 0 {
@@ -587,7 +576,6 @@ mod tests {
             }
         }
         assert!(summary.is_auto_disabled());
-
         let ordered = build_dataset(10_000, 0);
         let expected = oracle_top_k(&ordered, &[], &empty, 5, 10, TieBreakOrder::Desc);
         let (got, stats) = run_summary_top_k(
@@ -625,7 +613,6 @@ mod tests {
             let (got, _) = run_summary_top_k(&mut summary, 1, &rows, &[], &empty, 0, 10, tie_order);
             assert_eq!(got, expected, "exact tie order {tie_order:?} mismatch");
         }
-
         let sparse_expected = oracle_top_k(&rows, &[], &empty, 99, 10, TieBreakOrder::Desc);
         assert!(sparse_expected.is_empty());
         let (sparse_got, _) = run_summary_top_k(
@@ -639,7 +626,6 @@ mod tests {
             TieBreakOrder::Desc,
         );
         assert!(sparse_got.is_empty());
-
         let mut base = build_dataset(2_000, 0);
         let mut shadowed = std::collections::HashSet::new();
         for r in base.iter().rev().filter(|r| r.device == 0).take(5) {
@@ -673,7 +659,6 @@ mod tests {
         );
         assert_eq!(got_ov, expected_ov);
         assert_eq!(stats_ov.overlay_rows_inspected, 2);
-
         base[1] = SampleRow {
             ts: 2_000_000_000,
             device: 0,

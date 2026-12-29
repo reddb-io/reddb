@@ -238,7 +238,6 @@ pub(crate) fn persist_table_stats(store: &UnifiedStore, stats: &AnalyzedTableSta
             .as_ref()
             .map(mcv_arrays)
             .unwrap_or_else(|| (Vec::new(), Vec::new()));
-
         const PER_ARRAY_BYTE_BUDGET: usize = 256;
         let hist_bounds = truncate_array_values_to_fit(hist_bounds, PER_ARRAY_BYTE_BUDGET);
         let mcv_values = truncate_array_values_to_fit(mcv_values, PER_ARRAY_BYTE_BUDGET);

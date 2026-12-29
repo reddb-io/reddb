@@ -18,7 +18,6 @@ pub fn crc32_verify(data: &[u8], expected: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const CRC32_TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
         let mut i = 0;
@@ -93,7 +92,6 @@ mod tests {
     fn test_crc32_incremental() {
         let data = b"hello world";
         let full = crc32(data);
-
         let part1 = crc32(b"hello ");
         let part2 = crc32_update(part1, b"world");
         assert_eq!(full, part2);

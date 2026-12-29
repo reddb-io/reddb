@@ -40,7 +40,6 @@ fn text(row: &UnifiedRecord, column: &str) -> String {
 #[test]
 fn quoted_namespaced_key_round_trips_through_sql_set_and_get() {
     let rt = runtime();
-
     exec(&rt, "KV PUT settings.'characters:hansel' = 'trail'");
     let read = exec(&rt, "KV GET settings.'characters:hansel'");
     let row = only_record(&read);
@@ -99,7 +98,6 @@ fn url_encoded_namespaced_key_round_trips_through_http_kv_endpoints() {
 #[test]
 fn server_accepts_sdk_generated_sql_for_namespaced_keys() {
     let rt = runtime();
-
     exec(&rt, "KV PUT kv_default.'corpus:version' = '1.0.0'");
     let get = exec(&rt, "KV GET kv_default.'corpus:version'");
     assert_eq!(text(only_record(&get), "value"), "1.0.0");

@@ -39,7 +39,6 @@ fn enqueue_and_deliver(
         Some(Value::Text(s)) => s.to_string(),
         other => panic!("expected message_id text, got {other:?}"),
     };
-
     let delivery_id = lookup_delivery_id(rt, queue, &message_id, group);
     (message_id, delivery_id)
 }
@@ -91,7 +90,6 @@ fn ack_legacy_tuple_only_succeeds_and_emits_deprecation() {
         1,
         "tuple ACK must emit one deprecation log line"
     );
-
     let (message_id_2, _) = enqueue_and_deliver(&rt, "q_tuple", "workers", "worker1", "job-2");
     rt.execute_query(&format!("QUEUE ACK q_tuple GROUP workers '{message_id_2}'"))
         .expect("second tuple ACK succeeds");
@@ -140,12 +138,10 @@ fn ack_with_both_handles_resolves_via_delivery_id_and_ignores_tuple() {
     exec(&rt, "QUEUE GROUP CREATE q_both workers");
     let (_message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_both", "workers", "worker1", "job-1");
-
     rt.execute_query(&format!(
         "QUEUE ACK q_both GROUP bogus_group '9999999999' WITH delivery_id = '{delivery_id}'"
     ))
     .expect("delivery_id wins over the supplied tuple");
-
     let meta = rt
         .execute_query("SELECT * FROM red_queue_meta")
         .expect("scan meta")
@@ -167,12 +163,10 @@ fn ack_stale_delivery_id_errors_instead_of_falling_back_to_tuple() {
     exec(&rt, "QUEUE GROUP CREATE q_stale workers");
     let (message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_stale", "workers", "worker1", "job-1");
-
     rt.execute_query(&format!(
         "QUEUE ACK q_stale WITH delivery_id = '{delivery_id}'"
     ))
     .expect("first ACK clears delivery");
-
     let err = rt
         .execute_query(&format!(
             "QUEUE ACK q_stale GROUP workers '{message_id}' WITH delivery_id = '{delivery_id}'"
@@ -243,12 +237,10 @@ fn nack_stale_delivery_id_errors() {
     exec(&rt, "QUEUE GROUP CREATE q_nack_stale workers");
     let (_message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_nack_stale", "workers", "worker1", "job-1");
-
     rt.execute_query(&format!(
         "QUEUE ACK q_nack_stale WITH delivery_id = '{delivery_id}'"
     ))
     .expect("clear the delivery via ACK first");
-
     let err = rt
         .execute_query(&format!(
             "QUEUE NACK q_nack_stale WITH delivery_id = '{delivery_id}'"

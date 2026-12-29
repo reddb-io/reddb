@@ -8,7 +8,6 @@ async fn main() -> reddb_client::Result<()> {
     );
 
     let db = Reddb::connect("memory://").await?;
-
     let inserted = db
         .insert(
             "users",
@@ -38,7 +37,6 @@ async fn main() -> reddb_client::Result<()> {
         .query_with("SELECT * FROM users WHERE name = $1", ("Alice",))
         .await?;
     println!("query_with → {} row(s)", rows.rows.len());
-
     let doc = db
         .documents()
         .insert(
@@ -68,13 +66,11 @@ async fn main() -> reddb_client::Result<()> {
         doc.rid,
         recent.items.len()
     );
-
     let kv = db.kv_collection("settings");
     kv.set("characters:hansel", JsonValue::string("trail"))
         .await?;
     let value = kv.get("characters:hansel").await?;
     println!("kv → characters:hansel = {value:?}");
-
     let queue = db.queue();
     queue.create("jobs").await?;
     queue
@@ -86,7 +82,6 @@ async fn main() -> reddb_client::Result<()> {
         .await?;
     let popped = queue.pop("jobs").await?;
     println!("queues → popped {} job(s)", popped.items.len());
-
     db.query("CREATE TABLE ledger (entry TEXT)").await?;
     db.begin().await?;
     db.query("INSERT INTO ledger (entry) VALUES ('opening')")

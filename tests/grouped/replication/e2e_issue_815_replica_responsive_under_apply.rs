@@ -27,7 +27,6 @@ fn catalog_and_readiness_stay_responsive_during_large_reapply() {
     let path = temp_path("responsive");
 
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("open store");
-
     {
         let query = &rt;
         for c in 0..8 {
@@ -43,7 +42,6 @@ fn catalog_and_readiness_stay_responsive_during_large_reapply() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let writes = Arc::new(AtomicU64::new(0));
-
     let writer = {
         let rt = rt.clone();
         let stop = stop.clone();
@@ -65,7 +63,6 @@ fn catalog_and_readiness_stay_responsive_during_large_reapply() {
             }
         })
     };
-
     let db = rt.db();
     let per_call_budget = Duration::from_secs(5);
     let mut max_latency = Duration::ZERO;

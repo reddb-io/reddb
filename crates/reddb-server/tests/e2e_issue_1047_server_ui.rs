@@ -104,7 +104,6 @@ fn serves_bundle_root_and_assets_on_http_surface() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     let server = RedDBServer::new(runtime).with_ui_dir(bundle.path().to_path_buf());
     let handle = start_server(server);
-
     let index = http_get(handle.addr, "/", None);
     assert_eq!(index.status, 200, "GET / serves the bundle index");
     assert_eq!(
@@ -127,10 +126,8 @@ fn serves_bundle_root_and_assets_on_http_surface() {
     let css = http_get(handle.addr, "/assets/style.css", None);
     assert_eq!(css.status, 200);
     assert_eq!(css.content_type.as_deref(), Some("text/css; charset=utf-8"));
-
     let missing = http_get(handle.addr, "/does-not-exist.js", None);
     assert_eq!(missing.status, 404);
-
     let health = http_get(handle.addr, "/health/live", None);
     assert_eq!(health.status, 200);
 }
@@ -141,13 +138,11 @@ fn reach_follows_the_bind_address() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     let server = RedDBServer::new(runtime).with_ui_dir(bundle.path().to_path_buf());
     let handle = start_server(server);
-
     assert!(
         handle.addr.ip().is_loopback(),
         "default bind keeps the UI localhost-only: {}",
         handle.addr
     );
-
     let index = http_get(handle.addr, "/", None);
     assert_eq!(index.status, 200);
     assert_eq!(index.body, write_bundle_index());
@@ -172,7 +167,6 @@ fn assets_are_public_but_data_endpoint_requires_auth() {
         .with_auth(store)
         .with_ui_dir(bundle.path().to_path_buf());
     let handle = start_server(server);
-
     let index = http_get(handle.addr, "/", None);
     assert_eq!(index.status, 200, "inert assets are public on an authed DB");
     let js = http_get(handle.addr, "/app.js", None);
@@ -184,7 +178,6 @@ fn assets_are_public_but_data_endpoint_requires_auth() {
             .contains("secret"),
         "served asset must not carry any credential"
     );
-
     let query = http_post(handle.addr, "/query", "{\"query\":\"SELECT 1\"}");
     assert_eq!(
         query.status, 401,

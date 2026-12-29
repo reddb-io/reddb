@@ -274,7 +274,6 @@ fn whole_row_record(
     let count = row.named.as_ref().map_or(row.columns.len(), |n| n.len());
     let mut record = RowRecordBuilder::with_capacity(12 + count);
     envelope.push_aliases(&mut record);
-
     let schema = row.schema.clone().or_else(|| fallback_schema.cloned());
     let (named, columns) = match row {
         Cow::Owned(row) => {
@@ -316,7 +315,6 @@ fn whole_row_record(
         }
     }
     envelope.push(&mut record);
-
     let Some(body) = body else {
         return record.finish();
     };
@@ -643,7 +641,6 @@ pub fn runtime_table_record_from_entity_projected(
                 entity.created_at,
                 entity.updated_at,
             );
-
             fill_document_body_fields(&mut record, Some(columns), doc_body.as_deref());
 
             Some(record)

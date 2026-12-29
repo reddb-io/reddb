@@ -424,7 +424,6 @@ pub fn decode_erasure_shards(
             corrupt_rejected,
         });
     }
-
     if (0..k).all(|j| valid_by_idx.contains_key(&j)) {
         let mut payload = Vec::with_capacity(k * expected_shard_len);
         for j in 0..k {
@@ -445,7 +444,6 @@ pub fn decode_erasure_shards(
             corrupt_shards_rejected: corrupt_rejected,
         });
     }
-
     let selected: Vec<(usize, &ErasureShard)> = valid_by_idx.into_iter().take(k).collect();
     let data_shards_used = selected.iter().filter(|(idx, _)| *idx < k).count();
     let parity_shards_used = k - data_shards_used;
@@ -548,14 +546,12 @@ mod tests {
         for (k, m) in [(2u8, 1u8), (4u8, 2u8), (6u8, 3u8)] {
             let shards = encode_erasure_shards(format!("arch-{k}-{m}"), &payload, k, m).unwrap();
             assert_eq!(shards.len(), usize::from(k + m));
-
             let total_shard_bytes: usize = shards.iter().map(|s| s.bytes.len()).sum();
             let ratio = total_shard_bytes as f64 / payload.len() as f64;
             assert!(
                 ratio <= 1.51,
                 "RS {k}+{m} overhead ratio {ratio:.3} should be ~1.5x (half of RF=3 3.0x)"
             );
-
             let subsets = choose_indices(usize::from(k + m), usize::from(k));
             for subset in subsets {
                 let surviving: Vec<ErasureShard> =
@@ -575,7 +571,6 @@ mod tests {
     fn rs_detects_and_heals_corrupted_bitrot_shards() {
         let payload: Vec<u8> = (0..40_963usize).map(|i| (i * 17 % 251) as u8).collect();
         let payload_crc = crc32fast::hash(&payload);
-
         let mut shards_2_1 = encode_erasure_shards("arch-bitrot-21", &payload, 2, 1).unwrap();
         shards_2_1[0].bytes[123] ^= 0x40;
         assert!(!shards_2_1[0].verify_shard_crc());
@@ -584,7 +579,6 @@ mod tests {
         assert_eq!(decoded.payload, payload);
         assert_eq!(decoded.corrupt_shards_rejected, 1);
         assert_eq!(decoded.parity_shards_used, 1);
-
         let mut shards_4_2 = encode_erasure_shards("arch-bitrot-42", &payload, 4, 2).unwrap();
         shards_4_2[1].bytes[0] ^= 0xff;
         shards_4_2[3].bytes[500] ^= 0x01;
@@ -619,13 +613,11 @@ mod tests {
         let payload = b"sealed-hypertable-rdcc-chunk-payload-example-0123456789";
         let crc = crc32fast::hash(payload);
         let shards = encode_erasure_shards("arch-rt-001", payload, 2, 1).unwrap();
-
         let reloaded: Vec<ErasureShard> = shards
             .iter()
             .map(|s| ErasureShard::decode_file(&s.encode_file().unwrap()).unwrap())
             .collect();
         assert_eq!(reloaded, shards);
-
         let err =
             decode_erasure_shards(&reloaded[2..], 2, 1, payload.len() as u64, crc).unwrap_err();
         assert_eq!(
@@ -636,7 +628,6 @@ mod tests {
                 corrupt_rejected: 0,
             }
         );
-
         let mut degraded = vec![reloaded[0].clone(), reloaded[2].clone()];
         degraded[0].bytes[0] ^= 0x80;
         let err = decode_erasure_shards(&degraded, 2, 1, payload.len() as u64, crc).unwrap_err();

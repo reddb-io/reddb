@@ -282,10 +282,8 @@ mod tests {
         relay.record_downstream_ack("fast", 90);
         relay.record_downstream_ack("slow", 40);
         assert_eq!(relay.upstream_confirmed_lsn(), 40);
-
         relay.record_downstream_ack("slow", 95);
         assert_eq!(relay.upstream_confirmed_lsn(), 90);
-
         relay.record_downstream_ack("fast", 100);
         relay.record_downstream_ack("slow", 100);
         assert_eq!(relay.upstream_confirmed_lsn(), 100);
@@ -328,7 +326,6 @@ mod tests {
         let picked = relay.records_to_forward(2, &available);
         let lsns: Vec<u64> = picked.iter().map(|(lsn, _)| *lsn).collect();
         assert_eq!(lsns, vec![3, 4]);
-
         relay.record_self_applied(6);
         let picked = relay.records_to_forward(2, &available);
         let lsns: Vec<u64> = picked.iter().map(|(lsn, _)| *lsn).collect();
@@ -342,7 +339,6 @@ mod tests {
         relay.register_downstream("leaf", 0);
         relay.record_downstream_ack("leaf", 60);
         assert_eq!(relay.downstream_visible_frontier("leaf"), Some(60));
-
         relay.record_downstream_ack("leaf", 200);
         assert_eq!(relay.downstream_visible_frontier("leaf"), Some(80));
         assert_eq!(relay.downstream_visible_frontier("unknown"), None);

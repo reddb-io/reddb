@@ -208,7 +208,6 @@ mod tests {
             "fixture must be cold"
         );
         assert_eq!(shown(&runtime), vec![Value::text("saved")]);
-
         runtime
             .execute_query("SET CONFIG probe.string = 'newer'")
             .expect("replace");

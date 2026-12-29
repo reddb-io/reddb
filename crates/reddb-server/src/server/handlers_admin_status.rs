@@ -73,7 +73,6 @@ impl RedDBServer {
                 JsonValue::String(path.clone()),
             );
         }
-
         let (enc_state, enc_error) = self.runtime.encryption_at_rest_status();
         let mut enc_obj = Map::new();
         enc_obj.insert(
@@ -84,7 +83,6 @@ impl RedDBServer {
             enc_obj.insert("error".to_string(), JsonValue::String(err));
         }
         object.insert("encryption_at_rest".to_string(), JsonValue::Object(enc_obj));
-
         let backup = self.runtime.backup_status();
         let mut backup_obj = Map::new();
         if let Some(last) = backup.last_backup.as_ref() {
@@ -114,7 +112,6 @@ impl RedDBServer {
             JsonValue::Number(backup.interval_secs as f64),
         );
         object.insert("backup".to_string(), JsonValue::Object(backup_obj));
-
         let (current_lsn, last_archived_lsn) = self.runtime.wal_archive_progress();
         let mut wal_obj = Map::new();
         wal_obj.insert(
@@ -130,7 +127,6 @@ impl RedDBServer {
             JsonValue::Number(current_lsn.saturating_sub(last_archived_lsn) as f64),
         );
         object.insert("wal".to_string(), JsonValue::Object(wal_obj));
-
         let mut replica_obj = Map::new();
         if let Some(health) = self.runtime.replica_apply_health() {
             replica_obj.insert("apply_health".to_string(), JsonValue::String(health));
@@ -144,7 +140,6 @@ impl RedDBServer {
             "reconnects_total".to_string(),
             JsonValue::Number(self.runtime.replication_reconnects_count() as f64),
         );
-
         let snaps = self.runtime.primary_replica_snapshots();
         if !snaps.is_empty() {
             let arr: Vec<JsonValue> = snaps
@@ -184,7 +179,6 @@ impl RedDBServer {
             "commit_policy".to_string(),
             JsonValue::String(self.runtime.commit_policy().label().to_string()),
         );
-
         let durable = self.runtime.commit_waiter_snapshot();
         if !durable.is_empty() {
             let arr: Vec<JsonValue> = durable
@@ -202,7 +196,6 @@ impl RedDBServer {
         if let Some(backend) = backend_kind {
             object.insert("remote_backend".to_string(), JsonValue::String(backend));
         }
-
         let limits = self.runtime.resource_limits();
         let mut limits_obj = Map::new();
         if let Some(v) = limits.max_db_size_bytes {
@@ -321,7 +314,6 @@ impl RedDBServer {
         let limits = self.runtime.resource_limits();
 
         let (current_lsn, last_archived_lsn) = self.runtime.wal_archive_progress();
-
         let occupancy = self.runtime.sample_occupancy();
         let occupancy_view = |o: Occupancy| match o {
             Occupancy::Measured(ratio) => OccupancyView::Measured(ratio),
@@ -369,7 +361,6 @@ impl RedDBServer {
             .iter()
             .map(|(kind, count)| (kind.label().to_string(), *count))
             .collect();
-
         let latency_rollup = self.runtime.query_latency_rollup();
         let latency = match (
             latency_rollup.quantile(0.50),
@@ -384,7 +375,6 @@ impl RedDBServer {
             }),
             _ => None,
         };
-
         let node_load = self.runtime.node_load_snapshot();
         let load = if node_load.has_activity() {
             Some(node_load)

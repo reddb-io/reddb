@@ -130,7 +130,6 @@ fn ddl_modality_gate_rejects_incapable_and_accepts_capable() {
         lower.contains("cannot serve") || lower.contains("invalid"),
         "error must explain the rejection: {msg}"
     );
-
     registry
         .validate_policy_modality("minimax", "abab6.5s-chat", Modality::Vision)
         .expect("minimax serves vision");
@@ -145,7 +144,6 @@ fn ddl_modality_gate_honours_override_and_unknown_conservative_default() {
     assert!(registry.can_serve("brand-new-llm", "m", Modality::Generate));
     assert!(registry.can_serve("brand-new-llm", "m", Modality::Embed));
     assert!(!registry.can_serve("brand-new-llm", "m", Modality::Vision));
-
     let upgraded = reddb::runtime::ai::provider_capabilities::Modalities {
         embed: false,
         generate: true,

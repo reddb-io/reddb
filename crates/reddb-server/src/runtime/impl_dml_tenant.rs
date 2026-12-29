@@ -32,7 +32,6 @@ impl RedDBRuntime {
             }
             return Ok(None);
         }
-
         if let Some(dot_pos) = tenant_col.find('.') {
             let (root, tail) = tenant_col.split_at(dot_pos);
             let tail = &tail[1..];

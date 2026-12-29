@@ -682,7 +682,6 @@ fn try_kv_function_value(
     use super::execution_context::{
         begin_universal_source_read, kv_read_permitted, row_policies_limit_caller,
     };
-
     if !kv_read_permitted(collection, key) {
         return Ok(None);
     }
@@ -1073,7 +1072,6 @@ pub(super) fn dispatch_hypertable_retention_public(
 
 fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
     let registry = db.hypertables();
-
     if name == "HYPERTABLE_SWEEP_ALL_EXPIRED" {
         if db.is_replica_role() {
             return Some(Value::Integer(0));
@@ -1213,7 +1211,6 @@ fn dispatch_hypertable_prune(db: &RedDB, args: &[Value]) -> Option<Value> {
     let registry = db.hypertables();
     let spec = registry.get(&ht_name)?;
     let chunks = registry.show_chunks(&ht_name);
-
     let children: Vec<RangeChild> = chunks
         .iter()
         .map(|c| RangeChild {
@@ -1355,7 +1352,6 @@ pub(super) fn aggregate_from_args(
         ContinuousAggregateColumn, ContinuousAggregateSpec,
     };
     use crate::storage::timeseries::AggregationType;
-
     let ca_name = match args.first()? {
         Value::Text(s) => s.to_string(),
         _ => return Some(None),
@@ -2341,7 +2337,6 @@ mod tests {
         } else {
             panic!("expected Json value");
         }
-
         let obj = dispatch_builtin_function(
             "JSON_OBJECT",
             &[
@@ -2363,7 +2358,6 @@ mod tests {
     #[test]
     fn json_set_updates_existing_and_creates_new() {
         let doc = json_text(r#"{"a":1,"b":{"c":"x"}}"#);
-
         let out = dispatch_builtin_function(
             "JSON_SET",
             &[
@@ -2384,7 +2378,6 @@ mod tests {
         } else {
             panic!("expected Json");
         }
-
         let out = dispatch_builtin_function(
             "JSON_SET",
             &[doc, json_text("$.new.deep"), Value::Integer(42)],
@@ -2514,7 +2507,6 @@ mod tests {
             single_scalar(&rt, "SELECT CA_STATE('ca_sum')"),
             Value::text("{\"last_refreshed_bucket_ns\":120000000000,\"bucket_count\":1}")
         );
-
         rt.execute_query("INSERT INTO ca_metrics (id, ts, val) VALUES (2, 15000000000, 7.0)")
             .expect("insert late point");
         assert_eq!(
@@ -2525,7 +2517,6 @@ mod tests {
             single_scalar(&rt, "SELECT CA_QUERY('ca_sum', 0, 'v')"),
             Value::Float(17.0)
         );
-
         assert_eq!(
             single_scalar(&rt, "SELECT CA_DROP('ca_sum')"),
             Value::Boolean(true)
@@ -2548,7 +2539,6 @@ mod tests {
         const TS_2026_12_19_2359: u64 = 1_797_724_740_000_000_000;
         const TS_2026_12_20_0000: u64 = 1_797_724_800_000_000_000;
         const TS_2026_12_20_0001: u64 = TS_2026_12_20_0000 + MINUTE_NS;
-
         let engine =
             crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine::new();
         engine.register(
@@ -2595,7 +2585,6 @@ mod tests {
             Some(10.0)
         );
         assert_eq!(engine.summary("evt_ca"), Some((TS_2026_12_20_0000, 1)));
-
         let dir = tempfile::tempdir().expect("tempdir");
         let options = crate::RedDBOptions::persistent(dir.path().join("b77_unix2026.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
@@ -2616,7 +2605,6 @@ mod tests {
         .expect("insert 2026 rows");
         seed.checkpoint().expect("checkpoint");
         drop(seed);
-
         let reopened = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             crate::RedDBRuntime::with_options(options.clone())
         })
@@ -2628,7 +2616,6 @@ mod tests {
             ),
             Value::Boolean(true)
         );
-
         let cancelled = reopened
             .db()
             .continuous_aggregates()
@@ -2647,7 +2634,6 @@ mod tests {
             single_scalar(&reopened, "SELECT CA_STATE('ca_2026')"),
             Value::text("{\"last_refreshed_bucket_ns\":0,\"bucket_count\":0}")
         );
-
         assert_eq!(
             single_scalar(
                 &reopened,
@@ -2691,7 +2677,6 @@ mod tests {
         let rt = crate::RedDBRuntime::with_options(options.clone()).expect("open paged runtime");
         rt.execute_query("CREATE TIMESERIES ticks")
             .expect("create native timeseries");
-
         for (idx, (ts, val, units)) in [
             (B0 + 1_000_000_000, 10.0, 2i64),
             (B0 + 10_000_000_000, 20.0, 4),
@@ -2708,7 +2693,6 @@ mod tests {
             ))
             .expect("insert native ts point");
         }
-
         for (name, alias, agg, field) in [
             ("ca_val_cnt", "c", "count", "value"),
             ("ca_val_sum", "s", "sum", "value"),
@@ -2732,7 +2716,6 @@ mod tests {
                 "register {name}"
             );
         }
-
         for name in [
             "ca_val_cnt",
             "ca_val_sum",
@@ -2784,7 +2767,6 @@ mod tests {
             }
         };
         assert_b0_and_b1(&rt, "live bootstrap");
-
         rt.execute_query(&format!(
             "INSERT INTO ticks (metric, value, timestamp, units) VALUES ('cpu_late', 50.0, {}, 10)",
             B0 + 50_000_000_000
@@ -2810,7 +2792,6 @@ mod tests {
             single_scalar(&rt, &format!("SELECT CA_QUERY('ca_units_sum', {B0}, 'us')")),
             Value::Float(30.0)
         );
-
         rt.checkpoint().expect("checkpoint");
         drop(rt);
 
@@ -3000,7 +2981,6 @@ mod kv_function_tests {
         assert_eq!(select(&rt, NEW), Value::text("new"));
         assert_eq!(select(&rt, OLD), Value::text("updated"));
         assert_eq!(select(&rt, DEFAULT), Value::text("new"));
-
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {

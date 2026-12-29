@@ -498,7 +498,6 @@ impl StatelessRouterNode {
                 );
             }
         }
-
         if read_only {
             let healthy_mirrors: Vec<(String, String)> = snapshot
                 .ranges
@@ -651,7 +650,6 @@ impl StatelessRouterNode {
             read_preference: "owner_strong".to_string(),
         })
     }
-
     #[allow(clippy::too_many_arguments)]
     async fn forward_sql(
         &self,
@@ -687,7 +685,6 @@ impl StatelessRouterNode {
                 .await
                 .map_err(StatelessRouterError::Unavailable)?;
         }
-
         let statement = parse_routing_statement(sql, &params_json);
         if matches!(statement, Some(QueryExpr::TransactionControl(_))) {
             return Err(StatelessRouterError::InvalidRequest(
@@ -1963,7 +1960,6 @@ mod tests {
             .err()
             .expect("missing REDDB_SUPERVISOR_SHARED_SECRET must fail closed");
         assert!(err.contains("REDDB_SUPERVISOR_SHARED_SECRET"), "err={err}");
-
         let no_seeds = StatelessRouterConfig {
             node_id: "router-0".to_string(),
             seed_peers: Vec::new(),
@@ -2038,7 +2034,6 @@ mod tests {
                 owner_applied_lsn: 100,
             }],
         };
-
         let bad_router = StatelessRouterNode::new(StatelessRouterConfig {
             node_id: "router-bad".to_string(),
             seed_peers: vec![ClusterPeerInfo::data("node-owner", &owner_addr, "", "")],
@@ -2052,7 +2047,6 @@ mod tests {
         .expect("construct");
         assert!(bad_router.refresh_topology().await.is_err());
         assert!(!bad_router.is_ready());
-
         let auth_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let auth_addr = format!("http://{}", auth_listener.local_addr().unwrap());
         let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
@@ -2074,7 +2068,6 @@ mod tests {
         tokio::spawn(async move {
             data.serve_on(auth_listener).await.unwrap();
         });
-
         let router = StatelessRouterNode::new(StatelessRouterConfig {
             node_id: "router-0".to_string(),
             seed_peers: vec![
@@ -2100,7 +2093,6 @@ mod tests {
             router.authenticate(Some("invalid")).await,
             Err(StatelessRouterError::Unauthorized)
         ));
-
         let rw_reply = router
             .forward_sql(
                 &Caller::default(),
@@ -2142,7 +2134,6 @@ mod tests {
         assert_eq!(rows[0]["read_preference"], "mirror_bounded");
         assert_eq!(owner_forwards.lock().len(), 1, "RO read must not hit owner");
         assert_eq!(mirror_forwards.lock().len(), 1);
-
         let ro_write_err = router
             .forward_sql(
                 &Caller::default(),
@@ -2159,7 +2150,6 @@ mod tests {
             .expect_err("write on read-only must fail closed");
         assert!(matches!(ro_write_err, StatelessRouterError::ReadOnly(_)));
         assert_eq!(owner_forwards.lock().len(), 1);
-
         let wire_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind wire");
         let wire_addr = wire_listener.local_addr().expect("wire addr");
         let wire_router = Arc::clone(&router);
@@ -2195,7 +2185,6 @@ mod tests {
         .unwrap();
         let auth_ok = read_redwire_frame(&mut sock).await.unwrap().unwrap();
         assert_eq!(auth_ok.kind, MessageKind::AuthOk);
-
         write_redwire_frame(
             &mut sock,
             &build_request_frame(
@@ -2213,7 +2202,6 @@ mod tests {
         assert_eq!(qjson["rows"][0]["served_by"], "node-mirror");
         assert_eq!(qjson["rows"][0]["read_only"], true);
         assert_eq!(mirror_forwards.lock().last().unwrap().expected_range_id, 1);
-
         write_redwire_frame(
             &mut sock,
             &build_request_frame(
@@ -2232,7 +2220,6 @@ mod tests {
         assert_eq!(owner_forwards.lock().len(), 1);
 
         wire_task.abort();
-
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
         headers.insert("x-reddb-read-only", "true".parse().unwrap());
@@ -2255,7 +2242,6 @@ mod tests {
         assert!(!last.anonymous_request);
         assert!(last.read_only);
         assert_eq!(last.client_ip, "", "no socket address is known here");
-
         let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
         let http_addr = http_listener.local_addr().expect("http addr");
         let http_task = tokio::spawn(Arc::clone(&router).serve_http(http_listener));
@@ -2315,7 +2301,6 @@ mod tests {
             Caller::from_whoami(&json!({"authenticated": false, "denied": true}), false),
             Err(StatelessRouterError::Unauthorized)
         ));
-
         shared_topo.write().ranges[0].hot_mirror_states[0].healthy = false;
         let watcher = router.spawn_topology_watcher();
         tokio::time::timeout(Duration::from_secs(5), async {

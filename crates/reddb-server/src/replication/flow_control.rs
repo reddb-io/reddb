@@ -170,7 +170,6 @@ mod tests {
         let lagging = vec![replica("r1", Some("us"), 350)];
         assert!(fc.observe(&lagging, 500));
         assert_eq!(fc.try_admit(), Admission::Throttled);
-
         let recovered = vec![replica("r1", Some("us"), 450)];
         assert!(!fc.observe(&recovered, 500));
         assert!(!fc.is_throttled());

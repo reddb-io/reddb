@@ -3,7 +3,6 @@ pub fn parse_duration_ns(s: &str) -> Option<u64> {
     if s == "raw" {
         return Some(0);
     }
-
     let split = s.find(|c: char| !c.is_ascii_digit()).map(|i| s.split_at(i));
     if let Some((num_part, rest)) = split {
         if !num_part.is_empty() {
@@ -17,7 +16,6 @@ pub fn parse_duration_ns(s: &str) -> Option<u64> {
             }
         }
     }
-
     let (num_str, unit) = if let Some(stripped) = s.strip_suffix("ms") {
         (stripped, "ms")
     } else if let Some(stripped) = s.strip_suffix('s') {

@@ -190,7 +190,6 @@ fn admin_explicit_deny_matches_between_simulator_and_sql_path() {
             ]
         }"#,
     );
-
     let denied = as_user("admin", Role::Admin, || {
         rt.execute_query("SELECT id, email FROM users")
     });
@@ -199,7 +198,6 @@ fn admin_explicit_deny_matches_between_simulator_and_sql_path() {
         err.contains("column `email` of `users`"),
         "SQL path got {err}"
     );
-
     let sim = store.simulate(
         &reddb::auth::UserId::platform("admin"),
         "select",
@@ -211,7 +209,6 @@ fn admin_explicit_deny_matches_between_simulator_and_sql_path() {
         "simulator should deny admin on explicit deny, got {:?}",
         sim.decision
     );
-
     let allowed_sim = store.simulate(
         &reddb::auth::UserId::platform("admin"),
         "select",
@@ -498,7 +495,6 @@ fn update_set_column_policy_allows_allowed_target() {
         .unwrap();
     rt.execute_query("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')")
         .unwrap();
-
     attach_platform_policy(
         &store,
         r#"{
@@ -530,7 +526,6 @@ fn update_set_column_policy_blocks_denied_target_column() {
         .unwrap();
     rt.execute_query("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')")
         .unwrap();
-
     attach_platform_policy(
         &store,
         r#"{
@@ -566,7 +561,6 @@ fn update_set_column_policy_blocks_multi_column_update_when_one_target_is_denied
         .unwrap();
     rt.execute_query("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')")
         .unwrap();
-
     attach_platform_policy(
         &store,
         r#"{
@@ -603,7 +597,6 @@ fn update_set_column_allow_does_not_bypass_missing_table_allow() {
         .unwrap();
     rt.execute_query("INSERT INTO accounts (id, status) VALUES (1, 'old')")
         .unwrap();
-
     attach_platform_policy(
         &store,
         r#"{
@@ -682,7 +675,6 @@ fn vector_search_blocks_denied_content_projection() {
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'secret')",
     )
     .unwrap();
-
     attach_platform_policy(
         &store,
         r#"{
@@ -713,7 +705,6 @@ fn graph_match_blocks_denied_node_property_projection() {
         "INSERT INTO social NODE (label, name, secret) VALUES ('User', 'alice', 'pii')",
     )
     .unwrap();
-
     attach_platform_policy(
         &store,
         r#"{
@@ -747,7 +738,6 @@ fn timeseries_select_blocks_denied_tags_projection() {
          ('cpu', 50.0, {tenant: 'acme', host: 'a1'}, 1704067200000000000)",
     )
     .unwrap();
-
     attach_platform_policy(
         &store,
         r#"{
@@ -775,7 +765,6 @@ fn kv_invalidate_tags_requires_iam_action() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.execute_query("KV PUT sessions.blob = 'payload' TAGS [user:42]")
         .unwrap();
-
     attach_platform_policy(
         &store,
         r#"{

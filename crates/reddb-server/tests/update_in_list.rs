@@ -258,7 +258,6 @@ fn check_long_delete(items: i32) {
     let before = read("fast");
     assert_eq!(before.len(), 600);
     assert_eq!(read("walk"), before);
-
     let delete = |len| both(&format!("DELETE FROM $t WHERE num IN ({})", list(len)), &[]);
     let error = delete(16_386).expect_err("16,385 pairs exceed the shared IN budget");
     assert!(error.contains("max_extra_in_tokens = 32768"), "{error}");

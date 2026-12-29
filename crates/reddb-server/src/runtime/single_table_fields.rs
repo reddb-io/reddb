@@ -54,7 +54,6 @@ pub(super) fn own_fields<'q>(
             .then(|| FieldRef::column(label, &format!("{table}.{column}")))
     };
     let sorts_by_own = |key: &OrderByClause| key.expr.as_ref().is_some_and(has_own);
-
     if label.is_empty()
         || !(query.select_items.iter().any(to_change)
             || query

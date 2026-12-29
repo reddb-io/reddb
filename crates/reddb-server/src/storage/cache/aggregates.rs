@@ -211,12 +211,10 @@ impl AggregationCache {
                         .or_insert_with(NumericAgg::default)
                         .add(*n);
                 }
-
                 if let Some(card) = aggs.cardinalities.get_mut(col) {
                     card.add(value.hash());
                 }
             }
-
             aggs.filtered_counts.clear();
         }
     }
@@ -233,7 +231,6 @@ impl AggregationCache {
                     }
                 }
             }
-
             aggs.stale = true;
             aggs.filtered_counts.clear();
         }
@@ -249,7 +246,6 @@ impl AggregationCache {
             for card in aggs.cardinalities.values_mut() {
                 *card = CardinalityEstimate::default();
             }
-
             for row in rows {
                 aggs.row_count += 1;
 
@@ -260,7 +256,6 @@ impl AggregationCache {
                             .or_insert_with(NumericAgg::default)
                             .add(*n);
                     }
-
                     if let Some(card) = aggs.cardinalities.get_mut(col) {
                         card.add(value.hash());
                     }
@@ -348,7 +343,6 @@ mod tests {
     fn test_aggregation_cache() {
         let mut cache = AggregationCache::new();
         cache.register_table("hosts", &["criticality", "status"]);
-
         let mut row1 = HashMap::new();
         row1.insert("criticality".to_string(), AggValue::Number(5.0));
         row1.insert("status".to_string(), AggValue::String("active".to_string()));
@@ -377,17 +371,13 @@ mod tests {
     #[test]
     fn test_cardinality() {
         let mut card = CardinalityEstimate::new(100);
-
         for i in 0..50 {
             card.add(i);
         }
-
         assert_eq!(card.estimate(), 50);
-
         for i in 0..50 {
             card.add(i);
         }
-
         assert_eq!(card.estimate(), 50);
     }
 }

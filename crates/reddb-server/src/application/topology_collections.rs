@@ -237,7 +237,6 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
     store
         .bulk_insert(CLUSTER, node_entities)
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
-
     let addr_to_id = node_id_by_addr(rt);
     let edge_entities: Vec<UnifiedEntity> = edges
         .iter()
@@ -266,7 +265,6 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
     let graph_version = prev.map(|p| p.graph_version).unwrap_or(0) + 1;
     let computed_at = crate::utils::now_unix_millis();
     write_meta(rt, graph_version, computed_at, &fingerprint);
-
     rt.invalidate_result_cache();
 
     Ok(RefreshOutcome {
@@ -326,7 +324,6 @@ pub fn build_graph_doc(
         .get_collection(CLUSTER)
         .ok_or_else(|| RedDBError::Internal(format!("{CLUSTER} collection missing")))?;
     let entities = manager.query_all(|_| true);
-
     let mut raw_nodes: Vec<(String, String, String, String, bool, u64)> = Vec::new();
     let mut id_to_addr: HashMap<String, String> = HashMap::new();
     let mut raw_edges: Vec<(String, String, f64, u64)> = Vec::new();
@@ -370,7 +367,6 @@ pub fn build_graph_doc(
             _ => {}
         }
     }
-
     let node_addrs: Vec<String> = raw_nodes.iter().map(|n| n.1.clone()).collect();
     let algo_edges: Vec<(String, String, Weight)> = raw_edges
         .iter()
@@ -391,7 +387,6 @@ pub fn build_graph_doc(
             .into_iter()
             .map(|(addr, community)| (addr, community as u64))
             .collect();
-
     let hints: HashMap<String, NodeHint> = if include_hint {
         graph_algorithms::spectral_embedding(
             &node_addrs,
@@ -442,7 +437,6 @@ pub fn build_graph_doc(
     edges.sort_by(|a, b| {
         (a.source.clone(), a.target.clone()).cmp(&(b.source.clone(), b.target.clone()))
     });
-
     let mut grouped: HashMap<u64, Vec<String>> = HashMap::new();
     for node in &nodes {
         grouped

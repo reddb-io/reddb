@@ -507,7 +507,6 @@ async fn a_dead_owner_leaves_every_confirmed_write_and_equal_copies() {
         let died = Instant::now();
         let (mut confirmed, _) = load.stop().await;
         cluster.servers[2].abort();
-
         let limit = Duration::from_millis(Times::from_env().failover_ms + 60_000);
         let mut closed_ms = None;
         let mut id = 1_000_000;

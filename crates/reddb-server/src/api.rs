@@ -745,7 +745,6 @@ impl RedDBOptions {
 
     pub fn apply_tier_defaults(&self) {
         use crate::storage::layout::StorageLayout;
-
         if !self.layout_explicit {
             if let Some((_, paths)) = self.resolve_tiered_layout() {
                 tier_wiring::stash_layout_paths(paths);
@@ -755,20 +754,16 @@ impl RedDBOptions {
 
         let layout = self.layout;
         crate::physical::set_meta_json_sidecar_enabled(matches!(layout, StorageLayout::Max));
-
         crate::physical::set_seqn_journal_enabled(matches!(layout, StorageLayout::Max));
         crate::physical::set_seqn_journal_retention(match layout {
             StorageLayout::Max => crate::physical::DEFAULT_METADATA_JOURNAL_RETENTION,
             _ => crate::physical::OPT_IN_METADATA_JOURNAL_RETENTION,
         });
-
         crate::physical::set_shm_provisioning_enabled(matches!(
             layout,
             StorageLayout::Standard | StorageLayout::Performance | StorageLayout::Max
         ));
-
         crate::physical::set_fold_dwb_into_wal_enabled(matches!(layout, StorageLayout::Max));
-
         if let Some((_, paths)) = self.resolve_tiered_layout() {
             tier_wiring::stash_layout_paths(paths);
         }

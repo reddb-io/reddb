@@ -81,7 +81,6 @@ impl EdgeFilter {
                 return false;
             }
         }
-
         if let Some(min) = self.min_weight {
             if weight < min {
                 return false;
@@ -165,7 +164,6 @@ impl GraphProjection {
         let mut outgoing: HashMap<String, Vec<(String, String, f32)>> = HashMap::new();
         let mut incoming: HashMap<String, Vec<(String, String, f32)>> = HashMap::new();
         let mut stats = ProjectionStats::default();
-
         let mut node_ids: HashSet<String> = HashSet::new();
         for node in graph.iter_nodes() {
             if node_filter.matches(&node) {
@@ -185,7 +183,6 @@ impl GraphProjection {
                 stats.nodes_filtered += 1;
             }
         }
-
         let mut edge_groups: HashMap<(String, String), Vec<(String, f32)>> = HashMap::new();
 
         for node_id in &node_ids {
@@ -206,7 +203,6 @@ impl GraphProjection {
                 }
             }
         }
-
         for ((source, target), edges) in edge_groups {
             match aggregation {
                 AggregationStrategy::None => {
@@ -309,7 +305,6 @@ impl GraphProjection {
             PropertyProjection::all(),
             AggregationStrategy::SumWeight,
         );
-
         let mut additional: Vec<(String, String, String, f32)> = Vec::new();
 
         for (source, edges) in &projection.outgoing {
@@ -569,7 +564,6 @@ mod tests {
             PropertyProjection::all(),
             AggregationStrategy::None,
         );
-
         assert_eq!(projection.edge_count(), 4);
     }
 
@@ -583,7 +577,6 @@ mod tests {
             PropertyProjection::all(),
             AggregationStrategy::None,
         );
-
         assert_eq!(projection.edge_count(), 4);
     }
 
@@ -601,7 +594,6 @@ mod tests {
     fn test_undirected_projection() {
         let graph = create_test_graph();
         let projection = ProjectionBuilder::new(&graph).undirected().build();
-
         assert!(projection.neighbors("A").contains(&"B"));
         let b_neighbors = projection.neighbors("B");
         assert!(b_neighbors.contains(&"A"));

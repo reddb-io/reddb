@@ -21,7 +21,6 @@ fn desktop_with_registered_handler_emits_canonical_deep_link() {
         eprintln!("skipping: no spawnable xdg-open on this platform");
         return;
     }
-
     let output = Command::new(red_binary())
         .args(["ui", "--desktop", "--json", "file://./data.rdb"])
         .env("RED_UI_DEEPLINK_REGISTERED", "1")

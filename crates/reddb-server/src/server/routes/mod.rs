@@ -129,7 +129,6 @@ mod tests {
         known.sort_unstable();
         assert_eq!(found, known);
     }
-
     const STREAMING_SERVED_COMMANDS: &[&str] = &["streams.input", "streams.query.output"];
 
     #[test]
@@ -188,7 +187,6 @@ mod tests {
                 Some("total")
             );
         }
-
         let global = catalog.find(RouteMethod::Get, "/ec/status").unwrap();
         assert_eq!(global.spec.id, "ops.ec.status");
     }
@@ -234,7 +232,6 @@ mod tests {
     #[test]
     fn discovered_collection_dynamic_routes_do_not_shadow_each_other() {
         let catalog = build_discovered_route_catalog().unwrap();
-
         let bare = catalog
             .find(RouteMethod::Delete, "/collections/orders")
             .expect("bare collection drop resolves");
@@ -266,10 +263,8 @@ mod tests {
             .expect("tree node delete resolves");
         assert_eq!(tree_node.spec.id, "collections.trees.nodes.delete");
         assert_eq!(tree_node.params.get("node").map(String::as_str), Some("3"));
-
         let list = catalog.find(RouteMethod::Get, "/collections").unwrap();
         assert_eq!(list.spec.id, "collections.list");
-
         let documents = catalog
             .find(RouteMethod::Post, "/collections/orders/documents")
             .expect("documents create resolves");

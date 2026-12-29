@@ -1578,7 +1578,6 @@ fn engine_and_server_do_not_redeclare_core_file_format_constants() {
 fn native_artifact_payload_codecs_live_only_in_reddb_file() {
     let root = repo_root();
     let file_src = root.join("crates/reddb-file/src");
-
     for (module, magic, fns) in [
         (
             "vector_hnsw_index.rs",
@@ -1632,7 +1631,6 @@ fn native_artifact_payload_codecs_live_only_in_reddb_file() {
             "reddb-file native_index_artifact.rs must own {required:?}"
         );
     }
-
     let server = root.join("crates/reddb-server/src");
     let hnsw = read(server.join("storage/engine/hnsw.rs"));
     let ivf = read(server.join("storage/engine/ivf.rs"));
@@ -1682,7 +1680,6 @@ fn native_artifact_payload_codecs_live_only_in_reddb_file() {
             assert!(text.contains(call), "runtime {label} must consume {call:?}");
         }
     }
-
     for path in rust_files_under(&server)
         .into_iter()
         .chain(rust_files_under(&engine))

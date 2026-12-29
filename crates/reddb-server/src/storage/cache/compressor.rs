@@ -86,20 +86,16 @@ impl L2BlobCompressor {
         if bytes.len() > u32::MAX as usize {
             return Err(CompressError::OversizeOriginal(bytes.len()));
         }
-
         if bytes.len() < opts.min_bytes {
             return Ok(Compressed::Raw(bytes.to_vec()));
         }
-
         if let Some(ct) = content_type {
             if is_precompressed_media(ct) {
                 return Ok(Compressed::Raw(bytes.to_vec()));
             }
         }
-
         let encoded = zstd::stream::encode_all(bytes, opts.level)
             .map_err(|e| CompressError::ZstdEncode(e.to_string()))?;
-
         let cutoff = (bytes.len() as f64) * opts.max_ratio;
         if (encoded.len() as f64) >= cutoff {
             return Ok(Compressed::Raw(bytes.to_vec()));

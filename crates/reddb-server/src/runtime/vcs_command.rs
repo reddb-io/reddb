@@ -265,7 +265,6 @@ pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
             }
         }
         QueryExpr::QueueSelect(q) => out.push(q.queue.clone()),
-
         QueryExpr::CreateTable(q) => out.push(q.name.clone()),
         QueryExpr::CreateCollection(q) => out.push(q.name.clone()),
         QueryExpr::CreateVector(q) => out.push(q.name.clone()),
@@ -299,7 +298,6 @@ pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
         QueryExpr::CreateView(q) => out.push(q.name.clone()),
         QueryExpr::DropView(q) => out.push(q.name.clone()),
         QueryExpr::RefreshMaterializedView(q) => out.push(q.name.clone()),
-
         _ => {}
     }
 }

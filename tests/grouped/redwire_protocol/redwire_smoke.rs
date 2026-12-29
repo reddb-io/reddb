@@ -35,12 +35,9 @@ async fn handshake_query_close_round_trip() {
     )
     .await
     .expect("connect");
-
     let result = client.query("SELECT 1").await.expect("query");
     assert!(!result.statement.is_empty(), "server populated statement");
-
     client.ping().await.expect("ping");
-
     client.close().await.expect("close");
 }
 
@@ -52,12 +49,10 @@ async fn insert_dispatch_round_trip() {
     )
     .await
     .expect("connect");
-
     client
         .query("CREATE TABLE smoke_users (name TEXT, age INTEGER)")
         .await
         .expect("create");
-
     let mut row = serde_json::Map::new();
     row.insert("name".into(), serde_json::Value::String("alice".into()));
     row.insert("age".into(), serde_json::Value::Number(30.into()));
@@ -66,7 +61,6 @@ async fn insert_dispatch_round_trip() {
         .await
         .expect("insert");
     assert!(affected >= 1, "single insert affected at least one row");
-
     let mut rows = Vec::new();
     for n in 0..3 {
         let mut r = serde_json::Map::new();
@@ -91,7 +85,6 @@ async fn query_with_params_round_trip() {
     )
     .await
     .expect("connect");
-
     client
         .query("CREATE TABLE qwp_users (id INT, name TEXT)")
         .await
@@ -141,12 +134,10 @@ async fn binary_bulk_insert_fast_path() {
     )
     .await
     .expect("connect");
-
     client
         .query("CREATE TABLE bin_users (name TEXT, age INTEGER)")
         .await
         .expect("create");
-
     let columns = ["name", "age"];
     let rows = vec![
         vec![BinaryValue::Text("alice".into()), BinaryValue::I64(30)],
@@ -205,7 +196,6 @@ async fn scram_sha_256_end_to_end() {
     )
     .await
     .expect("Rust RedWire client should complete SCRAM");
-
     let result = client.query("SELECT 1").await.expect("authenticated query");
     assert!(!result.statement.is_empty());
     client.close().await.expect("close");

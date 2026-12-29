@@ -26,7 +26,6 @@ impl WalReader {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
-
         let header = reddb_file::read_wal_file_header(&mut reader)?;
         let decoded = header.unwrap_or(reddb_file::WalFileHeader {
             version: reddb_file::WAL_FILE_VERSION_V4,
@@ -166,11 +165,9 @@ mod tests {
     #[test]
     fn test_read_empty_wal() {
         let (_guard, path) = temp_wal("empty");
-
         {
             let _writer = WalWriter::open(&path).unwrap();
         }
-
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
         assert!(records.is_empty());
@@ -179,12 +176,10 @@ mod tests {
     #[test]
     fn test_read_single_record() {
         let (_guard, path) = temp_wal("single");
-
         {
             let mut writer = WalWriter::open(&path).unwrap();
             writer.append(&WalRecord::Begin { tx_id: 42 }).unwrap();
         }
-
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
 
@@ -197,7 +192,6 @@ mod tests {
     #[test]
     fn test_read_multiple_records() {
         let (_guard, path) = temp_wal("multi");
-
         {
             let mut writer = WalWriter::open(&path).unwrap();
             writer.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
@@ -210,12 +204,10 @@ mod tests {
                 .unwrap();
             writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
         }
-
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
 
         assert_eq!(records.len(), 3);
-
         match &records[0].as_ref().unwrap().1 {
             WalRecord::Begin { tx_id } => assert_eq!(*tx_id, 1),
             _ => panic!("Expected Begin"),
@@ -241,7 +233,6 @@ mod tests {
     #[test]
     fn test_lsn_tracking() {
         let (_guard, path) = temp_wal("lsn");
-
         let (lsn1, lsn2, lsn3);
         {
             let mut writer = WalWriter::open(&path).unwrap();
@@ -249,7 +240,6 @@ mod tests {
             lsn2 = writer.append(&WalRecord::Checkpoint { lsn: 100 }).unwrap();
             lsn3 = writer.append(&WalRecord::Rollback { tx_id: 1 }).unwrap();
         }
-
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
 
@@ -279,7 +269,6 @@ mod tests {
     #[test]
     fn test_invalid_magic() {
         let (_guard, path) = temp_wal("badmagic");
-
         std::fs::write(&path, b"BAAD0000").unwrap();
 
         let result = WalReader::open(&path);
@@ -289,7 +278,6 @@ mod tests {
     #[test]
     fn test_invalid_version() {
         let (_guard, path) = temp_wal("badver");
-
         let mut header = reddb_file::encode_wal_file_header();
         header[4] = 99;
         std::fs::write(&path, header).unwrap();
@@ -303,7 +291,6 @@ mod tests {
         let (_guard, path) = temp_wal("large");
 
         let large_data: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
-
         {
             let mut writer = WalWriter::open(&path).unwrap();
             writer
@@ -314,7 +301,6 @@ mod tests {
                 })
                 .unwrap();
         }
-
         let reader = WalReader::open(&path).unwrap();
         let records: Vec<_> = reader.iter().collect();
 

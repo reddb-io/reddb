@@ -94,10 +94,8 @@ fn set_kv_stores_plain_entry_and_dollar_kv_resolves_verbatim() {
         .expect("insert rows");
     rt.execute_query("SET KV acme.key = 'plain-val'")
         .expect("SET KV should succeed");
-
     assert_eq!(auth.plain_kv_get("acme.key").as_deref(), Some("plain-val"));
     assert!(auth.vault_kv_get("acme.key").is_none());
-
     let projected = rt
         .execute_query("SELECT $kv.acme.key AS kv_value FROM items LIMIT 1")
         .expect("project kv");
@@ -105,7 +103,6 @@ fn set_kv_stores_plain_entry_and_dollar_kv_resolves_verbatim() {
         projected.result.records[0].get("kv_value"),
         Some(&Value::Text("plain-val".into()))
     );
-
     let filtered = rt
         .execute_query("SELECT id FROM items WHERE val = $kv.acme.key")
         .expect("filter by kv");
@@ -146,7 +143,6 @@ fn dollar_kv_reference_requires_kv_read_policy_in_policy_only_mode() {
         &["select"],
         &["table:items", "column:items.id", "column:items.val"],
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT id FROM items WHERE val = $kv.acme.key")
     })

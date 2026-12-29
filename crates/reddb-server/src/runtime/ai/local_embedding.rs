@@ -146,7 +146,6 @@ pub fn preflight_local_embedding(db: &RedDB, name: &str) -> RedDBResult<u32> {
                 .to_string(),
         ));
     }
-
     ensure_local_embedding_available()?;
 
     let descriptor = read_model_descriptor(db, name)?;

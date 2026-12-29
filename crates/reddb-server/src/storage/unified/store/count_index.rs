@@ -603,7 +603,6 @@ impl UnifiedStore {
         self.get_collection(collection)?
             .resident_row_count(snapshot)
     }
-
     #[doc(hidden)]
     pub fn try_count_from_index(
         &self,

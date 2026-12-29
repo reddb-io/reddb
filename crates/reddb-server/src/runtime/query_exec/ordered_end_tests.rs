@@ -836,7 +836,6 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
         assert_disjoint(&trace, spent);
         assert_eq!(trace.hits, hits, "{condition}");
     }
-
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(&dir);
     db.stop_background_tasks_for_test();
@@ -853,7 +852,6 @@ fn a_page_with_matches_reads_beyond_the_early_stop() {
     assert!(used);
     assert_disjoint(&trace, &[9, 18, 74, 156]);
     assert_eq!(trace.hits, [2, 0, 6, 7]);
-
     let small_dir = tempfile::tempdir().unwrap();
     let small = fixture(&small_dir, 512, |id| id);
     STOP_WITHOUT_MATCHES.set(true);
@@ -921,7 +919,6 @@ fn disjoint_limits_apply_to_the_whole_page_including_the_last_tie() {
     start(Trace::default());
     assert!(!same(&db, PAGE, "last group exceeds the remaining posting budget").1);
     assert_disjoint(&finish(), &[24, 80]);
-
     let reverse = PAGE.replace("ASC", "DESC");
     run(
         &db,
@@ -1142,7 +1139,6 @@ fn disjoint_late_hit_admits_ids_even_with_no_earlier_matches() {
             .collect::<Vec<_>>()
     );
     assert_eq!(charged(), baseline);
-
     let (fallback, used, trace) = id_range_read(
         &db,
         sql,
@@ -1190,7 +1186,6 @@ fn disjoint_touched_disk_posting_and_replacement_both_count() {
     assert_eq!(trace.batches[0].len(), 23);
     assert_eq!(trace.batches[1].len(), 56);
     assert_eq!(trace.hits, [0, 54]);
-
     let (page, used, trace) = id_range_read(&db, &over, false, Trace::default());
     assert_eq!(page, control_over);
     assert_eq!(page, consecutive(32));

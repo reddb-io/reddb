@@ -181,7 +181,6 @@ impl<'a> Parser<'a> {
         }
         Ok(expression)
     }
-
     #[inline]
     pub(crate) fn continue_expr(&mut self, left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
         if matches!(
@@ -443,7 +442,6 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
-
         if self.consume(&Token::LParen)? {
             if self.check(&Token::Select) {
                 let query = self.parse_select_query()?;
@@ -459,7 +457,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::RParen)?;
             return Ok(inner);
         }
-
         if self.consume(&Token::True)? {
             return Ok(Expr::Literal {
                 value: Value::Boolean(true),
@@ -478,7 +475,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
         if let Token::Integer(n) = *self.peek() {
             self.advance()?;
             if let Token::Ident(ref unit) = *self.peek() {
@@ -533,7 +529,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
         if matches!(
             self.peek(),
             Token::LBrace | Token::LBracket | Token::JsonLiteral(_)
@@ -544,7 +539,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
         if self.check(&Token::Question) {
             let (index, span) = self.parse_question_param_index()?;
             return Ok(Expr::Parameter { index, span });
@@ -629,7 +623,6 @@ impl<'a> Parser<'a> {
                 return self.parse_function_call_expr_with_name(start, name.to_string());
             }
         }
-
         if let Token::Ident(ref name) | Token::QuotedIdent(ref name) = *self.peek() {
             let quoted = matches!(self.peek(), Token::QuotedIdent(_));
             let folded = (!quoted && !name.is_ascii()).then(|| name.to_uppercase());
@@ -664,7 +657,6 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
-
             if matches!(self.peek(), Token::LParen) {
                 return self.parse_function_call_expr_with_name(start, saved_name);
             }
@@ -680,7 +672,6 @@ impl<'a> Parser<'a> {
                     span: Span::new(start, end),
                 });
             }
-
             if self.consume(&Token::Dot)? {
                 let column = self.parse_field_ref_tail()?;
                 if matches!(self.peek(), Token::LParen) {
@@ -699,7 +690,6 @@ impl<'a> Parser<'a> {
                     span: Span::new(start, end),
                 });
             }
-
             let field = FieldRef::TableColumn {
                 table: String::new(),
                 column: saved_name,
@@ -710,7 +700,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         let field = self.parse_field_ref()?;
         let end = self.position();
         Ok(Expr::Column {
@@ -821,7 +810,6 @@ impl<'a> Parser<'a> {
             return json_text_array_subquery(&query)
                 .ok_or_else(|| ParseError::new("unsupported ARRAY SELECT projection", start));
         }
-
         if function_name.eq_ignore_ascii_case("EXTRACT")
             && matches!(self.peek(), Token::Ident(_) | Token::String(_))
             && matches!(self.peek_next()?, Token::From)
@@ -840,7 +828,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
         if function_name.eq_ignore_ascii_case("make_interval")
             && matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("secs"))
             && matches!(self.peek_next()?, Token::FatArrow)
@@ -855,7 +842,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
         if function_name.eq_ignore_ascii_case("CAST") {
             let inner = self.parse_expr_prec(0)?;
             self.expect(Token::As)?;
@@ -866,7 +852,6 @@ impl<'a> Parser<'a> {
             }
             return Ok(expression);
         }
-
         if function_name.eq_ignore_ascii_case("GEO_WITHIN") {
             let column = self.parse_geo_column_expr()?;
             self.expect(Token::Comma)?;
@@ -879,7 +864,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         if function_name.eq_ignore_ascii_case("POLYGON") {
             let args = self.parse_polygon_vertex_args()?;
             self.expect(Token::RParen)?;
@@ -890,7 +874,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         if function_name.eq_ignore_ascii_case("TRIM") {
             let (name, args) = self.parse_trim_expr_args()?;
             self.expect(Token::RParen)?;
@@ -901,7 +884,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         if function_name.eq_ignore_ascii_case("POSITION") {
             let args = self.parse_position_expr_args()?;
             self.expect(Token::RParen)?;
@@ -912,7 +894,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         if function_name.eq_ignore_ascii_case("SUBSTRING") {
             let args = self.parse_substring_expr_args()?;
             self.expect(Token::RParen)?;
@@ -923,7 +904,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         if function_name.eq_ignore_ascii_case("ARRAY_AGG") {
             let distinct = self.consume(&Token::Distinct)?;
             let input = self.parse_expr_prec(0)?;
@@ -997,7 +977,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         if function_name.eq_ignore_ascii_case("CONFIG") || function_name.eq_ignore_ascii_case("KV")
         {
             let mut args = Vec::new();
@@ -1655,7 +1634,6 @@ impl<'a> Parser<'a> {
                 true,
             ));
         }
-
         if self.consume(&Token::In)? {
             self.expect(Token::LParen)?;
             let mut values = Vec::new();

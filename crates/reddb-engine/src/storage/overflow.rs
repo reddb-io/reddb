@@ -357,12 +357,10 @@ mod tests {
     fn overflow_read_uses_borrowed_pages_with_zero_hot_clones_and_exact_payloads() {
         let (_guard, pager) = make_pager("borrowed-read");
         let chain = OverflowChain::new(&pager);
-
         for size in [0usize, 1, 8_192, 40_000, 160_000] {
             let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
             let (head, total_len) = chain.store(&payload).expect("store overflow chain");
             assert_eq!(total_len, size as u64);
-
             assert_eq!(chain.read(head, total_len).expect("warm read"), payload);
             let clones_before = owned_page_clone_hits_total();
             let borrowed_before = borrowed_page_stats_snapshot();
@@ -381,7 +379,6 @@ mod tests {
                 borrowed_after.borrowed_hits_total > borrowed_before.borrowed_hits_total,
                 "overflow read of {size} B must record zero-copy borrowed page hits"
             );
-
             if total_len > 0 {
                 assert!(matches!(
                     chain.read(head, total_len - 1),
@@ -401,7 +398,6 @@ mod tests {
     fn overflow_read_and_free_preserve_cycle_and_type_validation() {
         let (_guard, pager) = make_pager("cycle-type");
         let chain = OverflowChain::new(&pager);
-
         let non_ovf = pager.allocate_page(PageType::BTreeLeaf).expect("alloc");
         let non_ovf_id = non_ovf.page_id();
         pager.write_page(non_ovf_id, non_ovf).expect("write");
@@ -413,7 +409,6 @@ mod tests {
             chain.free(non_ovf_id),
             Err(OverflowError::InvalidHead { page_id }) if page_id == non_ovf_id
         ));
-
         let mut cyc = pager.allocate_page(PageType::Overflow).expect("alloc ovf");
         let cyc_id = cyc.page_id();
         write_chain_header(&mut cyc, cyc_id, 16);

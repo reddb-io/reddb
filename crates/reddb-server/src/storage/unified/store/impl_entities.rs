@@ -278,7 +278,6 @@ impl UnifiedStore {
                 .entry(collection.to_string())
                 .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
             let root_before = btree.root_page_id();
-
             btree.upsert_batch_sorted(&serialized).map_err(|e| {
                 StoreError::Io(std::io::Error::other(format!("B-tree upsert error: {}", e)))
             })?;
@@ -1084,7 +1083,6 @@ impl UnifiedStore {
                 .remove(name)
                 .ok_or_else(|| StoreError::CollectionNotFound(name.to_string()))?
         };
-
         let mut entity_ids: Vec<EntityId> = Vec::new();
         manager.for_each_entity(|entity| {
             entity_ids.push(entity.id);
@@ -1170,11 +1168,9 @@ impl UnifiedStore {
 
         let id = manager.insert(entity)?;
         self.register_entity_id(id);
-
         if let Some(ref label) = graph_node_label {
             self.update_graph_label_index(collection, label, id);
         }
-
         let mut registry_dirty = false;
         let immutable = self.immutable_paged_base()?;
         if let Some(pager) = self
@@ -1200,13 +1196,11 @@ impl UnifiedStore {
                 registry_dirty = root_before != btree.root_page_id();
             }
         }
-
         if self.config.auto_index_refs {
             if let Some(entity) = manager.get(id) {
                 self.index_cross_refs(&entity, collection)?;
             }
         }
-
         if self.pager.is_some() || self.config.embedded_wal_path.is_some() {
             let actions = manager
                 .get(id)
@@ -1267,7 +1261,6 @@ impl UnifiedStore {
         let n = entities.len();
         let manager = self.get_or_create_collection(collection);
         let t_get_coll = t_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-
         let t0 = trace.then(std::time::Instant::now);
         let n_missing_entity_ids = entities.iter().filter(|e| e.id.raw() == 0).count() as u64;
         let n_missing_row_ids = entities
@@ -1305,7 +1298,6 @@ impl UnifiedStore {
             entity.ensure_table_logical_id();
         }
         let t_assign_ids = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-
         let graph_labels: Vec<(String, EntityId)> = entities
             .iter()
             .filter_map(|e| match &e.kind {
@@ -1313,7 +1305,6 @@ impl UnifiedStore {
                 _ => None,
             })
             .collect();
-
         let t0 = trace.then(std::time::Instant::now);
         let ids = manager.bulk_insert(entities)?;
         super::commit::note_deferred_insert(collection, &ids);
@@ -1363,7 +1354,6 @@ impl UnifiedStore {
             && !Self::deferred_store_wal_capture_active()
             && !immutable_base
             && self.pager.is_some();
-
         let t0 = trace.then(std::time::Instant::now);
         let mut serialized_btree: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
         let mut serialized_wal_only: Option<Vec<Vec<u8>>> = None;
@@ -1421,11 +1411,9 @@ impl UnifiedStore {
             }
         }
         let t_serialize = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-
         for (label, entity_id) in &graph_labels {
             self.update_graph_label_index(collection, label, *entity_id);
         }
-
         let mut t_btree_lock = std::time::Duration::ZERO;
         let mut t_btree_insert = std::time::Duration::ZERO;
         let mut t_flush = std::time::Duration::ZERO;
@@ -1451,7 +1439,6 @@ impl UnifiedStore {
                 t_flush = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
             }
         }
-
         let actions = if let Some(records) = serialized_wal_only {
             vec![StoreWalAction::BulkUpsertEntityRecords {
                 collection: collection.to_string(),
@@ -1559,7 +1546,6 @@ impl UnifiedStore {
         });
         Ok((ids, row_action))
     }
-
     #[allow(clippy::type_complexity)]
     pub(crate) fn bulk_insert_preframed_enqueued(
         &self,
@@ -1732,7 +1718,6 @@ impl UnifiedStore {
         }
         Ok(id)
     }
-
     #[allow(clippy::type_complexity)]
     pub(crate) fn insert_auto_enqueued(
         &self,
@@ -1751,7 +1736,6 @@ impl UnifiedStore {
     > {
         self.insert_auto_enqueued_with_metadata(collection, entity, None)
     }
-
     #[allow(clippy::type_complexity)]
     fn insert_auto_enqueued_with_metadata(
         &self,
@@ -1791,7 +1775,6 @@ impl UnifiedStore {
             }
         }
         entity.ensure_table_logical_id();
-
         let graph_node_label: Option<String> = if let EntityKind::GraphNode(ref node) = entity.kind
         {
             Some(node.label.clone())
@@ -1801,12 +1784,10 @@ impl UnifiedStore {
         self.resident
             .context_index
             .index_entity(collection, &entity);
-
         let persist_record = self.pager.is_some() || self.config.embedded_wal_path.is_some();
         if self.config.auto_index_refs {
             self.index_cross_refs(&entity, collection)?;
         }
-
         let paged_btree = if persist_record
             && !Self::deferred_store_wal_capture_active()
             && !self.immutable_paged_base()?
@@ -1834,11 +1815,9 @@ impl UnifiedStore {
         if let Some(metadata) = metadata {
             manager.set_metadata(id, metadata)?;
         }
-
         if let Some(ref label) = graph_node_label {
             self.update_graph_label_index(collection, label, id);
         }
-
         let mut registry_dirty = false;
         if let (Some(btree), Some(record)) = (paged_btree.as_ref(), serialized_record.as_ref()) {
             let root_before = btree.root_page_id();
@@ -1852,7 +1831,6 @@ impl UnifiedStore {
             registry_dirty = root_before != btree.root_page_id();
         }
         drop(persist_fence);
-
         if self.pager.is_some() || self.config.embedded_wal_path.is_some() {
             let actions = serialized_record
                 .map(|record| {
@@ -1936,7 +1914,6 @@ impl UnifiedStore {
             }
         }
         entity.ensure_table_logical_id();
-
         let graph_node_label: Option<String> = if let EntityKind::GraphNode(ref node) = entity.kind
         {
             Some(node.label.clone())
@@ -1946,12 +1923,10 @@ impl UnifiedStore {
         self.resident
             .context_index
             .index_entity(collection, &entity);
-
         let persist_record = self.pager.is_some() || self.config.embedded_wal_path.is_some();
         if self.config.auto_index_refs {
             self.index_cross_refs(&entity, collection)?;
         }
-
         let paged_btree = if persist_record
             && !Self::deferred_store_wal_capture_active()
             && !self.immutable_paged_base()?
@@ -1983,7 +1958,6 @@ impl UnifiedStore {
         if let Some(ref label) = graph_node_label {
             self.update_graph_label_index(collection, label, id);
         }
-
         let mut registry_dirty = false;
         if let (Some(btree), Some(record)) = (paged_btree.as_ref(), serialized_record.as_ref()) {
             let root_before = btree.root_page_id();
@@ -2589,7 +2563,6 @@ impl UnifiedStore {
         if !deleted {
             return Ok(false);
         }
-
         let mut registry_dirty = false;
         if self.pager.is_some() && !self.is_read_only() && !self.immutable_paged_base()? {
             let btree_indices = self.btree_indices.read();
@@ -2600,9 +2573,7 @@ impl UnifiedStore {
                 registry_dirty = root_before != btree.root_page_id();
             }
         }
-
         self.unindex_cross_refs(id)?;
-
         self.remove_from_graph_label_index(collection, id);
 
         if registry_dirty {
@@ -2723,7 +2694,6 @@ impl UnifiedStore {
             return Ok(Vec::new());
         }
         let _publication = self.vault_publication_lock.lock();
-
         self.resident
             .entity_cache
             .remove_many(ids.iter().map(|id| id.raw()));
@@ -2740,7 +2710,6 @@ impl UnifiedStore {
         if deleted_ids.is_empty() {
             return Ok(deleted_ids);
         }
-
         let mut registry_dirty = false;
         let mut updated_tree = false;
         if !defer_paged_btree_rebuild
@@ -2961,7 +2930,6 @@ impl UnifiedStore {
 
             if let Some(entity) = self.get(&target_collection, target_id) {
                 results.push((entity, current_depth, ref_type));
-
                 self.expand_refs_recursive(
                     target_id,
                     max_depth,

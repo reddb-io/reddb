@@ -562,7 +562,6 @@ fn dispatch_method(
             ))?;
             let tx_id = tx.tx_id;
             let op_count = tx.write_set.len();
-
             let replay: Result<(u64, usize), (usize, String)> = (|| {
                 runtime
                     .execute_query("BEGIN")
@@ -647,7 +646,6 @@ fn dispatch_method(
                 .map(|n| n as usize)
                 .unwrap_or(DEFAULT_CURSOR_BATCH_SIZE)
                 .clamp(1, MAX_CURSOR_BATCH_SIZE);
-
             let (rows, done, remaining) = {
                 let cursor = session.cursor_mut(cursor_id).ok_or((
                     error_code::CURSOR_NOT_FOUND,
@@ -758,7 +756,6 @@ fn dispatch_method(
                 error_code::INVALID_PARAMS,
                 "missing 'sql' string".to_string(),
             ))?;
-
             let bind_values: Vec<ParamValue> = params
                 .get("params")
                 .map(|v| {
@@ -793,7 +790,6 @@ fn dispatch_method(
         }
 
         "sync.row.v1" => sync::reconcile(runtime, session, params),
-
         "prepare" => {
             let sql = params.get("sql").and_then(Value::as_str).ok_or((
                 error_code::INVALID_PARAMS,
@@ -828,7 +824,6 @@ fn dispatch_method(
                     error_code::INVALID_PARAMS,
                     "missing 'prepared_id'".to_string(),
                 ))?;
-
             let binds_json: Vec<Value> = params
                 .get("binds")
                 .and_then(Value::as_array)
@@ -923,7 +918,6 @@ fn dispatch_method(
                 return bulk_insert_graph(runtime, collection, &objects)
                     .map_err(|e| (error_code::QUERY_ERROR, e.to_string()));
             }
-
             let outputs = runtime
                 .create_rows_batch(CreateRowsBatchInput {
                     collection: collection.to_string(),
@@ -1017,7 +1011,6 @@ fn dispatch_method(
             let _ = runtime.checkpoint();
             Ok(Value::Null)
         }
-
         "auth.login"
         | "auth.whoami"
         | "auth.change_password"
@@ -1868,7 +1861,6 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"INSERT INTO emb (id, name) VALUES (1, 'x')"}}"#,
         );
         assert!(resp.contains("\"result\""), "got: {resp}");
-
         let (resp, _) = b.handle(
             r#"{"jsonrpc":"2.0","id":4,"method":"query","params":{"sql":"SELECT id, name FROM emb"}}"#,
         );
@@ -2665,7 +2657,6 @@ mod tests {
         );
         assert!(query.contains("\"alice\""), "got: {query}");
         assert!(query.contains("\"bob\""), "got: {query}");
-
         let resp = handle(
             &rt,
             r#"{"jsonrpc":"2.0","id":4,"method":"bulk_insert","params":{"collection":"social","payloads":[{"label":"User","properties":{"name":"eve"},"age":3}]}}"#,
@@ -2961,7 +2952,6 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":3,"method":"prepare","params":{"sql":"SELECT n FROM ps_test WHERE n = 42"}}"#,
             );
             assert!(prep.contains("\"prepared_id\""), "prepare response: {prep}");
-
             let id: u64 = {
                 let v: crate::json::Value = crate::json::from_str(&prep).expect("json");
                 let result = v.get("result").expect("result");
@@ -2970,7 +2960,6 @@ mod tests {
                     .and_then(|n| n.as_f64())
                     .expect("prepared_id") as u64
             };
-
             let exec = call(&format!(
                 r#"{{"jsonrpc":"2.0","id":4,"method":"execute_prepared","params":{{"prepared_id":{id},"binds":[42]}}}}"#
             ));

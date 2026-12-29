@@ -401,7 +401,6 @@ fn materializes_one_row_per_group_not_per_input() {
         stream.len(),
         groups,
     );
-
     let mut by_group: Vec<(i64, i64, f64)> = stream
         .into_iter()
         .map(|r| match (r.group_key, &r.aggregate_values[..]) {

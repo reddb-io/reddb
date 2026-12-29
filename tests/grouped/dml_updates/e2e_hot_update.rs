@@ -33,9 +33,7 @@ fn update_non_indexed_column_preserves_index_on_indexed_column() {
         "INSERT INTO users (id, email, score) VALUES \
          (1, 'a@x', 100), (2, 'b@x', 200)",
     );
-
     exec(&rt, "UPDATE users SET score = 999 WHERE id = 1");
-
     let r = rt
         .execute_query("SELECT id, score FROM users WHERE email = 'a@x'")
         .unwrap();
@@ -53,9 +51,7 @@ fn update_indexed_column_still_consistent() {
         &rt,
         "INSERT INTO users (id, email) VALUES (1, 'a@x'), (2, 'b@x')",
     );
-
     exec(&rt, "UPDATE users SET email = 'NEW@x' WHERE id = 1");
-
     let r = rt
         .execute_query("SELECT id FROM users WHERE email = 'a@x'")
         .unwrap();

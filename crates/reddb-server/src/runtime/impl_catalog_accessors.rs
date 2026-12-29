@@ -57,7 +57,6 @@ impl RedDBRuntime {
         }
         pool.total_checkouts += 1;
         drop(pool);
-
         self.inner.node_load_telemetry.record_connect();
 
         Ok(RuntimeConnection {
@@ -792,7 +791,6 @@ impl RedDBRuntime {
         catalog
             .index_statuses
             .retain(|status| shown(status.collection.as_deref()));
-
         catalog
             .graph_projection_statuses
             .retain(|status| shown(status.source.as_deref()));
@@ -1590,7 +1588,6 @@ pub(super) mod checkpoint_cut_test {
                 Some(&reddb_types::Value::Integer(expected_s))
             );
         }
-
         let scrub = crate::storage::compact::scrub_paged(&path)
             .expect("scrub_paged immediately after checkpoint()");
         assert!(
@@ -1600,7 +1597,6 @@ pub(super) mod checkpoint_cut_test {
         );
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
-
         {
             let rt = open(&path);
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")

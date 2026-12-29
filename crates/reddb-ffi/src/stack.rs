@@ -205,7 +205,6 @@ fn remaining_stack_bytes() -> Option<usize> {
 fn remaining_stack_bytes() -> Option<usize> {
     use std::cell::Cell;
     use std::ffi::{c_int, c_void};
-
     #[repr(C)]
     struct RawPthreadAttr {
         words: [usize; 16],

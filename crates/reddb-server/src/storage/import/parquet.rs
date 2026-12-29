@@ -100,7 +100,6 @@ impl ParquetReader {
         let mut file = File::open(path.as_ref()).map_err(|e| ParquetError::Io(e.to_string()))?;
 
         let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
-
         let mut magic_start = [0u8; 4];
         file.read_exact(&mut magic_start)
             .map_err(|e| ParquetError::Io(e.to_string()))?;
@@ -109,7 +108,6 @@ impl ParquetReader {
                 "Invalid Parquet magic at start".to_string(),
             ));
         }
-
         file.seek(SeekFrom::End(-4))
             .map_err(|e| ParquetError::Io(e.to_string()))?;
         let mut magic_end = [0u8; 4];
@@ -120,14 +118,12 @@ impl ParquetReader {
                 "Invalid Parquet magic at end".to_string(),
             ));
         }
-
         file.seek(SeekFrom::End(-8))
             .map_err(|e| ParquetError::Io(e.to_string()))?;
         let mut footer_len_bytes = [0u8; 4];
         file.read_exact(&mut footer_len_bytes)
             .map_err(|e| ParquetError::Io(e.to_string()))?;
         let footer_len = u32::from_le_bytes(footer_len_bytes) as u64;
-
         let footer_start = file_size - 8 - footer_len;
         file.seek(SeekFrom::Start(footer_start))
             .map_err(|e| ParquetError::Io(e.to_string()))?;
@@ -135,12 +131,10 @@ impl ParquetReader {
         let mut footer = vec![0u8; footer_len as usize];
         file.read_exact(&mut footer)
             .map_err(|e| ParquetError::Io(e.to_string()))?;
-
         let (columns, num_rows) = self.parse_footer(&footer)?;
 
         let columns_read = columns.len();
         let mut rows_imported = 0;
-
         let max_rows = self.config.max_rows.unwrap_or(num_rows);
         let rows_to_read = max_rows.min(num_rows);
 
@@ -164,7 +158,6 @@ impl ParquetReader {
                 let values = self.decode_column(&data, col, rows_to_read)?;
                 column_data.insert(col.name.clone(), values);
             }
-
             for row_idx in 0..rows_to_read {
                 let mut named: HashMap<String, Value> = HashMap::new();
 
@@ -215,7 +208,6 @@ impl ParquetReader {
             let field_type = data[0] & 0x0F;
             if field_type == 5 && data.len() >= 5 {}
         }
-
         let mut i = 0;
         while i + 10 < data.len() {
             if data[i] == 0x16 || data[i] == 0x26 {
@@ -229,7 +221,6 @@ impl ParquetReader {
 
             i += 1;
         }
-
         if columns.is_empty() {
             let mut text_start = None;
             for (idx, &b) in data.iter().enumerate() {
@@ -258,7 +249,6 @@ impl ParquetReader {
                 }
             }
         }
-
         if num_rows == 0 {
             num_rows = 1000;
         }

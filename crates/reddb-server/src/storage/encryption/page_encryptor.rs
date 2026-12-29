@@ -44,9 +44,7 @@ mod tests {
         let plaintext = b"This is a secret page content.";
 
         let encrypted = encryptor.encrypt(page_id, plaintext);
-
         assert_eq!(encrypted.len(), plaintext.len() + OVERHEAD);
-
         let decrypted = encryptor.decrypt(page_id, &encrypted).unwrap();
         assert_eq!(decrypted, plaintext);
     }
@@ -58,7 +56,6 @@ mod tests {
 
         let plaintext = b"content";
         let encrypted = encryptor.encrypt(100, plaintext);
-
         let result = encryptor.decrypt(101, &encrypted);
         assert!(result.is_err());
     }
@@ -70,7 +67,6 @@ mod tests {
 
         let plaintext = b"content";
         let mut encrypted = encryptor.encrypt(100, plaintext);
-
         let last = encrypted.len() - 1;
         encrypted[last] ^= 1;
 

@@ -33,19 +33,15 @@ impl VectorExecutor {
 
     pub fn execute(&self, query: &VectorQuery) -> Result<UnifiedResult, ExecutionError> {
         let start = std::time::Instant::now();
-
         let query_vector = self.resolve_vector_source(&query.query_vector)?;
-
         let collection = self.vector_store.get(&query.collection).ok_or_else(|| {
             ExecutionError::new(format!("Vector collection not found: {}", query.collection))
         })?;
-
         let search_results = collection.search_with_filter(
             &query_vector,
             query.k,
             effective_vector_filter(query).as_ref(),
         );
-
         let mut result = UnifiedResult::with_columns(vec![
             "id".to_string(),
             "distance".to_string(),
@@ -58,7 +54,6 @@ impl VectorExecutor {
         if query.include_metadata {
             result.columns.push("metadata".to_string());
         }
-
         for sr in search_results {
             if let Some(threshold) = query.threshold {
                 if sr.distance > threshold {
@@ -67,15 +62,12 @@ impl VectorExecutor {
             }
 
             let mut record = UnifiedRecord::new();
-
             let mut vsr = VectorSearchResult::new(sr.id, &query.collection, sr.distance);
-
             if query.include_vectors {
                 if let Some(vec_data) = sr.vector {
                     vsr = vsr.with_vector(vec_data);
                 }
             }
-
             if query.include_metadata {
                 if let Some(ref meta_entry) = sr.metadata {
                     let mut meta_map: HashMap<String, Value> = HashMap::new();
@@ -94,17 +86,14 @@ impl VectorExecutor {
                     vsr = vsr.with_metadata(meta_map);
                 }
             }
-
             if let Some(ref unified) = self.unified_index {
                 if let Some(node_id) = unified.get_vector_node(&query.collection, sr.id) {
                     vsr = vsr.with_linked_node(node_id);
                 }
-
                 if let Some(row_key) = unified.get_vector_row(&query.collection, sr.id) {
                     vsr = vsr.with_linked_row(&row_key.table, row_key.row_id);
                 }
             }
-
             record.set_arc(Arc::from("id"), Value::Integer(sr.id as i64));
             record.set_arc(Arc::from("distance"), Value::Float(sr.distance as f64));
             record.set_arc(
@@ -115,7 +104,6 @@ impl VectorExecutor {
             record.vector_results.push(vsr);
             result.push(record);
         }
-
         result.stats = QueryStats {
             nodes_scanned: 0,
             edges_scanned: 0,
@@ -220,14 +208,11 @@ impl InMemoryVectorExecutor {
         meta: Option<HashMap<String, MetadataValue>>,
     ) {
         let dim = vector.len();
-
         self.vectors
             .insert((collection.to_string(), id), vector.clone());
-
         if let Some(m) = meta {
             self.metadata.insert((collection.to_string(), id), m);
         }
-
         let index = self
             .indexes
             .entry(collection.to_string())
@@ -248,7 +233,6 @@ impl InMemoryVectorExecutor {
 
     pub fn execute(&self, query: &VectorQuery) -> Result<UnifiedResult, ExecutionError> {
         let start = std::time::Instant::now();
-
         let query_vector = match &query.query_vector {
             VectorSource::Literal(v) => v.clone(),
             VectorSource::Reference {
@@ -269,13 +253,11 @@ impl InMemoryVectorExecutor {
         };
 
         let metric = query.metric.unwrap_or(DistanceMetric::L2);
-
         let mut result = UnifiedResult::with_columns(vec![
             "id".to_string(),
             "distance".to_string(),
             "collection".to_string(),
         ]);
-
         let search_results: Vec<(u64, f32)> =
             if let Some(index) = self.indexes.get(&query.collection) {
                 let mut results: Vec<_> = index
@@ -300,7 +282,6 @@ impl InMemoryVectorExecutor {
                     continue;
                 }
             }
-
             if let Some(ref filter) = query.filter {
                 let key = (query.collection.clone(), vector_id);
                 let matches = match self.metadata.get(&key) {
@@ -320,7 +301,6 @@ impl InMemoryVectorExecutor {
                     vsr = vsr.with_vector(vec.clone());
                 }
             }
-
             if query.include_metadata {
                 if let Some(meta) = self.metadata.get(&(query.collection.clone(), vector_id)) {
                     let meta_map: HashMap<String, Value> = meta
@@ -330,7 +310,6 @@ impl InMemoryVectorExecutor {
                     vsr = vsr.with_metadata(meta_map);
                 }
             }
-
             if let Some(ref unified) = self.unified_index {
                 if let Some(node_id) = unified.get_vector_node(&query.collection, vector_id) {
                     vsr = vsr.with_linked_node(node_id);
@@ -350,7 +329,6 @@ impl InMemoryVectorExecutor {
             record.vector_results.push(vsr);
             result.push(record);
         }
-
         result.stats = QueryStats {
             nodes_scanned: 0,
             edges_scanned: 0,
@@ -554,7 +532,6 @@ mod tests {
     #[test]
     fn test_in_memory_vector_search() {
         let mut executor = InMemoryVectorExecutor::new();
-
         executor.add_vector("test", 1, vec![1.0, 0.0, 0.0], None);
         executor.add_vector("test", 2, vec![0.0, 1.0, 0.0], None);
         executor.add_vector("test", 3, vec![0.0, 0.0, 1.0], None);
@@ -575,7 +552,6 @@ mod tests {
 
         let result = executor.execute(&query).unwrap();
         assert_eq!(result.len(), 2);
-
         let first = &result.records[0];
         assert_eq!(first.get("id"), Some(&Value::Integer(1)));
     }
@@ -602,7 +578,6 @@ mod tests {
         executor.add_vector("vulns", 1, vec![1.0, 0.0], Some(meta1));
         executor.add_vector("vulns", 2, vec![0.9, 0.1], Some(meta2));
         executor.add_vector("vulns", 3, vec![0.8, 0.2], Some(meta3));
-
         let query = VectorQuery {
             mode: Default::default(),
             alias: None,
@@ -620,7 +595,6 @@ mod tests {
         };
 
         let result = executor.execute(&query).unwrap();
-
         assert_eq!(result.len(), 1);
         assert_eq!(result.records[0].get("id"), Some(&Value::Integer(1)));
     }
@@ -646,7 +620,6 @@ mod tests {
         };
 
         let result = executor.execute(&query).unwrap();
-
         assert_eq!(result.len(), 1);
     }
 

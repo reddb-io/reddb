@@ -269,7 +269,6 @@ mod tests {
     fn test_delta_compression_ratio() {
         let timestamps: Vec<u64> = (0..1000).map(|i| 1_000_000 + i * 1000).collect();
         let encoded = delta_encode_timestamps(&timestamps);
-
         for &dod in &encoded[2..] {
             assert_eq!(dod, 0, "Regular intervals should have zero delta-of-delta");
         }
@@ -287,7 +286,6 @@ mod tests {
     fn test_xor_compression_similar_values() {
         let values: Vec<f64> = (0..100).map(|i| 95.0 + (i as f64) * 0.01).collect();
         let encoded = xor_encode_values(&values);
-
         let zero_xors = encoded[1..].iter().filter(|&&x| x == 0).count();
         let _ = zero_xors;
     }

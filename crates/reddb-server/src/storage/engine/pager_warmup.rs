@@ -287,26 +287,22 @@ mod tests {
         let encoded = encode_warmup_manifest(500, false, &[120, 70, 90, 70, 3, 600, 88]);
         let decoded = decode_warmup_manifest(&encoded).expect("valid manifest");
         assert_eq!(decoded, vec![70, 88, 90, 120]);
-
         let mut flipped = encoded.clone();
         flipped[25] ^= 0x01;
         assert_eq!(
             decode_warmup_manifest(&flipped),
             Err(WarmupDecodeError::ChecksumMismatch)
         );
-
         assert_eq!(
             decode_warmup_manifest(&encoded[..encoded.len() - 3]),
             Err(WarmupDecodeError::LengthMismatch)
         );
-
         let mut bad_magic = encoded.clone();
         bad_magic[0] = b'X';
         assert_eq!(
             decode_warmup_manifest(&bad_magic),
             Err(WarmupDecodeError::BadMagic)
         );
-
         let mut unsorted = encoded.clone();
         unsorted[WARMUP_MANIFEST_HEADER_LEN..WARMUP_MANIFEST_HEADER_LEN + 4]
             .copy_from_slice(&120u32.to_le_bytes());
@@ -352,7 +348,6 @@ mod tests {
             assert!(saved >= 10, "expected >= 10 hot pages saved, got {saved}");
         }
         assert!(warmup_manifest_path(&db_path).exists());
-
         let before = warmup_manifest_stats_snapshot();
         {
             let reopened = Pager::open(
@@ -368,7 +363,6 @@ mod tests {
             assert!(after.loads_total > before.loads_total);
             assert!(after.pages_prewarmed_total >= before.pages_prewarmed_total + 10);
             assert!(after.bytes_prewarmed_total > before.bytes_prewarmed_total);
-
             for (idx, &id) in allocated[..10].iter().enumerate() {
                 let (page, was_hit) = reopened.read_page_observed(id).expect("prewarmed read");
                 assert!(
@@ -381,7 +375,6 @@ mod tests {
                 );
             }
         }
-
         fs::write(warmup_manifest_path(&db_path), b"CORRUPTED_WARMUP_GARBAGE")
             .expect("corrupt manifest");
         let pre_corrupt = warmup_manifest_stats_snapshot();
@@ -406,7 +399,6 @@ mod tests {
                 0
             );
         }
-
         let valid_bytes = encode_warmup_manifest(500, false, &allocated[..10]);
         write_warmup_manifest_atomic(&db_path, &valid_bytes).expect("restore valid manifest");
         {

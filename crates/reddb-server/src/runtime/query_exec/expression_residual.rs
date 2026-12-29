@@ -243,7 +243,6 @@ mod tests {
     use super::EXPRESSION_RESIDUAL_READS;
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
-
     const BASE: &str = "environment = 'stg' AND park_id = 'p1' \
                         AND completed_at IS NULL AND streamed_at IS NOT NULL";
 

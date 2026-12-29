@@ -70,7 +70,6 @@ fn create_document_rejects_reserved_top_level_body_fields() {
         .expect_err("reserved document field should fail");
 
     assert_reserved_error(&err.to_string(), "rtenant", "document 'reserved_docs'");
-
     EntityUseCases::new(&rt)
         .create_document(CreateDocumentInput {
             collection: "reserved_docs".to_string(),
@@ -142,7 +141,6 @@ fn graph_payloads_reject_reserved_top_level_properties() {
         .execute_query("INSERT INTO reserved_graph NODE (label, rkind) VALUES ('host-a', 'host')")
         .expect_err("reserved node property should fail");
     assert_reserved_error(&node_err.to_string(), "rkind", "node 'reserved_graph'");
-
     rt.execute_query(
         "INSERT INTO reserved_graph NODE (label, kind, name) VALUES ('a', 'host', 'A')",
     )

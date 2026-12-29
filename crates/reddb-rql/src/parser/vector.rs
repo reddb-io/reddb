@@ -10,14 +10,11 @@ impl<'a> Parser<'a> {
     pub fn parse_vector_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Vector)?;
         self.expect(Token::Search)?;
-
         let collection = self.parse_collection_name()?;
-
         self.expect(Token::Similar)?;
         self.expect(Token::To)?;
 
         let query_vector = self.parse_vector_operand()?;
-
         let mut mode = None;
         let mut filter: Option<MetadataFilter> = None;
         let mut metric: Option<DistanceMetric> = None;
@@ -25,7 +22,6 @@ impl<'a> Parser<'a> {
         let mut include_vectors = false;
         let mut include_metadata = false;
         let mut k: usize = 10;
-
         loop {
             if self.consume(&Token::Where)? {
                 filter = Some(self.parse_vector_where()?);
@@ -250,9 +246,7 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), Token::Ident(name) if is_vector_geo_distance_function(name)) {
             return self.parse_metadata_geo_radius();
         }
-
         let field = self.expect_ident()?;
-
         if self.consume(&Token::Eq)? {
             let value = self.parse_metadata_value()?;
             Ok(MetadataFilter::Eq(field, value))

@@ -384,7 +384,6 @@ async fn the_role_decides_over_columns_until_the_first_policy() {
 
     server.as_root("GRANT UNMASK ON TABLE cards TO other").await;
     check(&mut ways, "UNMASK for another user", |_| true, |_| true).await;
-
     server.as_root("GRANT SELECT ON TABLE shops TO other").await;
     let admin = |role| role == Role::Admin;
     check(&mut ways, "SELECT for another user", admin, admin).await;
@@ -406,7 +405,6 @@ async fn a_denied_column_stays_closed_for_every_role() {
     server.policy(&format!("{allow},{deny}"));
     let mut ways = server.ways().await;
     check(&mut ways, "allowed by a policy", |_| true, |_| false).await;
-
     let server = Server::new();
     server
         .users

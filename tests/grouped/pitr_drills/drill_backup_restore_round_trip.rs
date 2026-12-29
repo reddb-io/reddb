@@ -31,7 +31,6 @@ fn round_trip_restore_replays_full_wal_history() {
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&wal_dir).unwrap();
     std::fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
-
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
     drop(primary);
@@ -57,7 +56,6 @@ fn round_trip_restore_replays_full_wal_history() {
         },
     )
     .unwrap();
-
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());
     let mut prev: Option<String> = None;
     let total_records: u64 = 10;
@@ -76,17 +74,13 @@ fn round_trip_restore_replays_full_wal_history() {
         prev = meta.sha256.clone();
         max_archived_lsn = max_archived_lsn.max(meta.lsn_end);
     }
-
     publish_unified_manifest_for_prefix(&LocalBackend, &snapshot_prefix).unwrap();
-
     std::fs::remove_file(&primary_path).unwrap();
     assert!(!primary_path.exists());
-
     let recovery = PointInTimeRecovery::new(Arc::new(LocalBackend), snapshot_prefix, wal_prefix);
     let result = recovery
         .restore_to(0, &restore_path)
         .expect("restore must succeed against intact chain");
-
     assert_eq!(result.snapshot_used, 1, "snapshot 1 must be used as base");
     assert_eq!(
         result.wal_segments_replayed, 2,
