@@ -94,6 +94,22 @@ kubectl create secret generic reddb-replication "${KEYS[@]}"
 Before you scale out, create a user and key for each new pod the same way and add the
 key to the Secret. Use `replication.credentials.existingSecret` for another Secret name.
 
+## Cluster storage
+
+Each cluster member mounts its own persistent volume at `/data`. Set
+`cluster.persistence.size` per member. With three members, the default
+`20Gi` requests three separate `20Gi` claims. Set `cluster.persistence.storageClass`
+to select a provisioner, or leave it empty to use the default StorageClass.
+Adding a member creates a new claim. The stateless router needs no data claim.
+
+Keep `cluster.persistence.enabled=true`. If an existing cluster uses
+`emptyDir`, preserve its data before replacing any pods. Migrate to a new
+persistent StatefulSet and verify the restored data before retiring the old one.
+Helm cannot convert temporary data into a persistent claim during an upgrade.
+
+Leave `storage.preset` and `storage.profile` unset to inherit the deployment
+mode. The chart rejects mixing cluster and serverless modes through these settings.
+
 ## Upgrading from 0.4.2
 
 - **`auth.enabled` now defaults to `true`.** An upgrade that relied on the old default

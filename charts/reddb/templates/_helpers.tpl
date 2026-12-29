@@ -321,6 +321,19 @@ Validate the deployment mode and fail-closed security contracts.
 {{- if and $profile (not (has $profile (list "embedded" "serverless" "primary-replica" "cluster"))) -}}
 {{- fail (printf "values.storage.profile is not supported (got %q)" $profile) -}}
 {{- end -}}
+{{- $storageModes := list .Values.mode $preset $profile -}}
+{{- if and (has "serverless" $storageModes) (has "cluster" $storageModes) -}}
+{{- fail "cluster and serverless cannot be combined: use the matching storage.preset and storage.profile or leave them unset" -}}
+{{- end -}}
+{{- if eq .Values.mode "cluster" -}}
+{{- if not (deepEqual .Values.cluster.persistence.enabled true) -}}
+{{- fail "mode=cluster requires cluster.persistence.enabled=true for a separate volume per member" -}}
+{{- end -}}
+{{- $size := toString .Values.cluster.persistence.size -}}
+{{- if not (and (regexMatch "^[+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([EPTGMK]i|[EPTGMkmun]|[eE][+-]?[0-9]+)?$" $size) (regexMatch "^[+0.]*[1-9]" $size)) -}}
+{{- fail "cluster.persistence.size must be a positive storage quantity per member, for example 20Gi" -}}
+{{- end -}}
+{{- end -}}
 {{- $packaging := default "" .Values.storage.packaging -}}
 {{- if and $packaging (not (has $packaging (list "single-file" "operational-directory"))) -}}
 {{- fail (printf "values.storage.packaging must be 'single-file' or 'operational-directory' (got %q)" $packaging) -}}
