@@ -108,7 +108,9 @@ persistent StatefulSet and verify the restored data before retiring the old one.
 Helm cannot convert temporary data into a persistent claim during an upgrade.
 
 Leave `storage.preset` and `storage.profile` unset to inherit the deployment
-mode. The chart rejects mixing cluster and serverless modes through these settings.
+mode. Helm rejects conflicting Cluster and Serverless settings, including literal
+topology, storage preset and storage profile overrides in `config.extraEnv` and
+`config.extraArgs`. Helm cannot inspect values resolved at runtime.
 
 ## Upgrading from 0.4.2
 

@@ -75,6 +75,7 @@ helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" >"${TMP}/cluster.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" --set cluster.replicaCount=5 \
+  --set-string cluster.persistence.enabled=true \
   --set cluster.persistence.storageClass=test-retain \
   --set cluster.persistence.size=16Gi >"${TMP}/cluster-five.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
@@ -130,6 +131,16 @@ for field in preset profile; do
   assert_template_fails 'cluster and serverless' \
     -f "${CHART}/ci/serverless-values.yaml" --set "storage.${field}=cluster"
 done
+
+for key in REDDB_TOPOLOGY REDDB_STORAGE_PRESET REDDB_STORAGE_PROFILE; do
+  assert_template_fails 'cluster and serverless' \
+    -f "${CHART}/ci/cluster-values.yaml" \
+    --set "config.extraEnv[0].name=${key},config.extraEnv[0].value=serverless"
+done
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/cluster-values.yaml" --set 'config.extraArgs[0]=--topology=serverless'
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/serverless-values.yaml" --set 'config.extraArgs={--storage-profile,cluster}'
 
 assert_grep 'name: smoke-reddb-cluster' "${TMP}/cluster.yaml"
 assert_grep 'name: REDDB_CLUSTER_PEERS' "${TMP}/cluster.yaml"

@@ -322,11 +322,27 @@ Validate the deployment mode and fail-closed security contracts.
 {{- fail (printf "values.storage.profile is not supported (got %q)" $profile) -}}
 {{- end -}}
 {{- $storageModes := list .Values.mode $preset $profile -}}
+{{- range .Values.config.extraEnv -}}
+{{- if has .name (list "REDDB_TOPOLOGY" "REDDB_STORAGE_PRESET" "REDDB_STORAGE_PROFILE") -}}
+{{- $storageModes = append $storageModes (lower (trim (toString .value))) -}}
+{{- end -}}
+{{- end -}}
+{{- $args := .Values.config.extraArgs -}}
+{{- range $i, $arg := $args -}}
+{{- $flag := splitn "=" 2 (toString $arg) -}}
+{{- if has $flag._0 (list "--topology" "--storage-preset" "--storage-profile") -}}
+{{- if contains "=" (toString $arg) -}}
+{{- $storageModes = append $storageModes (lower (trim $flag._1)) -}}
+{{- else if lt (add1 $i) (len $args) -}}
+{{- $storageModes = append $storageModes (lower (trim (toString (index $args (add1 $i))))) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if and (has "serverless" $storageModes) (has "cluster" $storageModes) -}}
-{{- fail "cluster and serverless cannot be combined: use the matching storage.preset and storage.profile or leave them unset" -}}
+{{- fail "cluster and serverless cannot be combined. Check mode, storage.preset, storage.profile, config.extraEnv and config.extraArgs" -}}
 {{- end -}}
 {{- if eq .Values.mode "cluster" -}}
-{{- if not (deepEqual .Values.cluster.persistence.enabled true) -}}
+{{- if ne (toString .Values.cluster.persistence.enabled) "true" -}}
 {{- fail "mode=cluster requires cluster.persistence.enabled=true for a separate volume per member" -}}
 {{- end -}}
 {{- $size := toString .Values.cluster.persistence.size -}}
