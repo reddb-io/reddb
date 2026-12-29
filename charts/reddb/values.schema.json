@@ -252,6 +252,11 @@
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" },
+            "existingClaim": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+            },
             "storageClass": { "type": "string" },
             "accessModes": { "type": "array", "items": { "type": "string" } },
             "size": { "type": "string" },

@@ -273,6 +273,21 @@ Validate the deployment mode and fail-closed security contracts.
 {{- if not (has .Values.mode (list "standalone" "serverless" "primary-replica" "cluster")) -}}
 {{- fail (printf "values.mode must be 'standalone', 'serverless', 'primary-replica', or 'cluster' (got %q)" .Values.mode) -}}
 {{- end -}}
+{{- if or (hasKey .Values.replica.persistence "existingClaim") (hasKey .Values.cluster.persistence "existingClaim") -}}
+{{- fail "Only primary.persistence.existingClaim is supported. Replicas and cluster members need separate claims." -}}
+{{- end -}}
+{{- $persistence := .Values.primary.persistence -}}
+{{- if $persistence.existingClaim -}}
+{{- if ne .Values.mode "standalone" -}}
+{{- fail "primary.persistence.existingClaim requires mode=standalone" -}}
+{{- end -}}
+{{- if not $persistence.enabled -}}
+{{- fail "primary.persistence.existingClaim requires primary.persistence.enabled=true" -}}
+{{- end -}}
+{{- if or $persistence.storageClass $persistence.annotations (ne $persistence.size "10Gi") (not (deepEqual $persistence.accessModes (list "ReadWriteOnce"))) -}}
+{{- fail "primary.persistence.existingClaim requires the defaults for storageClass, annotations, size and accessModes. Configure the existing PVC separately." -}}
+{{- end -}}
+{{- end -}}
 {{- if and .Values.config.file.enabled (not .Values.config.file.existingConfigMap) (empty .Values.config.file.inline) -}}
 {{- fail "config.file.enabled=true requires config.file.existingConfigMap or non-empty config.file.inline" -}}
 {{- end -}}

@@ -63,6 +63,31 @@ The chart generates the admin password. With the release name `reddb`, read it w
 kubectl get secret reddb-auth -o jsonpath='{.data.password}' | base64 -d
 ```
 
+## Use an existing claim for a standalone writer
+
+Set `primary.persistence.existingClaim` to the name of a PersistentVolumeClaim
+in the release namespace. The writer mounts it at `/data`. The chart leaves
+creation, resizing and deletion of the claim to its owner.
+
+```yaml
+mode: standalone
+primary:
+  persistence:
+    enabled: true
+    existingClaim: restored-data
+```
+
+Leave `storageClass`, `size`, `accessModes` and `annotations` at their defaults.
+Those settings configure new claims only. An empty `existingClaim` keeps the
+default behavior of creating a claim from the StatefulSet template.
+
+Before mounting a restored volume, stop the previous writer, verify the
+database path (default `/data/data.rdb`) and supply the original vault key.
+Only one writer may use the claim. Helm cannot verify its contents or ownership.
+Switching between a claim template and a named claim changes an immutable
+StatefulSet field. Plan a migration with a verified backup and a new
+StatefulSet before making that change.
+
 ## Replica credentials
 
 With auth on, each replica connects to the primary as its own user, named after its
@@ -234,5 +259,7 @@ python3 scripts/test-helm-release-boot.py --binary target/debug/red --rounds 5
 
 ```bash
 helm uninstall reddb
-kubectl delete pvc -l app.kubernetes.io/instance=reddb
 ```
+
+Review retained claims separately. Delete a claim only after verifying its
+owner and confirming that its data is no longer needed.
