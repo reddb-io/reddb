@@ -100,6 +100,9 @@ pub(super) fn bound_exploratory_select(
         let count = match bound {
             Some(ParamValue::Int64(n)) => u64::try_from(n).ok(),
             Some(ParamValue::UInt64(n)) => Some(n),
+            // JSON tool arguments may encode an integer as a floating-point
+            // number. Match the SQL binder's whole-number rule.
+            Some(ParamValue::Float64(n)) if n >= 0.0 && n.fract() == 0.0 => Some(n as u64),
             _ => None,
         };
         return count

@@ -1980,6 +1980,12 @@ mod tests {
         assert_eq!(probe(nested, &[]).unwrap(), format!("{nested}\nLIMIT 20"));
         let bound = "SELECT id FROM travelers WHERE id > $1 LIMIT $1";
         assert_eq!(probe(bound, &[crate::json!(10)]).unwrap(), bound);
+        assert_eq!(
+            probe(bound, &[crate::json::Value::Integer(20)]).unwrap(),
+            bound
+        );
+        assert!(probe(bound, &[crate::json!(10.5)]).is_err());
+        assert!(probe(bound, &[crate::json!(-1)]).is_err());
         assert!(probe(bound, &[crate::json!(21)]).is_err());
         let final_sql = format!("{sql} LIMIT 30");
         let PlanRouting::Execute { candidate, .. } =
