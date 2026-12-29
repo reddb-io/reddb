@@ -45,25 +45,83 @@ class RunnerPolicy(unittest.TestCase):
         workflow['on']['push']['branches'] = ['**']
         self.assertNotEqual(self.check_workflow(workflow, 'changesets.yml').returncode, 0)
 
-    def test_company_workers_only_receive_opted_in_main_contracts(self):
-        ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
-        routes = {name: job['runs-on'] for name, job in ci['jobs'].items()
-                  if 'reddb-public-linux-x64' in job.get('runs-on', '')}
-        self.assertEqual(set(routes), {'contract-matrix', 'docs-matrix'})
+    def test_release_behaviour_is_an_isolated_ci_component(self):
+        workflows = ROOT / '.github/workflows'
+        self.assertFalse((workflows / 'release-behaviour.yml').exists())
+        ci = yaml.safe_load((workflows / 'ci.yml').read_text())
+        inputs = ci[True]['workflow_dispatch']['inputs']
+        self.assertIn('release-behaviour', inputs['component']['options'])
+        self.assertEqual(inputs['component']['default'], 'none')
+        for name in ('tag', 'run', 'only'):
+            self.assertEqual(inputs[name]['default'], '')
+        jobs = ci['jobs']
+        check = jobs['standalone-release-behaviour']
+        self.assertEqual(check['permissions'], {'actions': 'read', 'contents': 'read'})
+        self.assertEqual(check['runs-on'], 'ubuntu-latest')
+        self.assertFalse(check['steps'][0]['with']['persist-credentials'])
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const {jobs, concurrency} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const evaluate = (expr, inputs, event_name) =>
+  vm.runInNewContext(expr.replace(/^\$\{\{|\}\}$/g, ''), {inputs, github: {event_name}});
+const selected = (inputs, event = 'workflow_dispatch') =>
+  Object.keys(jobs).filter(id => !jobs[id].needs && evaluate(jobs[id].if, inputs, event));
+const component = 'release-behaviour';
+assert.deepEqual(selected({}, 'schedule'), ['platforms']);
+assert.deepEqual(selected({component: 'none'}), ['platforms']);
+assert.deepEqual(selected({component, tag: 'v1.2.3'}), ['standalone-release-behaviour']);
+assert.deepEqual(selected({component, run: '123', only: 'restart'}), ['standalone-release-behaviour']);
+assert.deepEqual(selected({component, preview_platforms: true}), ['platforms']);
+assert.deepEqual(selected({component, server_libc: true}), ['server-libc']);
+const mode = concurrency.group.match(/\$\{\{ inputs\..*?\}\}/)[0];
+for (const flags of [{}, {full_ci: true}, {nano_only: true}])
+  assert.equal(evaluate(mode, {component, ...flags}), component);
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps(ci), text=True, check=True)
+
+    def test_company_workers_only_receive_small_main_jobs(self):
+        routes = {}
+        for workflow in ('ci', 'tests'):
+            jobs = yaml.safe_load((ROOT / f'.github/workflows/{workflow}.yml').read_text())['jobs']
+            routes.update({name: job['runs-on'] for name, job in jobs.items()
+                           if 'reddb-public-linux-x64' in job.get('runs-on', '')})
+        self.assertEqual(set(routes), {
+            'platforms', 'gate', 'serialization-lint', 'version-integrity', 'contract-matrix',
+            'docs-matrix', 'helm-chart', 'afk-validation-sidecar', 'tests', 'shards', 'report',
+        })
         self.assertNotIn('reddb-public-linux-x64', json.dumps(RELEASE))
         script = r"""
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-for (const route of Object.values(JSON.parse(require('node:fs').readFileSync(0, 'utf8')))) {
-  const run = (repository, ref, enabled) => vm.runInNewContext(route.slice(3, -2), {
-    github: {repository, ref}, vars: {REDDB_USE_PUBLIC_RUNNERS: enabled},
+const repo = 'reddb-io/reddb', main = 'refs/heads/main';
+const ci = repo + '/.github/workflows/ci.yml@' + main;
+for (const [job, route] of Object.entries(JSON.parse(require('node:fs').readFileSync(0, 'utf8')))) {
+  const run = (event_name, setting, options = {}) => vm.runInNewContext(route.slice(3, -2), {
+    github: {repository: repo, ref: main, workflow_ref: ci, event_name, ...options.github},
+    vars: {REDDB_NIGHTLY_RUNNERS: setting, REDDB_USE_PUBLIC_RUNNERS: options.contracts},
+    matrix: {shard: options.shard ?? 'unit-1'},
+    startsWith: (value, prefix) => String(value).startsWith(prefix),
   });
-  const repo = 'reddb-io/reddb', main = 'refs/heads/main';
-  assert.equal(run(repo, main, 'true'), 'reddb-public-linux-x64');
-  assert.equal(run(repo, main, ''), 'ubuntu-latest');
-  assert.equal(run('other/reddb', main, 'true'), 'ubuntu-latest');
-  assert.equal(run(repo, 'refs/pull/1/merge', 'true'), 'ubuntu-latest');
-  assert.equal(run(repo, 'refs/tags/v1.2.3', 'true'), 'ubuntu-latest');
+  const company = 'reddb-public-linux-x64';
+  const hosted = ['platforms', 'shards'].includes(job) ? 'ubuntu-24.04' : 'ubuntu-latest';
+  assert.equal(run('schedule', 'true'), company, job);
+  assert.equal(run('workflow_dispatch', 'trial'), company, job);
+  assert.equal(run('schedule', 'trial'), hosted, job);
+  assert.equal(run('workflow_dispatch', 'true'), hosted, job);
+  assert.equal(run('schedule', ''), hosted, job);
+  for (const event of ['pull_request', 'merge_group', 'push'])
+    assert.equal(run(event, 'true'), hosted, job);
+  for (const github of [{repository:'other/reddb'}, {ref:'refs/pull/1/merge'}, {ref:'refs/tags/v1.2.3'}])
+    assert.equal(run('schedule', 'true', {github, contracts:'true'}), hosted, job);
+  if (job === 'shards' || job === 'report')
+    assert.equal(run('workflow_dispatch', 'trial', {github:{workflow_ref:ci.replace('ci.yml','quick-checks.yml')}}), hosted);
+  if (job === 'shards') {
+    for (const shard of [1,2,3,4]) assert.equal(run('schedule', 'true', {shard}), hosted);
+    for (const shard of ['unit-1','unit-2','unit-3']) assert.equal(run('schedule', 'true', {shard}), company);
+  }
+  assert.equal(run('workflow_dispatch', '', {contracts:'true'}),
+    ['contract-matrix', 'docs-matrix'].includes(job) ? company : hosted, job);
 }
 """
         subprocess.run(['node', '-e', script], input=json.dumps(routes), text=True, check=True)

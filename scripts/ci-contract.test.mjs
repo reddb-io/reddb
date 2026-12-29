@@ -100,7 +100,7 @@ test("the nightly report waits for every job of the night", () => {
   for (const [id, block] of jobs) {
     const condition = block.match(/^    if: (.+)$/m)?.[1] ?? "";
     const other = id === "nightly-report" || id === "server-libc"
-      || /inputs\.component == '(browser|drivers|images)'/.test(condition)
+      || /inputs\.component == '(browser|drivers|images|release-behaviour)'/.test(condition)
       || (condition.includes("full_ci") && !condition.includes("'schedule'"));
     assert.equal(waits.includes(id), !other, id);
   }
@@ -126,7 +126,7 @@ test("CI jobs require the suite gate or an explicit standalone selection", () =>
   const jobs = jobBlocks(read(CI));
   assert.match(jobs.get("server-libc"), /^    if: inputs\.server_libc && !inputs\.preview_platforms$/m);
   jobs.delete("server-libc");
-  for (const component of ["browser", "drivers", "images"]) {
+  for (const component of ["browser", "drivers", "images", "release-behaviour"]) {
     const id = "standalone-" + component;
     const condition = "if: inputs.component == '" + component + "' && !inputs.server_libc && !inputs.preview_platforms";
     assert.ok(jobs.get(id).includes(condition), id);
@@ -147,7 +147,7 @@ test("CI jobs require the suite gate or an explicit standalone selection", () =>
   }
 });
 
-test("Test Suite shards on free runners and reports one failure-propagating required context", () => {
+test("Test Suite keeps integration shards hosted and reports one failure-propagating required context", () => {
   const jobs = jobBlocks(read(CI));
   const shards = jobBlocks(read(TESTS)).get("shards");
   const aggregate = jobs.get("tests");
@@ -157,8 +157,8 @@ test("Test Suite shards on free runners and reports one failure-propagating requ
   assert.ok(shards.includes(
     "name: ${{ startsWith(matrix.shard, 'unit') && matrix.shard || format('shard ({0}/4)', matrix.shard) }}",
   ));
-  assert.match(shards, /^ {4}runs-on: ubuntu-24\.04$/m,
-    "test shards must use free GitHub-hosted public runners");
+  assert.match(shards, /^ {4}runs-on: .*startsWith\(matrix\.shard, 'unit'\).*\|\| 'ubuntu-24\.04' \}\}$/m);
+  assert.match(shards, /save-if: .*matrix\.shard == 3 \}\}/);
   assert.match(shards, /shard: \[unit-1, unit-2, unit-3, 1, 2, 3, 4\]/);
   assert.match(shards, /name: Run non-integration test layer\n\s+if: startsWith\(matrix\.shard, 'unit'\)/);
   assert.match(shards, /--partition "count:\$\{SHARD#unit-\}\/3"/);
@@ -168,8 +168,7 @@ test("Test Suite shards on free runners and reports one failure-propagating requ
 
   assert.ok(aggregate, "ci.yml must preserve a Test Suite aggregate job");
   assert.match(aggregate, /^ {4}name: Test Suite$/m);
-  assert.match(aggregate, /^ {4}runs-on: ubuntu-latest$/m,
-    "the required-context aggregate must use a free GitHub-hosted public runner");
+  assert.match(aggregate, /^ {4}runs-on: \*nightly$/m);
   assert.match(aggregate, /needs:\n\s+- gate\n\s+- test-shards\n\s+- client-size-budget\n\s+- platforms/);
   assert.match(aggregate, /always\(\).*needs\.gate\.outputs\.run_heavy == 'true'/);
   assert.match(aggregate, /needs\.test-shards\.result.*success/,

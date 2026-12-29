@@ -1,8 +1,8 @@
 # GitHub Actions and local checks
 
-Only `quick-checks.yml` runs on PRs, merge groups and pushes to
-main or develop. It checks manifests, workflow policy, version consistency and
-small fixtures on one Ubuntu runner with a three-minute limit. When those pass
+`quick-checks.yml` is the only PR and merge group workflow. It also runs on
+pushes to main or develop. It checks manifests, workflow policy, version consistency and
+small fixtures on one Ubuntu runner with a six-minute limit. When those pass
 and code changed, a second job compiles the tests of every crate, without
 running them. Once a PR that changes the Rust code or its tests is no draft, the
 unit and integration tests run too, from [`tests.yml`](tests.yml).
@@ -16,12 +16,18 @@ issue "The nightly run is red", and the next green night closes it.
 
 | Change | Required |
 | --- | --- |
-| Documentation, workflows, benchmarks | `Quick checks` |
-| Rust tests | the same, `Compile all tests` and `Tests` |
-| Program | the same and a changeset, see [Changesets](../../.changeset/README.md) |
+| README | Quick checks including install commands, documentation assets and bookmarks |
+| Documentation pages | README checks plus generated contract matrix and analytics checks |
+| CI policy and workflow files | Workflow and release rules. Editing the test workflow runs the suite. Editing quick checks exercises the shared primitives. |
+| Rust tests | Quick checks, workspace and browser compilation, and the full suite once ready. No changeset required. |
+| Rust program | The same checks plus a [changeset](../../.changeset/README.md) |
+| Driver, package or deployment code | Quick checks, compilation and a changeset. The Rust suite runs if the change also touches a Rust suite input. |
 | Storage, log, recovery, replication | the same, and a kill test for the new case in the PR |
 
 [`pr_rules.py`](../scripts/pr_rules.py) tells them apart by the changed files.
+Mixed changes combine the checks. A rename counts both the old and new path.
+The `Compile all tests` and `Tests` jobs still report their required results when
+no Rust work is needed. Unrecognized files keep the workspace compilation.
 `Tests` includes the existing kill and power cut tests. It takes about 35 minutes
 and starts when the PR is no draft. To run it on a branch before:
 
@@ -74,14 +80,26 @@ commit GitHub takes the owner of the token. The secret `RELEASE_PAT`, a token of
 requests, sets the same author there. Without it the merge commit names
 `github-actions[bot]`, and everything else works.
 
-| Purpose | Workflows |
-| --- | --- |
-| PR feedback and issue routing | `quick-checks.yml`, `red-issues-needs-triage.yml` |
-| Nightly core tests, manual full CI and individual component checks | `ci.yml` |
-| Versioning and publishing | `changesets.yml`, `release.yml` |
-| Deploy the verified release site | `docs.yml` |
+## Workflow entry points
+
+| Task | Workflow | When it runs |
+| --- | --- | --- |
+| Check a change | `quick-checks.yml` | PR, merge group, main or develop push, or manual |
+| Test the database or a release candidate | `ci.yml` | Nightly core suite or manual selection |
+| Prepare the version PR and tag | `changesets.yml` | Main push when enabled, or manual |
+| Build and publish | `release.yml` | Release tag or manual |
+| Deploy the verified documentation | `docs.yml` | Dispatched by Release or a maintainer |
+| Label untriaged issues | `red-issues-needs-triage.yml` | Issue opened or reopened |
+
+Two files are called only from other workflows. PRs and CI share
+[`tests.yml`](tests.yml). Release calls [`release-site.yml`](release-site.yml)
+to build the site. Neither starts a separate run.
 
 ## Manual checks
+
+For a one-off check, dispatch an existing workflow with `--ref <branch>`.
+Pushing a temporary workflow file registers it in Actions even if the branch
+never reaches main.
 
 Choose `CI` and leave `component` set to `none` to reproduce the nightly suite. Use
 `full_ci=true` for the full suite. For a single check, use one of the
@@ -92,6 +110,16 @@ gh workflow run ci.yml -f component=browser
 gh workflow run ci.yml -f component=drivers
 gh workflow run ci.yml -f component=images
 gh workflow run ci.yml -f nano_only=true
+```
+
+To check a finished Linux binary without building or publishing, use
+`component=release-behaviour` in CI. This replaces the standalone
+`release-behaviour.yml` dispatch. Supply a published tag or a candidate Release
+run ID. The optional `only` filter matches check titles.
+
+```sh
+gh workflow run ci.yml -f component=release-behaviour -f tag=v1.2.3
+gh workflow run ci.yml -f component=release-behaviour -f run=123456789 -f only=restart
 ```
 
 The full suite includes extra feature, driver and platform checks. To run it
@@ -164,6 +192,32 @@ pnpm --filter @reddb-io/browser exec playwright install --with-deps chromium fir
 ```
 
 ## Standard public runners
+
+### Nightly qualification
+
+The ordinary public group must admit both
+`reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main` and
+`reddb-io/reddb/.github/workflows/tests.yml@refs/heads/main`.
+After an operator verifies both entries, set the repository Actions variable
+`REDDB_NIGHTLY_RUNNERS=trial` and run `gh workflow run ci.yml --ref main`.
+Check the job runner names, queue times, test counts and storage reports.
+Compare a second run of the same commit for cache reuse. If both pass and
+the unit jobs fit, set the variable to `true` for the schedule. Unset it to
+restore the previous routing. Trial mode leaves the schedule unchanged.
+
+The organization runs selection, lint, version and contract checks, Helm,
+the validation sidecar, three unit partitions and test reporting. The four
+integration shards alone used 52–54 GiB each in run 52533340678. Keep them
+and the other heavy jobs on hosted runners until larger workers are verified.
+The issue reporter stays hosted so a worker failure can still be reported.
+PRs and release publishing keep their existing runners.
+
+Each worker starts fresh. All seven partitions can restore Rust dependencies
+from Actions cache. Only integration shard 3 saves the shared snapshot because
+it also builds the persistent tests. The compiler cache has separate statistics
+in each job's `Show sccache stats` step.
+
+### Contract and release runners
 
 After the public runner group admits `reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main`,
 set the repository Actions variable `REDDB_USE_PUBLIC_RUNNERS=true` for the

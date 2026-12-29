@@ -4,6 +4,7 @@
 //! - [`SpaceSavingTopK`]: bounded-memory heavy-hitter frequency sketch for `APPROX_TOP_K`.
 
 use std::collections::HashMap;
+use std::fmt;
 
 const DEFAULT_HLL_PRECISION: u8 = 14;
 const MIN_HLL_PRECISION: u8 = 4;
@@ -13,6 +14,31 @@ const DEFAULT_TDIGEST_COMPRESSION: f64 = 100.0;
 const TDIGEST_MAGIC: &[u8; 4] = b"RTD1";
 const TOPK_MAGIC: &[u8; 4] = b"RTK1";
 const DEFAULT_TOPK_CAPACITY: usize = 256;
+
+/// Error returned when two sketches cannot be merged safely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SketchMergeError {
+    IncompatiblePrecision {
+        left_precision: u8,
+        right_precision: u8,
+    },
+}
+
+impl fmt::Display for SketchMergeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IncompatiblePrecision {
+                left_precision,
+                right_precision,
+            } => write!(
+                f,
+                "incompatible HLL precision: left={left_precision}, right={right_precision}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SketchMergeError {}
 
 /// HyperLogLog cardinality estimator (binary-compatible with `reddb-server` standalone HLLs).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,15 +107,29 @@ impl HyperLogLog {
         raw_estimate as u64
     }
 
-    pub fn merge(&mut self, other: &Self) {
+    /// Fail-closed HLL merge: rejects mismatched precision instead of silently ignoring updates.
+    pub fn try_merge(&mut self, other: &Self) -> Result<(), SketchMergeError> {
         if self.precision != other.precision {
-            return;
+            return Err(SketchMergeError::IncompatiblePrecision {
+                left_precision: self.precision,
+                right_precision: other.precision,
+            });
         }
+        assert_eq!(
+            self.registers.len(),
+            other.registers.len(),
+            "invariant: HLLs with equal precision must have identical register counts"
+        );
         for (dst, &src) in self.registers.iter_mut().zip(other.registers.iter()) {
             if src > *dst {
                 *dst = src;
             }
         }
+        Ok(())
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        let _ = self.try_merge(other);
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -807,5 +847,54 @@ mod tests {
         bad_utf8.extend_from_slice(&[0xFF, 0xFE]); // invalid UTF-8
         bad_utf8.extend_from_slice(&1u64.to_le_bytes()); // count
         assert!(SpaceSavingTopK::from_bytes(&bad_utf8).is_none());
+    }
+
+    #[test]
+    fn hll_try_merge_succeeds_on_matching_and_fails_closed_on_mismatched_precision() {
+        let mut a = HyperLogLog::with_precision(12).expect("invariant: precision 12 is valid");
+        let mut b = HyperLogLog::with_precision(12).expect("invariant: precision 12 is valid");
+        for i in 0..400u64 {
+            a.add(format!("org-{i}").as_bytes());
+        }
+        for i in 200..600u64 {
+            b.add(format!("org-{i}").as_bytes());
+        }
+        let mut expected = a.clone();
+        expected.merge(&b);
+        a.try_merge(&b)
+            .expect("invariant: matching HLL precisions merge cleanly");
+        assert_eq!(a, expected);
+
+        let mut p10 = HyperLogLog::with_precision(10).expect("invariant: precision 10 is valid");
+        p10.add(b"region-a");
+        let before = p10.clone();
+        let mut p12 = HyperLogLog::with_precision(12).expect("invariant: precision 12 is valid");
+        p12.add(b"region-b");
+
+        let err = p10
+            .try_merge(&p12)
+            .expect_err("invariant: mismatched HLL precisions must fail closed");
+        assert_eq!(
+            err,
+            SketchMergeError::IncompatiblePrecision {
+                left_precision: 10,
+                right_precision: 12,
+            }
+        );
+        assert_eq!(p10, before);
+        assert!(err.to_string().contains("left=10"));
+        assert!(err.to_string().contains("right=12"));
+
+        // Even empty sketches with mismatched precision must fail closed.
+        let mut empty_p10 =
+            HyperLogLog::with_precision(10).expect("invariant: precision 10 is valid");
+        let empty_p12 = HyperLogLog::with_precision(12).expect("invariant: precision 12 is valid");
+        assert_eq!(
+            empty_p10.try_merge(&empty_p12),
+            Err(SketchMergeError::IncompatiblePrecision {
+                left_precision: 10,
+                right_precision: 12,
+            })
+        );
     }
 }

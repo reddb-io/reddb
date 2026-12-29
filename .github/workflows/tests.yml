@@ -23,7 +23,7 @@ jobs:
     # visible in the matrix; a shard above 2x the median is the signal to
     # revisit the assignment.
     name: ${{ startsWith(matrix.shard, 'unit') && matrix.shard || format('shard ({0}/4)', matrix.shard) }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && github.workflow_ref == 'reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main' && startsWith(matrix.shard, 'unit') && ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial')) && 'reddb-public-linux-x64' || 'ubuntu-24.04' }}
     # A part of the unit tests took 26 to 30 min on 25 December 2026, in one job
     # all of them took 74. A busy shared runner is up to 1.7x slower.
     timeout-minutes: 75
@@ -40,7 +40,17 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: '22'
+      - name: Prepare unit test tools on the organization runner
+        if: runner.environment == 'self-hosted'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cmake wget python-is-python3
       - name: Reserve disk for Rust test binaries
+        if: runner.environment == 'github-hosted'
         # Hosted images include unused Android, .NET and Haskell SDKs. Their
         # preinstalled files left only 56 MiB while linking integration tests.
         # Remove them before restoring Rust caches; preserve all test coverage.
@@ -58,7 +68,7 @@ jobs:
           # Do not restore the old cache containing mixed release/test outputs.
           shared-key: ubuntu-tests-nodebug-v2
           cache-on-failure: "true"
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 3 }}
           workspaces: |
             . -> target
             . -> target/persistent-tests
@@ -146,7 +156,7 @@ jobs:
     name: report
     needs: shards
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && github.workflow_ref == 'reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main' && ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial')) && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

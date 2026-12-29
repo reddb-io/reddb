@@ -9,7 +9,19 @@ on:
         description: Run just one component instead of the CI suite
         type: choice
         default: none
-        options: [none, browser, drivers, images]
+        options: [none, browser, drivers, images, release-behaviour]
+      tag:
+        description: Release behaviour only. Published tag such as v1.2.3
+        type: string
+        default: ''
+      run:
+        description: Release behaviour only. Candidate Release run ID instead of a tag
+        type: string
+        default: ''
+      only:
+        description: Release behaviour only. Filter checks by title
+        type: string
+        default: ''
       server_libc:
         description: Compare glibc and musl server images only on native Linux VMs
         type: boolean
@@ -29,7 +41,10 @@ on:
         default: false
 concurrency:
   # Previews and individual checks cannot cancel a full validation.
-  group: ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.preview_platforms && 'preview' || inputs.server_libc && 'libc' || inputs.nano_only && 'nano' || inputs.full_ci && 'full' || inputs.component || 'core' }}
+  group: >-
+    ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.preview_platforms && 'preview' ||
+    inputs.server_libc && 'libc' || inputs.component != 'none' && inputs.component ||
+    inputs.nano_only && 'nano' || inputs.full_ci && 'full' || inputs.component || 'core' }}
   cancel-in-progress: true
 
 permissions:
@@ -101,7 +116,7 @@ jobs:
   platforms:
     if: ${{ inputs.preview_platforms || github.event_name == 'schedule' || (!inputs.server_libc && inputs.component == 'none') }}
     name: Select platforms
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial')) && 'reddb-public-linux-x64' || 'ubuntu-24.04' }}
     timeout-minutes: 3
     permissions: {}
     outputs:
@@ -118,7 +133,7 @@ jobs:
     steps:
       - id: select
         name: Filter platforms before allocating runners
-        shell: python
+        shell: python3 {0}
         env:
           PLATFORM_DEFAULTS: '{"linux_x64":true,"linux_arm64":true,"windows_x64":true,"windows_arm64":false,"macos_x64":false,"macos_arm64":false,"linux_armv7":false,"linux_x86":false}'
           PLATFORM_AVAILABLE: '["linux_x64", "macos_arm64", "windows_x64"]'
@@ -157,7 +172,7 @@ jobs:
                   handle.write(f"- {key}: {str(enabled[key]).lower()}\n")
   gate:
     name: gate
-    runs-on: ubuntu-latest
+    runs-on: &nightly ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial')) && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
     timeout-minutes: 2
     if: ${{ !inputs.nano_only && !inputs.preview_platforms && needs.platforms.outputs.any == 'true' }}
     outputs:
@@ -212,7 +227,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: *nightly
     timeout-minutes: 5
     continue-on-error: true
     steps:
@@ -256,7 +271,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: *nightly
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -279,7 +294,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && vars.REDDB_USE_PUBLIC_RUNNERS == 'true' && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
+    runs-on: &contracts ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && (vars.REDDB_USE_PUBLIC_RUNNERS == 'true' || ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial'))) && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -332,6 +347,7 @@ jobs:
           python="$RUNNER_TEMP/owner-env/bin/python"
           "$python" -m pip install -r scripts/cluster-chaos/owner-requirements.txt
           "$python" -B scripts/cluster-chaos/test_owner_journal.py
+          "$python" -B scripts/cluster-chaos/test_harness.py
           "$python" -B scripts/cluster-chaos/owner_loss.py target/debug/red "$RUNNER_TEMP/owner-loss"
       - name: Retain owner-loss client journals on failure
         if: failure()
@@ -400,7 +416,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && vars.REDDB_USE_PUBLIC_RUNNERS == 'true' && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
+    runs-on: *contracts
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -418,11 +434,17 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: *nightly
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5
+      - name: Install the YAML parser for structural chart checks
+        if: runner.environment == 'self-hosted'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/helm-env"
+          "$RUNNER_TEMP/helm-env/bin/python" -m pip install PyYAML==6.0.3
+          echo "$RUNNER_TEMP/helm-env/bin" >> "$GITHUB_PATH"
       - name: Lint and render topology matrix
         run: make check-helm
 
@@ -435,7 +457,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: *nightly
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -771,7 +793,7 @@ jobs:
       - client-size-budget
       - platforms
     if: ${{ !inputs.preview_platforms && ((always() && needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: *nightly
     timeout-minutes: 5
     steps:
       - name: Require every Test Suite shard and client-size gate
@@ -1310,6 +1332,47 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/check-images
+
+  standalone-release-behaviour:
+    name: Release behaviour
+    if: inputs.component == 'release-behaviour' && !inputs.server_libc && !inputs.preview_platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Get the published program
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RUN: ${{ inputs.run }}
+        run: |
+          if [ -n "$RUN" ]; then
+            gh run download "$RUN" -n linux-x86_64 -D program
+          else
+            gh release download "$TAG" -p red-linux-x86_64 -p red-linux-x86_64.sha256 -D program
+          fi
+          cd program
+          test "$(cut -d' ' -f1 red-linux-x86_64.sha256)" = "$(sha256sum red-linux-x86_64 | cut -d' ' -f1)"
+          chmod +x red-linux-x86_64
+          cd ..
+          gh release download v1.52.0 -p red-linux-x86_64 -D old
+          chmod +x old/red-linux-x86_64
+      - run: python3 -m pip install --user --break-system-packages grpcio grpcio-tools
+      - name: Run the checks
+        env:
+          ONLY: ${{ inputs.only }}
+        run: python3 scripts/check-release-behaviour.py --binary program/red-linux-x86_64 --old old/red-linux-x86_64 --only "$ONLY" --json results.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: results
+          path: results.json
+          if-no-files-found: ignore
 
   nightly-report:
     name: Open an issue when the night is red
