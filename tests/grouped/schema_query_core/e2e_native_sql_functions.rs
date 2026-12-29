@@ -1282,16 +1282,20 @@ fn document_json_functions_do_not_substitute_row_metadata_for_missing_fields() {
         r#"{"id":1,"label":"old","items":[1]}"#,
         r#"{"id":2,"label":"old","items":[1],"kind":"real"}"#,
         r#"{"id":3,"label":"old","items":[1],"kind":null}"#,
+        r#"{"id":4,"label":"old","items":[1],"Kind":null}"#,
+        r#"{"id":5,"label":"old","items":[1],"Kind":false,"N":1}"#,
     ] {
         exec(&rt, &format!("INSERT INTO docs DOCUMENT VALUES ({doc})"));
     }
     let update = "UPDATE docs SET label = CASE WHEN JSONB_TYPEOF(body.kind) = 'string' \
                   THEN 'changed' ELSE label END";
-    assert_eq!(exec(&rt, update).affected_rows, 3);
+    assert_eq!(exec(&rt, update).affected_rows, 5);
     for (id, label, projected) in [
         (1, "old", "[null,1]"),
         (2, "changed", r#"["string",1]"#),
         (3, "old", r#"["null",1]"#),
+        (4, "old", r#"["null",1]"#),
+        (5, "old", r#"["boolean",1]"#),
     ] {
         let sql = format!("SELECT label AS value FROM docs WHERE id = {id}");
         assert_eq!(scalar(&rt, &sql), Value::text(label), "{sql}");
@@ -1306,14 +1310,28 @@ fn document_json_functions_do_not_substitute_row_metadata_for_missing_fields() {
         );
     }
     let update = "UPDATE docs SET label = JSON_TYPEOF(COALESCE(docs.body.kind, '[1]'))";
-    assert_eq!(exec(&rt, update).affected_rows, 3);
-    for (id, kind) in [(1, "array"), (2, "string"), (3, "array")] {
+    assert_eq!(exec(&rt, update).affected_rows, 5);
+    for (id, kind) in [
+        (1, "array"),
+        (2, "string"),
+        (3, "array"),
+        (4, "array"),
+        (5, "boolean"),
+    ] {
         let sql = format!("SELECT label AS value FROM docs WHERE id = {id}");
         assert_eq!(scalar(&rt, &sql), Value::text(kind), "{sql}");
     }
+    exec(
+        &rt,
+        "UPDATE docs SET label = JSONB_TYPEOF(body.n) WHERE id = 5",
+    );
+    assert_eq!(
+        scalar(&rt, "SELECT label AS value FROM docs WHERE id = 5"),
+        Value::text("number")
+    );
     let delete = "DELETE FROM docs WHERE JSONB_TYPEOF(body.kind) = 'string'";
     assert_eq!(exec(&rt, delete).affected_rows, 1);
-    for id in [1, 3] {
+    for id in [1, 3, 4, 5] {
         let sql = format!("SELECT id AS value FROM docs WHERE id = {id}");
         assert_eq!(scalar(&rt, &sql), Value::Integer(id), "{sql}");
     }

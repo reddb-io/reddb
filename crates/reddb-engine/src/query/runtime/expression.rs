@@ -239,39 +239,14 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
         }
         Expr::FunctionCall { name, args, .. } => {
             if let Some((arg, path)) = super::sql_json::normalized_document_field(expr) {
-                let value = evaluate(arg)?.unwrap_or(Value::Null);
-                if !value.is_null()
-                    && matches!(
-                        path,
-                        "kind"
-                            | "collection"
-                            | "tenant"
-                            | "created_at"
-                            | "updated_at"
-                            | "rkind"
-                            | "rcollection"
-                            | "rtenant"
-                            | "rcreated_at"
-                            | "rupdated_at"
-                            | "rid"
-                            | "row_id"
-                            | "entity_id"
-                            | "red_collection"
-                            | "red_kind"
-                    )
-                {
-                    if let Some(body) = host.document_source().and_then(|s| s.record.get("body")) {
-                        if super::field_resolution::resolve_runtime_document_path_from_value(
-                            body,
-                            &[path.to_owned()],
-                        )
-                        .is_none()
-                        {
-                            return Ok(Some(Value::Null));
-                        }
-                    }
+                let Some(source) = host.document_source() else {
+                    return evaluate(arg);
+                };
+                if !matches!(source.record.get("body"), Some(Value::Json(_))) {
+                    return evaluate(arg);
                 }
-                return Ok(Some(value));
+                let field = FieldRef::column("", &format!("body.{path}"));
+                return evaluate(&Expr::col(field)).map(|value| Some(value.unwrap_or(Value::Null)));
             }
             let upper = name.to_uppercase();
             if matches!(
