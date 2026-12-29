@@ -4888,6 +4888,8 @@ mod hydration_tests {
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0);
         let name = "bounded_history";
+        // Keep the backing address unique for the process-wide fence cache
+        // without retaining the reader and its file lock across reopen.
         let _original = {
             let rt = RedDBRuntime::with_options(opts.clone()).expect("create database");
             rt.execute_query(
@@ -4914,6 +4916,8 @@ mod hydration_tests {
                 .get_collection(name)
                 .expect("table")
                 .backing_source()
+                .as_ref()
+                .map(Arc::downgrade)
         };
         let rt = RedDBRuntime::with_options(opts.with_memory_budget(768 << 20)).expect("reopen");
         let db = rt.db();
