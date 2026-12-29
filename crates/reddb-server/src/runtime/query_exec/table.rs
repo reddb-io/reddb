@@ -367,9 +367,13 @@ fn try_scan_hypertable_filtered_top_k_records(
     };
 
     let mut cb_err: Option<RedDBError> = None;
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
     let outcome = manager.try_with_pinned_backing(|view| {
         let Some(fence) =
-            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view)?
+            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view, || {
+                cb_err = cancel.check().err();
+                cb_err.is_some()
+            })?
         else {
             return Ok(None);
         };
@@ -413,7 +417,6 @@ fn try_scan_hypertable_filtered_top_k_records(
             }
         }
 
-        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
         let mut seen = 0u32;
 
         // 1. Always inspect dirty resident overlay rows FIRST so uncheckpointed writes
