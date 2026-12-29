@@ -73,9 +73,19 @@ fn counter(store: &UnifiedStore, key: &str) -> RedDBResult<Option<i64>> {
 /// The last number that fits into `column`.
 fn maximum(column: &ColumnDef) -> i64 {
     match column.metadata.get("ddl_data_type").map(String::as_str) {
-        Some("SMALLINT" | "INT2") => i64::from(i16::MAX),
+        Some("SMALLINT" | "INT2" | "SMALLSERIAL" | "SERIAL2") => i64::from(i16::MAX),
         _ if column.data_type == reddb_types::DataType::BigInt => i64::MAX,
         _ => i64::from(i32::MAX),
+    }
+}
+
+fn explicit_identity_value(value: &Value) -> Option<i64> {
+    match value {
+        Value::Integer(number) | Value::BigInt(number) if *number > 0 => Some(*number),
+        Value::UnsignedInteger(number) if *number > 0 => {
+            Some(i64::try_from(*number).unwrap_or(i64::MAX))
+        }
+        _ => None,
     }
 }
 
@@ -274,5 +284,238 @@ impl RedDBRuntime {
             values.push((column.name.clone(), last));
         }
         Ok(values)
+    }
+
+    /// Scan `rows` for the highest positive explicit integer supplied for each
+    /// `SERIAL` / `BIGSERIAL` / identity column of `table`. Returns empty with
+    /// zero storage I/O when `table` has no identity columns.
+    pub(crate) fn collect_explicit_identity_maxes(
+        &self,
+        table: &str,
+        rows: &[crate::application::entity::CreateRowInput],
+    ) -> Vec<(String, i64)> {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let Some(contract) = self.db().collection_contract_arc(table) else {
+            return Vec::new();
+        };
+        let mut maxes: Vec<(String, Option<i64>)> = identity_columns(&contract)
+            .map(|(column, _)| (column.name.clone(), None))
+            .collect();
+        if maxes.is_empty() {
+            return Vec::new();
+        }
+        for row in rows {
+            for (field_name, value) in &row.fields {
+                let Some(explicit) = explicit_identity_value(value) else {
+                    continue;
+                };
+                if let Some((_, highest)) = maxes
+                    .iter_mut()
+                    .find(|(col_name, _)| col_name.eq_ignore_ascii_case(field_name))
+                {
+                    *highest = Some(highest.map_or(explicit, |current| current.max(explicit)));
+                }
+            }
+        }
+        maxes
+            .into_iter()
+            .filter_map(|(name, highest)| highest.map(|value| (name, value)))
+            .collect()
+    }
+
+    /// Advance each identity counter of `table` to at least the explicit
+    /// maximum value inserted via `bulk_insert`, clamped to the column type's
+    /// maximum and durably published in `red.storage.metadata` so subsequent
+    /// `INSERT` statements allocate strictly higher values both in-memory and
+    /// after checkpoint + reopen.
+    pub(crate) fn advance_identity_counters_for_explicit_values(
+        &self,
+        table: &str,
+        explicit_maxes: &[(String, i64)],
+    ) -> RedDBResult<()> {
+        if explicit_maxes.is_empty() {
+            return Ok(());
+        }
+        if UnifiedStore::deferred_store_wal_capture_active() {
+            return Err(RedDBError::InvalidOperation(
+                "cannot advance a SQL identity inside an active store publication".into(),
+            ));
+        }
+        let Some(contract) = self.db().collection_contract_arc(table) else {
+            return Ok(());
+        };
+        let columns: Vec<&ColumnDef> = identity_columns(&contract)
+            .map(|(column, _)| column)
+            .collect();
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let store = self.db().store();
+        let _publication = store.vault_publication_lock.lock();
+        for (column_name, inserted_max) in explicit_maxes {
+            if *inserted_max <= 0 {
+                continue;
+            }
+            let Some(column) = columns
+                .iter()
+                .copied()
+                .find(|column| column.name.eq_ignore_ascii_case(column_name))
+            else {
+                continue;
+            };
+            let key = counter_key(column)?;
+            let current = counter(&store, &key)?.unwrap_or(0);
+            let target = (*inserted_max).min(maximum(column));
+            if target > current {
+                store.publish_sql_identity_current(&key, target)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use reddb_types::Value;
+
+    use crate::api::RedDBOptions;
+    use crate::rpc_stdio::EmbeddedRpcSession;
+    use crate::RedDBRuntime;
+
+    fn read_id_for_name(runtime: &RedDBRuntime, table: &str, name: &str) -> i64 {
+        let sql = format!("SELECT id FROM {table} WHERE name = '{name}'");
+        let answer = runtime
+            .execute_query(&sql)
+            .expect("invariant: query inserted row");
+        assert_eq!(
+            answer.result.records.len(),
+            1,
+            "expected 1 row for '{name}'"
+        );
+        match answer.result.records[0].get("id") {
+            Some(Value::Integer(id) | Value::BigInt(id)) => *id,
+            other => panic!("expected integer id for '{name}', got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bulk_insert_advances_serial_counter_immediately_and_across_checkpoint_reopen() {
+        let dir = tempfile::tempdir().expect("invariant: create temp dir");
+        let path = dir.path().join("bulk_serial.rdb");
+
+        {
+            let rt = Arc::new(
+                RedDBRuntime::with_options(
+                    RedDBOptions::embedded_single_file(&path)
+                        .expect("invariant: embedded single-file options"),
+                )
+                .expect("invariant: open embedded runtime"),
+            );
+            rt.execute_query("CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT)")
+                .expect("invariant: create SERIAL table");
+
+            let mut session = EmbeddedRpcSession::new(Arc::clone(&rt));
+
+            // Explicit SERIAL values inserted out of order via bulk_insert.
+            let (resp, closed) = session.handle(
+                r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":500,"name":"mid"},{"id":3175705,"name":"high"},{"id":100,"name":"low"}]}}"#,
+            );
+            assert!(!closed, "bulk_insert must not close session");
+            assert!(
+                resp.contains("\"affected\":3") && !resp.contains("\"error\""),
+                "unexpected bulk_insert response: {resp}"
+            );
+
+            // Next normal INSERT without explicit id must allocate 3_175_706.
+            rt.execute_query("INSERT INTO items (name) VALUES ('after_bulk')")
+                .expect("invariant: insert after bulk_insert");
+            assert_eq!(read_id_for_name(&rt, "items", "after_bulk"), 3_175_706);
+
+            // A subsequent bulk_insert with a smaller explicit id must not move
+            // the sequence counter backwards.
+            let (resp_lower, _) = session.handle(
+                r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":42,"name":"older"}]}}"#,
+            );
+            assert!(
+                resp_lower.contains("\"affected\":1") && !resp_lower.contains("\"error\""),
+                "unexpected lower bulk_insert response: {resp_lower}"
+            );
+            rt.execute_query("INSERT INTO items (name) VALUES ('after_lower')")
+                .expect("invariant: insert after lower bulk_insert");
+            assert_eq!(read_id_for_name(&rt, "items", "after_lower"), 3_175_707);
+
+            // A failed bulk_insert (duplicate PK 100) must not advance the counter.
+            let (resp_fail, _) = session.handle(
+                r#"{"jsonrpc":"2.0","id":3,"method":"bulk_insert","params":{"collection":"items","payloads":[{"id":9999999,"name":"rolled_back"},{"id":100,"name":"dup_pk"}]}}"#,
+            );
+            assert!(
+                resp_fail.contains("\"error\""),
+                "duplicate PK bulk_insert must fail: {resp_fail}"
+            );
+            rt.execute_query("INSERT INTO items (name) VALUES ('after_failed')")
+                .expect("invariant: insert after failed bulk_insert");
+            assert_eq!(read_id_for_name(&rt, "items", "after_failed"), 3_175_708);
+
+            drop(session);
+            rt.checkpoint()
+                .expect("invariant: checkpoint before reopen");
+        }
+
+        // Reopen from disk and confirm the advanced SERIAL counter persisted.
+        let reopened = RedDBRuntime::with_options(
+            RedDBOptions::embedded_single_file(&path)
+                .expect("invariant: reopen embedded single-file options"),
+        )
+        .expect("invariant: reopen embedded runtime");
+        reopened
+            .execute_query("INSERT INTO items (name) VALUES ('after_reopen')")
+            .expect("invariant: insert after checkpoint + reopen");
+        assert_eq!(
+            read_id_for_name(&reopened, "items", "after_reopen"),
+            3_175_709
+        );
+        assert_eq!(
+            reopened
+                .identity_values("items")
+                .expect("invariant: read persisted identity values"),
+            vec![("id".to_string(), 3_175_709)]
+        );
+    }
+
+    #[test]
+    fn bulk_insert_advances_bigserial_and_ignores_non_positive_values() {
+        let rt = Arc::new(RedDBRuntime::memory_only().expect("invariant: memory_only runtime"));
+        rt.execute_query("CREATE TABLE events (id BIGSERIAL PRIMARY KEY, name TEXT)")
+            .expect("invariant: create BIGSERIAL table");
+
+        let mut session = EmbeddedRpcSession::new(Arc::clone(&rt));
+
+        // Non-positive explicit ids must not corrupt the identity metadata.
+        let (resp_nonpos, _) = session.handle(
+            r#"{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{"collection":"events","payloads":[{"id":0,"name":"zero"},{"id":-7,"name":"neg"}]}}"#,
+        );
+        assert!(
+            resp_nonpos.contains("\"affected\":2") && !resp_nonpos.contains("\"error\""),
+            "unexpected non-positive bulk_insert response: {resp_nonpos}"
+        );
+        rt.execute_query("INSERT INTO events (name) VALUES ('first_gen')")
+            .expect("invariant: first generated BIGSERIAL");
+        assert_eq!(read_id_for_name(&rt, "events", "first_gen"), 1);
+
+        // Explicit 64-bit value beyond i32::MAX must advance BIGSERIAL cleanly.
+        let (resp_big, _) = session.handle(
+            r#"{"jsonrpc":"2.0","id":2,"method":"bulk_insert","params":{"collection":"events","payloads":[{"id":5000000000,"name":"big"}]}}"#,
+        );
+        assert!(
+            resp_big.contains("\"affected\":1") && !resp_big.contains("\"error\""),
+            "unexpected BIGSERIAL bulk_insert response: {resp_big}"
+        );
+        rt.execute_query("INSERT INTO events (name) VALUES ('after_big')")
+            .expect("invariant: generated BIGSERIAL above 5e9");
+        assert_eq!(read_id_for_name(&rt, "events", "after_big"), 5_000_000_001);
     }
 }
