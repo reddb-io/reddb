@@ -100,7 +100,7 @@ test("the nightly report waits for every job of the night", () => {
   for (const [id, block] of jobs) {
     const condition = block.match(/^    if: (.+)$/m)?.[1] ?? "";
     const other = id === "nightly-report" || id === "server-libc"
-      || /inputs\.component == '(browser|drivers|images)'/.test(condition)
+      || /inputs\.component == '(browser|drivers|images|release-behaviour)'/.test(condition)
       || (condition.includes("full_ci") && !condition.includes("'schedule'"));
     assert.equal(waits.includes(id), !other, id);
   }
@@ -126,7 +126,7 @@ test("CI jobs require the suite gate or an explicit standalone selection", () =>
   const jobs = jobBlocks(read(CI));
   assert.match(jobs.get("server-libc"), /^    if: inputs\.server_libc && !inputs\.preview_platforms$/m);
   jobs.delete("server-libc");
-  for (const component of ["browser", "drivers", "images"]) {
+  for (const component of ["browser", "drivers", "images", "release-behaviour"]) {
     const id = "standalone-" + component;
     const condition = "if: inputs.component == '" + component + "' && !inputs.server_libc && !inputs.preview_platforms";
     assert.ok(jobs.get(id).includes(condition), id);
