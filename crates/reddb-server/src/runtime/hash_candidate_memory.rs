@@ -213,14 +213,24 @@ mod tests {
             .unwrap();
         assert_eq!(one.len(), 4096);
         drop(one);
-        let error =
-            try_hash_eq_lookup(&filter, "candidate_budget", runtime.index_store_ref()).unwrap_err();
+        let error = try_hash_eq_lookup(
+            &runtime.db(),
+            &filter,
+            "candidate_budget",
+            runtime.index_store_ref(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("memory budget"), "{error}");
         assert_eq!(query_bytes(&runtime), baseline);
         drop(held);
-        let result = try_hash_eq_lookup(&filter, "candidate_budget", runtime.index_store_ref())
-            .unwrap()
-            .unwrap();
+        let result = try_hash_eq_lookup(
+            &runtime.db(),
+            &filter,
+            "candidate_budget",
+            runtime.index_store_ref(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(result.len(), 4608);
         assert_eq!(result, expected);
         assert!(
@@ -255,6 +265,7 @@ mod tests {
             vec![Value::text("missing")],
         ] {
             assert!(try_hash_eq_lookup(
+                &runtime.db(),
                 &in_filter(values),
                 "candidate_budget",
                 runtime.index_store_ref()
@@ -264,6 +275,7 @@ mod tests {
             .is_empty());
         }
         assert!(try_hash_eq_lookup(
+            &runtime.db(),
             &in_filter(vec![Value::Integer(7), Value::Float(7.0)]),
             "candidate_budget",
             runtime.index_store_ref()
@@ -390,6 +402,7 @@ mod tests {
             .unwrap_err();
         assert!(point_error.contains("index candidate memory budget"));
         let union_error = try_hash_eq_lookup(
+            &crate::RedDBRuntime::in_memory().unwrap().db(),
             &in_filter(vec![Value::Integer(7), Value::Integer(7)]),
             "candidate_budget",
             &store,
@@ -472,10 +485,14 @@ mod tests {
             Value::text("alpha"),
             Value::text("beta"),
         ]);
-        let mut candidates =
-            try_hash_eq_lookup(&filter, "candidate_budget", runtime.index_store_ref())
-                .unwrap()
-                .unwrap();
+        let mut candidates = try_hash_eq_lookup(
+            &runtime.db(),
+            &filter,
+            "candidate_budget",
+            runtime.index_store_ref(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(candidates, expected);
         let charge = query_bytes(&runtime);
         candidates.truncate(1);

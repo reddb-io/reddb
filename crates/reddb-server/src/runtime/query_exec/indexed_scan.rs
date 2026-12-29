@@ -1295,25 +1295,25 @@ pub(crate) fn extract_cross_index_predicates<'a>(
     filter: &'a Filter,
     table: &str,
     idx_store: &IndexStore,
-) -> Option<(String, Vec<u8>, &'a Filter)> {
+) -> Option<(&'a str, &'a Value, &'a Filter)> {
     let Filter::And(left, right) = filter else {
         return None;
     };
 
     // Try left = equality (hash index), right = range (sorted index)
     if is_range_filter_with_sorted_index(right, table, idx_store) {
-        if let Some((col, bytes)) = super::helpers::extract_index_candidate(left) {
-            if idx_store.find_hash_index_for_column(table, &col).is_some() {
-                return Some((col, bytes, right.as_ref()));
+        if let Some((col, literal)) = super::helpers::index_candidate_literal(left) {
+            if idx_store.find_hash_index_for_column(table, col).is_some() {
+                return Some((col, literal, right.as_ref()));
             }
         }
     }
 
     // Try right = equality (hash index), left = range (sorted index)
     if is_range_filter_with_sorted_index(left, table, idx_store) {
-        if let Some((col, bytes)) = super::helpers::extract_index_candidate(right) {
-            if idx_store.find_hash_index_for_column(table, &col).is_some() {
-                return Some((col, bytes, left.as_ref()));
+        if let Some((col, literal)) = super::helpers::index_candidate_literal(right) {
+            if idx_store.find_hash_index_for_column(table, col).is_some() {
+                return Some((col, literal, left.as_ref()));
             }
         }
     }

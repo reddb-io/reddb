@@ -233,6 +233,49 @@ impl<P: PageStore> SecondaryIndexRead<P> {
         }
     }
 
+    /// How many candidates `key` has, counted up to `at_most`. Like
+    /// [`Self::collect_candidates_borrowed`] it copies no page.
+    pub fn count_candidates(&self, key: &[u8], at_most: usize) -> Result<usize, StoreError> {
+        if key.len() > SECONDARY_KEY_BYTES_MAX {
+            return Err(StoreError::ReadLimitExceeded {
+                required_bytes: key.len(),
+                limit_bytes: SECONDARY_KEY_BYTES_MAX,
+            });
+        }
+        if at_most == 0 {
+            return Ok(0);
+        }
+        let mut start = [0; SECONDARY_KEY_BYTES_MAX + 8];
+        start[..key.len()].copy_from_slice(key);
+        let seek_len = key.len() + 8;
+        let mut count = 0;
+        let visited = self.tree.try_visit_keys_from_borrowed(
+            &start[..seek_len],
+            |posting| -> Result<_, StoreError> {
+                if !posting.starts_with(key) {
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                // A longer key can begin with these bytes too.
+                count += usize::from(posting.len() == seek_len);
+                Ok(if count == at_most {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                })
+            },
+        );
+        if visited.map_err(read_error)?? {
+            return Ok(count);
+        }
+        // More leaves than that reads without a cursor.
+        let mut cursor = self.candidates(key)?;
+        let mut count = 0;
+        while count < at_most && cursor.next_id()?.is_some() {
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// Check whether ANY ascending sorted fixed-width digest in `sorted_digests`
     /// has at least one physical posting in this immutable secondary tree,
     /// reusing leaves via [`BTree::sorted_probe`] without per-key cursor
@@ -712,6 +755,17 @@ mod tests {
                 scratch,
                 vec![EntityId::new(7), EntityId::new(9), EntityId::new(11)]
             );
+            for (key, at_most, count) in [
+                (&distinct_keys[17][..], 5, 1),
+                (&miss_digest, 1, 0),
+                (&medium_dup_digest, 1, 1),
+                (&medium_dup_digest, 1_000, 500),
+                (b"ab", 2, 2),
+                (b"ab", 9, 3),
+                (b"ab", 0, 0),
+            ] {
+                assert_eq!(reader.count_candidates(key, at_most).expect("count"), count);
+            }
         }
         let stats_after = pager.cache_stats();
         assert_eq!(
@@ -730,6 +784,12 @@ mod tests {
             stats_after.hits.saturating_sub(stats_before.hits) > 0,
             "warm lookups must hit borrowed PageCache reads"
         );
+
+        // More leaves than are read without a cursor.
+        for (at_most, count) in [(2_400, 2_400), (3_000, 2_500)] {
+            let counted = reader.count_candidates(&huge_dup_digest, at_most);
+            assert_eq!(counted.expect("count many"), count);
+        }
 
         // Verify exact parity with `candidates()` cursor on distinct, medium-dup,
         // huge > 5-leaf fallback bucket, and prefix-adjacent keys.

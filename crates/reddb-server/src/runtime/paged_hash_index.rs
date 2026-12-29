@@ -21,14 +21,16 @@ use crate::storage::unified::store::secondary_index::{
 use crate::storage::{EntityData, EntityId, EntityKind, StoreError, UnifiedEntity};
 use sha2::{Digest, Sha256};
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
 
 #[path = "paged_hash_join.rs"]
 mod join;
 #[path = "paged_hash_key_order.rs"]
 mod key_order;
-pub(super) use join::{join_hash_key, join_storage_name, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX};
+pub(super) use join::{
+    join_hash_key, join_storage_name, without_classes, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX,
+};
 
 /// Number of cache-line-padded shards for the paged HASH overlay (`M-14`).
 const OVERLAY_SHARDS: usize = 64;
@@ -399,7 +401,8 @@ impl OverlayHash {
         }
         for &(start, end) in ranges {
             if end - start != 8 {
-                return false;
+                // Every published key has 8 bytes.
+                continue;
             }
             let slice = &buf[start..end];
             let v = i64::from_le_bytes([
@@ -1102,6 +1105,9 @@ struct RuntimeHashIndex {
     /// (`B-105`), avoiding global `btree_indices.read()` + `key_indices.read()`
     /// + data `Arc::clone` contention on every published point read.
     cached_secondary: SecondaryCacheRwLock<Option<CachedSecondaryTree>>,
+    /// Whether the published rows can have a text in the column of a document:
+    /// the generation it was found out for, plus one if they can.
+    published_texts: AtomicU64,
 }
 
 /// Attempts of a lookup without the publication lock before it takes it.
@@ -1556,6 +1562,11 @@ impl PagedHashIndex for RuntimeHashIndex {
     }
 
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
+        // A document is also searched under the text of a number, which an
+        // index with nothing but numbers excludes without a read.
+        if self.try_contains_key(key) == Some(false) {
+            return Ok(Vec::new().into());
+        }
         let inner = self
             .runtime
             .upgrade()
@@ -1581,6 +1592,45 @@ impl PagedHashIndex for RuntimeHashIndex {
                 result => return result,
             }
         }
+    }
+
+    fn entries_at_most(&self, key: &[u8], entries_max: usize) -> Option<usize> {
+        if self.try_contains_key(key) == Some(false) {
+            return Some(0);
+        }
+        let runtime = self.runtime.upgrade()?;
+        let store = runtime.db.snapshot().store();
+        let manager = store.get_collection(&self.collection)?;
+        let entries = self
+            .overlay
+            .with_postings(key, |ids| ids.len())
+            .min(entries_max);
+        if self.overlay.holds_every_row() && no_rows_on_disk(&manager) {
+            return Some(entries);
+        }
+        let generation = self.generation.0.load(std::sync::atomic::Ordering::Acquire);
+        let index =
+            self.resolve_published_secondary_for_candidates(&store, &manager, generation)?;
+        let published = index
+            .count_candidates(&self.projection.digest(key), entries_max - entries)
+            .ok()?;
+        Some(entries + published)
+    }
+
+    fn excludes_text(&self, text: &[u8]) -> bool {
+        use std::sync::atomic::Ordering;
+        if let Some(contained) = self.try_contains_key(text) {
+            return !contained;
+        }
+        let generation = self.generation.0.load(Ordering::Acquire);
+        // What is published during a generation stays in the overlay until
+        // its end, so the overlay answers for every row that this answer about
+        // the published ones does not know.
+        generation & 1 == 0
+            && self.overlay.is_authoritative()
+            && !self.overlay.contains_key(text)
+            && self.published_without_text(generation)
+            && self.generation.0.load(Ordering::Acquire) == generation
     }
 
     fn lookup_join_batch(
@@ -2597,6 +2647,7 @@ impl RedDBRuntime {
                 overlay,
                 generation: CacheAligned(std::sync::atomic::AtomicU64::new(0)),
                 cached_secondary: SecondaryCacheRwLock::new(None),
+                published_texts: AtomicU64::new(u64::MAX),
             }),
         );
         Ok(())
@@ -4437,6 +4488,7 @@ mod tests {
                 overlay: OverlayHash::default(),
                 generation: CacheAligned(std::sync::atomic::AtomicU64::new(0)),
                 cached_secondary: SecondaryCacheRwLock::new(None),
+                published_texts: AtomicU64::new(u64::MAX),
             }),
         );
         assert_eq!(lookup(&runtime, "alpha").len(), 1);

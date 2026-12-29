@@ -326,7 +326,7 @@ fn execute_direct_scan(runtime: &RedDBRuntime, tq: &TableQuery) -> Option<Binary
         };
         let ids = match try_sorted_index_lookup(filter, tq.table.as_str(), idx_store, index_limit) {
             Ok(Some(ids)) => ids,
-            Ok(None) => match try_hash_eq_lookup(filter, tq.table.as_str(), idx_store) {
+            Ok(None) => match try_hash_eq_lookup(&db, filter, tq.table.as_str(), idx_store) {
                 Ok(ids) => {
                     let ids = ids?;
                     // The key of `7` is not the key of a stored `7.0`.
