@@ -280,11 +280,11 @@ impl StatsProvider for CatalogStatsProvider {
         let kind = runtime_index
             .as_ref()
             .map_or(IndexKind::Unknown, |(idx, _)| match idx.method {
-                crate::runtime::QualificationIndexMethodKind::Hash => IndexKind::Hash,
-                crate::runtime::QualificationIndexMethodKind::BTree
-                | crate::runtime::QualificationIndexMethodKind::H3 { .. }
-                | crate::runtime::QualificationIndexMethodKind::Cron => IndexKind::BTree,
-                crate::runtime::QualificationIndexMethodKind::Bitmap => IndexKind::Bitmap,
+                crate::runtime::IndexMethodKind::Hash => IndexKind::Hash,
+                crate::runtime::IndexMethodKind::BTree
+                | crate::runtime::IndexMethodKind::H3 { .. }
+                | crate::runtime::IndexMethodKind::Cron => IndexKind::BTree,
+                crate::runtime::IndexMethodKind::Bitmap => IndexKind::Bitmap,
             });
 
         let row_count = table_stats.map(|stats| stats.row_count).unwrap_or(0);
