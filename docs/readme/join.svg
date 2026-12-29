@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 264" width="1200" height="264" role="img" aria-labelledby="title desc">
+  <title id="title">Join airport rows with arrival guides</title>
+  <desc id="desc">The SQL query matches code to airport_code. Lisbon (LIS) returns Blue desk and Madrid (MAD) returns Orange desk.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1">
+      <stop stop-color="#10151e"/>
+      <stop offset="1" stop-color="#070a10"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ff2056" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#ff2056" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#b3c4db" stroke-opacity=".08"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="264" rx="20"/></clipPath>
+    <linearGradient id="wire">
+      <stop stop-color="#9c3656"/><stop offset=".5" stop-color="#ff446f"/><stop offset="1" stop-color="#ff779a"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#frame)" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">
+    <rect width="1200" height="264" fill="url(#bg)"/>
+    <ellipse cx="85" cy="0" rx="465" ry="237.6" fill="url(#glow)"/>
+    <rect width="1200" height="264" fill="url(#grid)"/>
+    <ellipse cx="600" cy="132" rx="190" ry="124" fill="url(#glow)" opacity=".6"/>
+    <g fill="#10141e" stroke="#3e4050" stroke-width="2">
+      <rect x="44" y="27" width="404" height="92" rx="12"/>
+      <rect x="44" y="145" width="404" height="92" rx="12"/>
+    </g>
+    <g fill="none" stroke="#ff547b" stroke-width="3" stroke-linejoin="round">
+      <rect x="70" y="58" width="34" height="30" rx="4"/>
+      <path d="M70 68H104M70 78H104M82 68V88"/>
+    </g>
+    <text x="66" y="200" fill="#ff547b" font-weight="bold" font-size="36">{}</text>
+    <g font-size="26" font-weight="bold">
+      <text x="134" y="68">flight_airports</text>
+      <text x="134" y="186">airport_guides</text>
+    </g>
+    <g font-size="22" fill="#acb7ca">
+      <text x="134" y="98"><tspan fill="#8dccff">code</tspan> · city</text>
+      <text x="134" y="216"><tspan fill="#8dccff">airport_code</tspan> · guide</text>
+    </g>
+    <path d="M448 73H475Q498 73 498 96V109Q498 132 521 132H718M448 191H475Q498 191 498 168V155Q498 132 521 132" fill="none" stroke="url(#wire)" stroke-width="3"/>
+    <g fill="#ff6086"><circle cx="448" cy="73" r="5"/><circle cx="448" cy="191" r="5"/><path d="M701 123 720 132 701 141Z"/></g>
+    <rect x="540" y="105" width="108" height="54" rx="27" fill="#411426" stroke="#ff426e" stroke-width="2"/>
+    <text x="594" y="141" fill="#ff91ac" text-anchor="middle" font-weight="bold" font-size="26">JOIN</text>
+    <rect x="732" y="32" width="424" height="200" rx="14" fill="#0f141d" stroke="#90304f" stroke-width="2"/>
+    <path d="M733 91H1155M733 161H1155" stroke="#303746" stroke-width="2"/>
+    <g font-size="22" fill="#a3b2c7">
+      <text x="759" y="69">code</text><text x="846" y="69">city</text><text x="975" y="69">desk</text>
+    </g>
+    <g font-size="24">
+      <text x="759" y="134" fill="#8dccff">LIS</text><text x="846" y="134">Lisbon</text><text x="975" y="134">Blue desk</text>
+      <text x="759" y="204" fill="#8dccff">MAD</text><text x="846" y="204">Madrid</text><text x="975" y="204">Orange desk</text>
+    </g>
+    <path d="M0 262H1200" stroke="#ff2056" stroke-width="4"/>
+  </g>
+</svg>

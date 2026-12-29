@@ -287,9 +287,11 @@ pub struct PhysicalMetadataFile {
     pub snapshots: Vec<SnapshotDescriptor>,
 }
 
+mod catalog_copy;
 mod helpers;
 mod json_codec;
 mod metadata_file;
+pub(crate) use catalog_copy::CatalogCopy;
 pub(crate) use metadata_file::check_collection_models;
 pub mod shm;
 

@@ -336,6 +336,12 @@ struct CheckpointVersion {
 }
 
 impl CheckpointVersion {
+    fn has_deferred_rows(&self) -> bool {
+        self.deferred_rows
+            .as_ref()
+            .is_none_or(|rows| !rows.is_empty())
+    }
+
     /// This version, kept by a checkpoint that defers the collection again.
     fn deferred_again(&self) -> Self {
         Self {
@@ -480,6 +486,8 @@ pub struct UnifiedStore {
     /// on the existing-series fast path.
     pub(crate) timeseries_series_cache:
         parking_lot::RwLock<Option<crate::runtime::TimeseriesSeriesCache>>,
+    pub(crate) timeseries_tag_cache:
+        parking_lot::RwLock<Option<crate::runtime::TimeseriesTagCache>>,
     /// The immediately previous published trees and any older reader-pinned
     /// trees. Root identities are persisted with the paged catalog.
     retired_btrees: parking_lot::Mutex<Vec<RetiredBTree>>,
@@ -537,6 +545,7 @@ pub struct UnifiedStore {
         std::sync::OnceLock<Arc<crate::storage::transaction::snapshot::SnapshotManager>>,
     pub(crate) checkpoint_compression: std::sync::OnceLock<CheckpointCompression>,
     embedded_commit_session: std::sync::OnceLock<crate::storage::embedded::EmbeddedCommitSession>,
+    disk_room: disk_room::DiskRoom,
     #[cfg(test)]
     pub(crate) test_fail_deferred_wal_append: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -575,6 +584,7 @@ mod commit;
 #[cfg(test)]
 mod commit_bench;
 mod config_keys;
+pub(crate) mod disk_room;
 mod impl_entities;
 #[cfg(test)]
 pub(crate) use impl_entities::ROW_VERSION_WALKS;
@@ -684,7 +694,7 @@ mod recovery_xid;
 pub mod secondary_index;
 
 use self::commit::StoreCommitCoordinator;
-pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard};
+pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard, TheseRows};
 use self::native_helpers::*;
 
 #[cfg(test)]

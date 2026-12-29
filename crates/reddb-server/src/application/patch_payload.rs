@@ -59,7 +59,7 @@ pub(crate) fn refuse_unknown_names(
         names.join(", ")
     );
     if unknown.iter().any(|name| READ_NAMES.contains(name)) {
-        message.push_str(". Send only what you want to change, not the whole answer of a read");
+        message.push_str(". Send only your own values, not the whole answer of a read");
     }
     Err(RedDBError::Query(message))
 }

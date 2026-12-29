@@ -3233,6 +3233,13 @@ impl LiveClusterCoordinator {
         self.catalog.read().clone()
     }
 
+    /// Why this server takes no rows for its copies now (B-1151).
+    fn no_room_for_copy(&self) -> Option<String> {
+        let runtime = self.runtime_ref().ok()?;
+        let answer = runtime.check_room_for_copy();
+        answer.err().map(|error| error.to_string())
+    }
+
     fn track_write(&self) -> ClusterWrite<'_> {
         self.active_writes.fetch_add(1, Ordering::Relaxed);
         ClusterWrite(&self.active_writes)
@@ -8597,6 +8604,42 @@ impl LiveClusterCoordinator {
         })
     }
 
+    /// Why an `INSERT ... ON CONFLICT (column) DO UPDATE` can't run here, if it
+    /// can't. The new row decides which server runs the statement. The row that
+    /// it collides with can belong to another server, unless both have the same
+    /// value in the column that places the rows (B-1202).
+    fn refused_upsert(&self, expr: Option<&QueryExpr>) -> Option<String> {
+        let Some(QueryExpr::Insert(insert)) = expr else {
+            return None;
+        };
+        let clause = insert.on_conflict.as_ref()?;
+        if !matches!(
+            clause.action,
+            reddb_rql::ast::OnConflictAction::DoUpdate { .. }
+        ) || is_system_collection(&insert.table)
+        {
+            return None;
+        }
+        let members = self.peers.read().values().filter(|p| !p.is_witness).count();
+        if members < 2 {
+            return None;
+        }
+        let placing = match self.shard_column_for(&insert.table) {
+            column if column == DOCUMENT_SHARD_COLUMN => "id".to_string(),
+            column => column,
+        };
+        if clause.target.iter().flatten().any(|column| {
+            let column = column.strip_prefix("body.").unwrap_or(column);
+            column.eq_ignore_ascii_case(&placing)
+        }) {
+            return None;
+        }
+        Some(format!(
+            "unsupported in a cluster: ON CONFLICT ... DO UPDATE on `{}` must name the column `{placing}`, because its value decides which server keeps a row. The row to update can be on another server. Read the row first, then UPDATE it by `{placing}`",
+            insert.table
+        ))
+    }
+
     fn route_query_with_expr(
         self: &Arc<Self>,
         sql: &str,
@@ -8626,6 +8669,10 @@ impl LiveClusterCoordinator {
             |coll| self.shard_column_for(coll),
             |coll| self.time_bucket_ns_for(coll),
         );
+        let classified = match self.refused_upsert(parsed_expr.as_ref()) {
+            Some(reason) => ClusterStatement::Unsupported(reason),
+            None => classified,
+        };
 
         // B-85 abort-only session fence: once an explicit cluster transaction
         // fails a write or replication step, reject EVERY subsequent statement
@@ -10750,6 +10797,15 @@ impl LiveClusterCoordinator {
         let reply = match forward_result {
             Ok(outcome) => match outcome.into_response()? {
                 Ok(reply) => reply,
+                // Only a write that reached the owner may have been stored.
+                Err(ForwardQueryError::TooLarge { message, sent })
+                    if !sent || read_until.is_some() =>
+                {
+                    return Err(RedDBError::Query(message));
+                }
+                Err(ForwardQueryError::TooLarge { .. }) => {
+                    return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
+                }
                 Err(ForwardQueryError::Connect(_))
                     if self.supervisor.inventory_id().is_some() && read_until.is_none() =>
                 {
@@ -11342,8 +11398,8 @@ impl LiveClusterCoordinator {
                 };
                 self.record_bloom_shadow_leg_outcome(coll_name, eq_col, proposal, has_hit);
             }
-            if let (Some(tq), Some(plan)) = (&parsed_tq, &leg_plan) {
-                truncate_scatter_leg_to_topk(&mut result, tq, Some(plan), limit);
+            if let Some(tq) = &parsed_tq {
+                truncate_scatter_leg_to_topk(&mut result, tq, leg_plan.as_ref(), limit);
             }
             Ok(result)
         };
@@ -11512,7 +11568,7 @@ impl LiveClusterCoordinator {
                                 ..Default::default()
                             };
                             snap_owned.apply_to(&mut fwd_req);
-                            let rpc = coord.supervisor.send_forward_query_rpc(
+                            let rpc = coord.supervisor.forward_query_with_stage(
                                 &peer.grpc_addr,
                                 fwd_req,
                                 timeout,
@@ -11538,7 +11594,14 @@ impl LiveClusterCoordinator {
                             };
                             let reply = match reply {
                                 Ok(reply) => reply,
-                                Err(err) => {
+                                // The owner lives. A new one would answer the same.
+                                Err(ForwardQueryError::TooLarge { message, .. }) => {
+                                    return Err(RedDBError::Query(message));
+                                }
+                                Err(
+                                    ForwardQueryError::Connect(err)
+                                    | ForwardQueryError::Dispatched(err),
+                                ) => {
                                     if coord.cluster_bloom_shadow_mode()
                                         == ClusterBloomShadowMode::Shadow
                                     {
@@ -13479,8 +13542,8 @@ impl LiveClusterCoordinator {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
         self.check_read_generation(coll_name, generation)?;
-        if let (Some(tq), Some(plan)) = (&parsed_tq, &leg_plan) {
-            truncate_scatter_leg_to_topk(&mut result, tq, Some(plan), tq.limit);
+        if let Some(tq) = &parsed_tq {
+            truncate_scatter_leg_to_topk(&mut result, tq, leg_plan.as_ref(), tq.limit);
         }
         Ok(result)
     }
@@ -14083,7 +14146,6 @@ impl LiveClusterCoordinator {
         collection: String,
         columns: Vec<String>,
         rows: Vec<Vec<WireValue>>,
-        prevalidated: bool,
         requested_commit_policy: Option<CommitPolicy>,
         incoming_hops: u8,
     ) -> RedDBResult<u64> {
@@ -14120,11 +14182,7 @@ impl LiveClusterCoordinator {
                     val_rows.push(vals);
                 }
                 let _guard = LocalExecGuard::enter();
-                let count = if prevalidated {
-                    runtime.create_rows_batch_prevalidated_columnar(collection, schema, val_rows)?
-                } else {
-                    runtime.create_rows_batch_columnar(collection, schema, val_rows)?
-                };
+                let count = runtime.create_rows_batch_columnar(collection, schema, val_rows)?;
                 return Ok(count as u64);
             }
         }
@@ -14212,7 +14270,6 @@ impl LiveClusterCoordinator {
                 &coll_id,
                 local_groups,
                 schema_arc,
-                prevalidated,
                 requested_commit_policy,
             );
         }
@@ -14242,7 +14299,6 @@ impl LiveClusterCoordinator {
                             &cid,
                             local_groups,
                             schema,
-                            prevalidated,
                             requested_commit_policy,
                         )
                     })
@@ -14266,7 +14322,8 @@ impl LiveClusterCoordinator {
                             ClusterBulkForwardRequest {
                                 collection: coll,
                                 bulk_binary_payload: payload,
-                                prevalidated,
+                                // Another node checks the rules of the table too.
+                                prevalidated: false,
                                 commit_policy: cp,
                                 hop: u32::from(incoming_hops.saturating_add(1)),
                                 metrics: None,
@@ -14310,7 +14367,6 @@ impl LiveClusterCoordinator {
         coll_id: &CollectionId,
         local_groups: BTreeMap<(RangeId, OwnershipEpoch), (Vec<u8>, Vec<Vec<Value>>)>,
         schema: Arc<Vec<String>>,
-        prevalidated: bool,
         requested_commit_policy: Option<CommitPolicy>,
     ) -> RedDBResult<u64> {
         if local_groups.is_empty() {
@@ -14425,15 +14481,7 @@ impl LiveClusterCoordinator {
             let before_cdc_lsn = runtime.cdc_current_lsn();
             let inserted = {
                 let _guard = LocalExecGuard::enter();
-                if prevalidated {
-                    runtime.create_rows_batch_prevalidated_columnar(
-                        coll_name.clone(),
-                        schema,
-                        combined_rows,
-                    )?
-                } else {
-                    runtime.create_rows_batch_columnar(coll_name.clone(), schema, combined_rows)?
-                }
+                runtime.create_rows_batch_columnar(coll_name.clone(), schema, combined_rows)?
             };
             let events = runtime.cdc_poll(before_cdc_lsn, inserted.saturating_add(4096));
             let db_snap = runtime.db();
@@ -14747,7 +14795,6 @@ impl LiveClusterCoordinator {
             decoded.collection,
             decoded.columns,
             decoded.rows,
-            req.prevalidated,
             commit_policy,
             req.hop.min(u32::from(u8::MAX)) as u8,
         ))
@@ -15221,6 +15268,14 @@ impl LiveClusterCoordinator {
         &self,
         req: ClusterRangeBatchRequest,
     ) -> ClusterRangeBatchReply {
+        if let Some(error) = self.no_room_for_copy() {
+            return ClusterRangeBatchReply {
+                accepted: false,
+                range_applied_lsn: self.local_range_applied_lsn(&req.collection, req.range_id),
+                fenced: false,
+                error,
+            };
+        }
         let _write = self.track_write();
         self.sync_from_supervisor_log();
         let runtime = match self.runtime_ref() {
@@ -15882,6 +15937,16 @@ impl LiveClusterCoordinator {
     ) -> Vec<ClusterRangeStreamAck> {
         if frames.is_empty() {
             return Vec::new();
+        }
+        if let Some(error) = self.no_room_for_copy() {
+            let refuse = |frame: ClusterRangeStreamFrame| ClusterRangeStreamAck {
+                seq: frame.seq,
+                accepted: false,
+                range_applied_lsn: self.local_range_applied_lsn(&frame.collection, frame.range_id),
+                fenced: false,
+                error: error.clone(),
+            };
+            return frames.into_iter().map(refuse).collect();
         }
         let _write = self.track_write();
         self.sync_from_supervisor_log();
@@ -22510,7 +22575,6 @@ fn record_get_ci<'a>(rec: &'a UnifiedRecord, col: &str) -> Option<&'a Value> {
     None
 }
 
-/// Only plain, fully planned ORDER BY reads can discard candidates locally.
 /// The coordinator still applies OFFSET once, after merging all legs.
 fn scatter_leg_topk_budget(
     tq: &TableQuery,
@@ -22518,8 +22582,7 @@ fn scatter_leg_topk_budget(
     limit: Option<u64>,
 ) -> Option<usize> {
     let keep = tq.offset.unwrap_or(0).checked_add(limit?)?;
-    if tq.order_by.is_empty()
-        || sort_plan?.keys.len() != tq.order_by.len()
+    if (!tq.order_by.is_empty() && sort_plan?.keys.len() != tq.order_by.len())
         || tq.limit_param.is_some()
         || tq.offset_param.is_some()
         || tq.distinct
@@ -25461,7 +25524,10 @@ mod tests {
     }
 
     fn mirror_replica() -> Arc<LiveClusterCoordinator> {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        mirror_replica_of(RedDBRuntime::in_memory().unwrap())
+    }
+
+    fn mirror_replica_of(rt: RedDBRuntime) -> Arc<LiveClusterCoordinator> {
         rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
             .unwrap();
         let (coord, _, _) = two_mirrored_ranges(rt.clone());
@@ -25886,6 +25952,52 @@ mod tests {
         let ack = ack.join().unwrap();
         assert!(!ack.accepted && !ack.fenced);
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
+    }
+
+    /// B-1151: the owner of the range must not count such a copy.
+    #[test]
+    fn a_copy_without_room_on_its_disk_confirms_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let options = crate::RedDBOptions::persistent(folder.path().join("copy.rdb"))
+            .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+            .unwrap();
+        let peer = mirror_replica_of(RedDBRuntime::with_options(options).unwrap());
+        let store = peer.runtime_ref().unwrap().db().store();
+        let batch = |lsn| mirror_batch(&[mirror_row(lsn, 1)], 1);
+        let frame = |lsn| ClusterRangeStreamFrame {
+            seq: lsn,
+            collection: "kv".into(),
+            range_id: 0,
+            term: 1,
+            ownership_epoch: 1,
+            owner_id: "node-2".into(),
+            change_records_binary: encode_change_batch_binary(&[mirror_row(lsn, 1)]),
+            epoch_first_lsn: 0,
+            previous_epoch: 0,
+        };
+        let first = peer.handle_replicate_range_batch(batch(1));
+        assert!(first.accepted, "{}", first.error);
+
+        store.set_free_disk_for_test(Some(1));
+        let reply = peer.handle_replicate_range_batch(batch(2));
+        assert!(!reply.accepted && !reply.fenced, "{reply:?}");
+        assert!(reply.error.contains("the disk is almost full"), "{reply:?}");
+        assert_eq!(reply.range_applied_lsn, 1);
+        for ack in peer.handle_replicate_range_stream_batch(vec![frame(2), frame(3)]) {
+            assert!(!ack.accepted && !ack.fenced, "{ack:?}");
+            assert_eq!(ack.range_applied_lsn, 1);
+        }
+        assert!(store.get("kv", EntityId::new(2)).is_none());
+        assert_eq!(store.write_failure(), None, "no restart is needed");
+
+        store.set_free_disk_for_test(None);
+        let reply = peer.handle_replicate_range_batch(batch(2));
+        assert!(reply.accepted, "{}", reply.error);
+        let acks = peer.handle_replicate_range_stream_batch(vec![frame(3)]);
+        assert!(acks.iter().all(|ack| ack.accepted), "{acks:?}");
+        for id in 1..=3 {
+            assert!(store.get("kv", EntityId::new(id)).is_some());
+        }
     }
 
     #[test]
@@ -39725,6 +39837,33 @@ mod tests {
                 let mirrored_id = local_mirror_id_on_n1.expect("key mirrored on n1");
                 let owned_id = local_owned_id_on_n1.expect("key owned by n1");
 
+                let local_cuts: Vec<_> = coords_bg[0]
+                    .catalog
+                    .read()
+                    .ranges_for(&coll)
+                    .filter(|range| range.role_of(&coords_bg[0].local_identity) == RangeRole::Replica)
+                    .map(LegRangeCut::from_range)
+                    .collect();
+                let mirror_rows = |sql: &str| {
+                    coords_bg[0]
+                        .execute_local_mirror_leg(
+                            &coll,
+                            &local_cuts,
+                            sql,
+                            &[],
+                            Some(parse_multi(sql).expect("parse mirror query")),
+                            false,
+                            false,
+                            ClusterReadPreference::MirrorOnly,
+                        )
+                        .expect("read local mirrors")
+                        .result
+                        .records
+                        .len()
+                };
+                assert!(mirror_rows("SELECT id FROM b118b_items") > 2);
+                assert_eq!(mirror_rows("SELECT id FROM b118b_items LIMIT 1 OFFSET 1"), 2);
+
                 // 2. Single-key MirrorOnly read on local mirror -> ZERO owner hops!
                 let local_before = coords_bg[0].local_handled_total();
                 let fwd_before = coords_bg[0].forwarded_requests_total();
@@ -40545,9 +40684,15 @@ mod tests {
         // The parser currently only supports FETCH ... ONLY.
         assert!(parse_multi("SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES").is_err());
 
+        let any = parse_tq("SELECT id FROM t WHERE score > 3 LIMIT 5 OFFSET 7");
+        assert_eq!(scatter_leg_topk_budget(&any, None, any.limit), Some(12));
+
         // Set operations and windowed or grouped queries cannot be truncated locally.
         for bad_sql in [
-            "SELECT id FROM t LIMIT 5",
+            "SELECT DISTINCT score FROM t LIMIT 5",
+            "SELECT COUNT(*) FROM t LIMIT 5",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY score) AS rn FROM t LIMIT 5",
+            "SELECT id FROM t",
             "SELECT DISTINCT score FROM t ORDER BY score DESC LIMIT 5",
             "SELECT DISTINCT ON (score) score FROM t ORDER BY score LIMIT 5",
             "SELECT grp, COUNT(*) FROM t GROUP BY grp HAVING COUNT(*) > 1 ORDER BY grp LIMIT 5",

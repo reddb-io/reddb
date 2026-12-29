@@ -233,7 +233,8 @@ pub(crate) fn update_returning_columns_for_policy(
             push_returning_policy_column(&mut columns, column);
         }
     }
-    (!columns.is_empty()).then_some(columns)
+    // `*` reads the collection, also one without named columns.
+    (project_all || !columns.is_empty()).then_some(columns)
 }
 
 pub(crate) fn collect_returning_star_columns(

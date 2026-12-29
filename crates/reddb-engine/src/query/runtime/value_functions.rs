@@ -336,26 +336,16 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
         "JSON_PARSE" => json_parse_impl(args.first()?),
         "JSON_SET" => json_set_impl(args.first()?, args.get(1)?, args.get(2)?),
         "JSON_ARRAY_LENGTH" => {
+            if let [Value::Array(values)] = args {
+                return Some(Value::Integer(values.len() as i64));
+            }
             let v = value_to_json(args.first()?)?;
             match v {
                 crate::json::Value::Array(a) => Some(Value::Integer(a.len() as i64)),
                 _ => Some(Value::Null),
             }
         }
-        "JSON_TYPEOF" => {
-            let v = value_to_json(args.first()?)?;
-            let name = match v {
-                crate::json::Value::Null => "null",
-                crate::json::Value::Bool(_) => "boolean",
-                crate::json::Value::Integer(_) => "number",
-                crate::json::Value::Number(_) => "number",
-                crate::json::Value::Decimal(_) => "number",
-                crate::json::Value::String(_) => "string",
-                crate::json::Value::Array(_) => "array",
-                crate::json::Value::Object(_) => "object",
-            };
-            Some(Value::text(name.to_string()))
-        }
+        "JSON_TYPEOF" => super::sql_json::json_typeof(args.first()?),
         "JSON_VALID" => {
             let text: String = match args.first()? {
                 Value::Text(s) => s.to_string(),

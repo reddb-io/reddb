@@ -78,6 +78,12 @@ use reddb_types::{DataType, Value};
 /// every consumer just provides a `Row` impl that resolves a
 /// `FieldRef` to a `Value`.
 pub trait Row {
+    fn document_source(
+        &self,
+    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+        None
+    }
+
     /// Resolve a column / property reference. Returns `None` when the
     /// reference is unknown (the evaluator surfaces this as
     /// [`EvalError::UnknownColumn`]) or `Some(Value::Null)` when the
@@ -213,6 +219,37 @@ impl EvalError {
                 | Self::InvalidArrayFunctionArgument(_)
                 | Self::RegexArgumentType
         )
+    }
+
+    /// What failed, without any part of the value.
+    pub fn without_value(&self) -> String {
+        match self {
+            Self::ImplicitCastFailed { from, to, .. } => {
+                format!("implicit cast {from:?} -> {to:?} failed")
+            }
+            Self::CastFailed { from, to, .. } => format!("cast {from:?} -> {to:?} failed"),
+            Self::InvalidNumericResult { function, .. } => {
+                format!("invalid numeric result in {function}")
+            }
+            Self::JsonParseFailed { .. } => "JSON_PARSE failed to parse JSON".to_string(),
+            Self::CronFailed(_) => "a CRON function failed".to_string(),
+            Self::ExistsFailed(_) => "a nested SELECT failed".to_string(),
+            // These name types, functions and columns.
+            Self::UnknownColumn(_)
+            | Self::UnboundParameter(_)
+            | Self::OperatorMismatch { .. }
+            | Self::UnaryMismatch { .. }
+            | Self::UnknownFunction { .. }
+            | Self::ArithmeticOverflow { .. }
+            | Self::DivisionByZero
+            | Self::InvalidRegularExpression
+            | Self::InvalidTextFunctionArgument(_)
+            | Self::InvalidArrayFunctionArgument(_)
+            | Self::InvalidRoundingArgument(_)
+            | Self::RegexArgumentType
+            | Self::ReadLimitExceeded { .. }
+            | Self::EmptyInList => self.to_string(),
+        }
     }
 }
 
@@ -383,6 +420,12 @@ fn eval_binary(
     if op == BinOp::Eq {
         if let Some(array) = rhs.any_array_operand() {
             let array = evaluate_with_literal_decoder(array, row, decode_literal)?;
+            let array = match &array {
+                Value::Json(bytes) => {
+                    super::runtime::values::decode_json_array(bytes).unwrap_or(array)
+                }
+                _ => array,
+            };
             if !matches!(array, Value::Null | Value::Array(_)) {
                 return Err(EvalError::OperatorMismatch {
                     op,
@@ -878,6 +921,42 @@ fn eval_cast(
     })
 }
 
+struct DocumentInputRow<'a> {
+    row: &'a dyn Row,
+    source: super::runtime::field_resolution::DocumentSource<'a>,
+}
+
+impl Row for DocumentInputRow<'_> {
+    fn document_source(&self) -> Option<super::runtime::field_resolution::DocumentSource<'_>> {
+        Some(self.source)
+    }
+
+    fn get(&self, field: &FieldRef) -> Option<Value> {
+        self.row
+            .get(field)
+            .map(|value| super::runtime::sql_json::document_input(self.source, field, value))
+    }
+
+    fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
+        Ok(self
+            .row
+            .try_get(field)?
+            .map(|value| super::runtime::sql_json::document_input(self.source, field, value)))
+    }
+
+    fn regex_cache(&self) -> Option<&RegexCache> {
+        self.row.regex_cache()
+    }
+
+    fn evaluate_exists(
+        &self,
+        query: &reddb_rql::ast::QueryExpr,
+        parameters: &[Value],
+    ) -> Result<bool, EvalError> {
+        self.row.evaluate_exists(query, parameters)
+    }
+}
+
 fn eval_function(
     name: &str,
     args: &[Expr],
@@ -918,12 +997,28 @@ fn eval_function(
         return Ok(Value::Null);
     }
 
-    let arg_values: Vec<Value> = args
-        .iter()
-        .map(|a| evaluate_with_literal_decoder(a, row, decode_literal))
-        .collect::<Result<Vec<_>, _>>()?;
     let sql_name = name.to_ascii_uppercase();
-    if reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
+    let document_row;
+    let source = row.document_source();
+    let input_row = match source {
+        Some(source)
+            if !source.record.document_numbers().is_empty()
+                && super::runtime::sql_json::takes_document_input(&sql_name) =>
+        {
+            document_row = DocumentInputRow { row, source };
+            &document_row as &dyn Row
+        }
+        _ => row,
+    };
+    let inputs =
+        super::runtime::sql_json::function_inputs(&sql_name, args, source, 0, |arg, _| {
+            evaluate_with_literal_decoder(arg, input_row, decode_literal)
+        })?;
+    if let Some(kind) = inputs.document_type {
+        return Ok(kind);
+    }
+    let arg_values = inputs.values;
+    if sql_name == "JSON_TYPEOF" || reddb_rql::sql_lowering::is_sql_json_function(&sql_name) {
         return super::runtime::sql_json::evaluate(&sql_name, &arg_values).ok_or_else(|| {
             EvalError::UnknownFunction {
                 name: name.into(),
@@ -1622,8 +1717,32 @@ fn eval_between(
     let v = evaluate_with_literal_decoder(target, row, decode_literal)?;
     let lo = evaluate_with_literal_decoder(low, row, decode_literal)?;
     let hi = evaluate_with_literal_decoder(high, row, decode_literal)?;
-    if v.is_null() || lo.is_null() || hi.is_null() {
+    if v.is_null() || (lo.is_null() && hi.is_null()) {
         return Ok(Value::Null);
+    }
+    if lo.is_null() || hi.is_null() {
+        if ![target, low, high]
+            .into_iter()
+            .any(super::runtime::filter::contains_json_function)
+        {
+            return Ok(Value::Null);
+        }
+        let (bound, op, outside) = if lo.is_null() {
+            (hi, BinOp::Le, std::cmp::Ordering::Greater)
+        } else {
+            (lo, BinOp::Ge, std::cmp::Ordering::Less)
+        };
+        let bound = text_beside_number(&v, bound);
+        let order = compare_values(&v, &bound).ok_or(EvalError::OperatorMismatch {
+            op,
+            lhs: v.data_type(),
+            rhs: bound.data_type(),
+        })?;
+        return Ok(if order == outside {
+            Value::Boolean(negated)
+        } else {
+            Value::Null
+        });
     }
     let lo = text_beside_number(&v, lo);
     let hi = text_beside_number(&v, hi);

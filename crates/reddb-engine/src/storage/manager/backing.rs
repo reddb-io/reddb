@@ -275,6 +275,24 @@ impl PinnedBackingView<'_> {
             .restore_owned_row_schemas(std::iter::once(&mut entity));
         Ok(entity)
     }
+
+    pub fn base_record_decoder(
+        &self,
+        limit_bytes: usize,
+    ) -> impl FnMut(&EncodedRecord) -> Result<UnifiedEntity, StoreError> + '_ {
+        let mut cache = SealedBlockCache::default();
+        let limit_bytes = limit_bytes.min(self.backing.read_bytes_max);
+        move |record| {
+            let (mut entity, _) = record.decode_with_sealed_cache(
+                self.backing.format_version,
+                limit_bytes,
+                Some(&mut cache),
+            )?;
+            self.manager
+                .restore_owned_row_schemas(std::iter::once(&mut entity));
+            Ok(entity)
+        }
+    }
 }
 
 /// A cold collection with no resident changes at the checkpoint boundary.
@@ -360,6 +378,33 @@ struct FirstBaseInserts<'a> {
     revisions: &'a [(u64, u64)],
     ids: &'a [EntityId],
     omitted: &'a dyn Fn(&UnifiedEntity) -> bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+static ACTIVE_DOCUMENT_HELPERS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(target_family = "wasm"))]
+struct DocumentScanHelpers(usize);
+
+#[cfg(not(target_family = "wasm"))]
+impl DocumentScanHelpers {
+    fn acquire(limit: usize) -> Self {
+        let previous = ACTIVE_DOCUMENT_HELPERS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                (active < limit).then_some(limit)
+            })
+            .unwrap_or(limit);
+        Self(limit - previous)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for DocumentScanHelpers {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            ACTIVE_DOCUMENT_HELPERS.fetch_sub(self.0, Ordering::Relaxed);
+        }
+    }
 }
 
 impl SegmentManager {
@@ -992,6 +1037,7 @@ impl SegmentManager {
                 self.next_segment_id.fetch_add(1, Ordering::SeqCst),
                 &self.collection,
             );
+            segment.count_walks_in(&self.rows_walked);
             if !self.config.track_checkpoint_mutations {
                 segment.set_track_checkpoint_mutations(false);
             }
@@ -2228,7 +2274,8 @@ impl SegmentManager {
         let backing = backing_guard.as_ref().expect("checked backing");
         let leaf_ids = leaf_ids.expect("checked leaf_ids");
         let total_chunks = leaf_ids.len().div_ceil(morsel_size);
-        let active_workers = workers.min(total_chunks).max(1);
+        let helpers = DocumentScanHelpers::acquire(workers.min(total_chunks).saturating_sub(1));
+        let active_workers = helpers.0 + 1;
         let effective_limit = limit_bytes.min(backing.read_bytes_max);
         let format_version = backing.format_version;
         let table_name = self.collection.as_str();
@@ -2245,20 +2292,22 @@ impl SegmentManager {
         };
 
         let next_chunk = AtomicUsize::new(0);
+        let chunk_bounds = vec![std::sync::OnceLock::new(); total_chunks];
         let stop_all = AtomicBool::new(false);
         let first_err: parking_lot::Mutex<Option<StoreError>> = parking_lot::Mutex::new(None);
 
+        let capture_reads = crate::storage::scan_metrics::active();
         let worker_outputs: Vec<(A, BorrowedDocumentScanMetrics)> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(active_workers);
-            for _ in 0..active_workers {
+            let run_worker = {
                 let next_chunk_ref = &next_chunk;
+                let bounds_ref = &chunk_bounds;
                 let stop_all_ref = &stop_all;
                 let first_err_ref = &first_err;
                 let leaf_ids_ref = leaf_ids.as_slice();
                 let overlay_ref = &overlay_set;
                 let init_ref = &init_acc;
                 let visit_ref = &visit_item;
-                handles.push(scope.spawn(move || {
+                move || {
                     let mut acc = init_ref();
                     let mut local_metrics = BorrowedDocumentScanMetrics::default();
                     let mut vocab_cache = DocLeafVocabCache::default();
@@ -2271,6 +2320,8 @@ impl SegmentManager {
                         }
                         let start = chunk_idx * morsel_size;
                         let end = (start + morsel_size).min(leaf_ids_ref.len());
+                        let mut low = u64::MAX;
+                        let mut high = u64::MIN;
                         let mut deferred_fallback: Vec<EncodedRecord> = Vec::new();
                         let mut leaf_cb = |rec_id: EntityId,
                                            payload: BorrowedRecordPayload<'_>|
@@ -2278,6 +2329,8 @@ impl SegmentManager {
                             if stop_all_ref.load(Ordering::Acquire) {
                                 return Ok(false);
                             }
+                            low = low.min(rec_id.raw());
+                            high = high.max(rec_id.raw());
                             local_metrics.base_rows_seen += 1;
                             if (!overlay_ref.is_empty() && overlay_ref.contains(&rec_id))
                                 || (!backing.removed.is_empty()
@@ -2326,6 +2379,11 @@ impl SegmentManager {
                             &mut leaf_cb,
                         ) {
                             Ok(Some((_, leaf_stats))) => {
+                                if low <= high {
+                                    bounds_ref[chunk_idx]
+                                        .set((low, high))
+                                        .expect("each leaf range has a single owner");
+                                }
                                 local_metrics.leaf_visits += leaf_stats.leaf_visits;
                                 local_metrics.overflow_reads += leaf_stats.overflow_reads;
                             }
@@ -2357,7 +2415,7 @@ impl SegmentManager {
                                         local_metrics.fallback_entity_rows += 1;
                                         if !visit_ref(
                                             &mut acc,
-                                            chunk_idx,
+                                            total_chunks + chunk_idx,
                                             BorrowedDocumentScanItem::Entity(&entity),
                                         ) {
                                             stop_all_ref.store(true, Ordering::Release);
@@ -2379,19 +2437,56 @@ impl SegmentManager {
                         }
                     }
                     (acc, local_metrics)
+                }
+            };
+            let mut handles = Vec::with_capacity(active_workers - 1);
+            for _ in 1..active_workers {
+                handles.push(scope.spawn(move || {
+                    if capture_reads {
+                        let (output, reads) = crate::storage::scan_metrics::capture(run_worker);
+                        (output, Some(reads))
+                    } else {
+                        (run_worker(), None)
+                    }
                 }));
             }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .expect("borrowed document morsel scan worker panicked")
-                })
-                .collect()
+            let mut outputs = Vec::with_capacity(active_workers);
+            outputs.push(run_worker());
+            for handle in handles {
+                let (output, reads) = handle
+                    .join()
+                    .expect("borrowed document morsel scan worker panicked");
+                if let Some(reads) = reads {
+                    crate::storage::scan_metrics::record(|total| {
+                        total.logical_page_reads += reads.logical_page_reads;
+                        total.page_cache_hits += reads.page_cache_hits;
+                        total.file_page_reads += reads.file_page_reads;
+                        total.sealed_rows_pruned += reads.sealed_rows_pruned;
+                        total.sealed_block_decompressions += reads.sealed_block_decompressions;
+                    });
+                }
+                outputs.push(output);
+            }
+            outputs
         });
 
+        drop(helpers);
         if let Some(err) = first_err.into_inner() {
             return Err(err);
+        }
+        let mut previous_high = None;
+        for (low, high) in chunk_bounds
+            .into_iter()
+            .filter_map(std::sync::OnceLock::into_inner)
+        {
+            if previous_high.is_some_and(|key| low <= key) {
+                return Err(crate::storage::collection_read::read_error(
+                    crate::storage::btree::BTreeError::Corrupted(
+                        "leaf slice does not advance its key range".into(),
+                    ),
+                ));
+            }
+            previous_high = Some(high);
         }
 
         let mut accs = Vec::with_capacity(worker_outputs.len() + 1);
@@ -2409,7 +2504,7 @@ impl SegmentManager {
             identities.sort_unstable();
             identities.dedup();
             let mut overlay_acc = init_acc();
-            let overlay_chunk = total_chunks;
+            let overlay_chunk = 2 * total_chunks;
             for id in identities {
                 let result = self.get_with(id, |entity| {
                     if !Self::scan_entity_visible(snapshot, entity) {
@@ -3296,6 +3391,10 @@ impl SegmentManager {
         Some((Arc::clone(&backing.source), Arc::new(overlay)))
     }
 
+    /// What memory changes for the rows of `key`: its rows there, and a mask for
+    /// each of its saved rows that was removed or replaced. A row renamed away
+    /// from the key must still hide its saved version. The cost follows the rows
+    /// of this key, not all rows changed since the last checkpoint.
     fn current_backing_key_overlay(
         &self,
         key: &str,
@@ -3305,38 +3404,52 @@ impl SegmentManager {
         let Some(backing) = backing.as_ref() else {
             return Ok(None);
         };
-        let mut overlay: FrozenOverlay = backing.removed.iter().map(|id| (*id, None)).collect();
-        let schema = self.column_schema();
-        let key_column = schema
-            .as_ref()
+        let mut overlay = FrozenOverlay::new();
+        if let Some(mut saved) = backing.source.key_cursor(key)? {
+            while let Some(id) = saved.peek_id()? {
+                if backing.removed.contains(&id) || self.get_with(id, |_| ()).is_some() {
+                    overlay.insert(id, None);
+                }
+                saved.skip_record()?;
+            }
+        } else {
+            // Without a key index the reader goes through every saved row.
+            self.rows_walked
+                .fetch_add(backing.removed.len() as u64, Ordering::Relaxed);
+            overlay.extend(backing.removed.iter().map(|id| (*id, None)));
+            self.for_each_entity_source(|_, entity| {
+                overlay.insert(entity.id, None);
+                true
+            });
+        }
+        let position = self
+            .column_schema()
             .and_then(|schema| schema.iter().position(|name| name == "key"));
         let mut failure = None;
-        self.for_each_entity_source(|segment, entity| {
-            let key_matches = match (&entity.data, key_column) {
-                (crate::storage::entity::EntityData::Row(row), Some(index)) if row.named.is_none() && row.schema.is_none() => {
-                    matches!(row.columns.get(index), Some(reddb_types::Value::Text(stored)) if stored.as_ref() == key)
+        let (growing, sealed) = self.segments_at_once();
+        for segment in growing.iter().chain(&sealed) {
+            let segment = segment.read();
+            segment.for_each_key_entity(key, position, &mut |entity| {
+                if failure.is_some() {
+                    return;
                 }
-                _ => crate::storage::segment_key_lookup::SegmentKeyLookup::key(entity) == Some(key),
-            };
-            let bytes = if key_matches {
                 let required_bytes = crate::storage::memory_size::entity_bytes(entity);
                 if required_bytes > backing.read_bytes_max {
                     failure = Some(StoreError::ReadLimitExceeded {
                         required_bytes,
                         limit_bytes: backing.read_bytes_max,
                     });
-                    return false;
+                    return;
                 }
                 let metadata = segment.get_metadata(entity.id);
-                Some(Arc::from(serialize_paged_entity_record(entity, metadata.as_ref(), backing.format_version)))
-            } else {
-                // A row renamed away from the requested key must still hide
-                // the old base candidate. No unrelated payload/metadata copy.
-                None
-            };
-            overlay.insert(entity.id, bytes);
-            true
-        });
+                let record = serialize_paged_entity_record(
+                    entity,
+                    metadata.as_ref(),
+                    backing.format_version,
+                );
+                overlay.insert(entity.id, Some(Arc::from(record)));
+            });
+        }
         if let Some(error) = failure {
             return Err(error);
         }

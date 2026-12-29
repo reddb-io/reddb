@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-file"
-version = "1.62.35"
+version = "1.63.0"
 edition.workspace = true
 authors.workspace = true
 description = "RedDB file artifact layer: single-file .rdb layout, WAL, snapshots, checkpoints, locks, and recovery."
@@ -17,7 +17,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["full"]
-full = ["dep:fs2"]
+full = ["dep:fs2", "lz4_flex/safe-decode"]
 
 [dependencies]
 reddb-types = { workspace = true }

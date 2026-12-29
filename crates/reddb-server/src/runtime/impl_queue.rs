@@ -501,7 +501,7 @@ impl RedDBRuntime {
     /// What a reader needs when its wait starts and again before each
     /// delivery, because its rights can change while it waits.
     fn check_live_read(&self, queue: &str, group: Option<&str>, consumer: &str) -> RedDBResult<()> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
         let read =
             reddb_rql::ast::QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupRead {
                 queue: queue.to_string(),
@@ -1457,7 +1457,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
         let locks = self.locks_to_change(&query.name);
         let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
@@ -1981,7 +1981,19 @@ impl RedDBRuntime {
             QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. }
         );
         if !is_read_only {
-            self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+            // The others take messages out, also on an almost full disk.
+            let puts_in = matches!(
+                cmd,
+                QueueCommand::Push { .. }
+                    | QueueCommand::PushBatch { .. }
+                    | QueueCommand::GroupCreate { .. }
+                    | QueueCommand::Move { .. }
+            );
+            self.check_write(if puts_in {
+                crate::runtime::write_gate::WriteKind::Dml
+            } else {
+                crate::runtime::write_gate::WriteKind::Delete
+            })?;
         }
         let pushed = match cmd {
             QueueCommand::Push { value, .. } => std::slice::from_ref(value),
@@ -2075,6 +2087,9 @@ impl RedDBRuntime {
                     .dedup_window_ms
                     .unwrap_or(reddb_rql::ast::DEFAULT_QUEUE_DEDUP_WINDOW_MS);
                 let expires_at_ns = now_ns().saturating_add(window_ms.saturating_mul(1_000_000));
+                let tenant = dedup_key
+                    .as_ref()
+                    .and_then(|_| self.queue_dedup_tenant(queue));
                 let mut stored = None;
                 let mut remembered = None;
                 let id = if self.queue_autocommit(store.as_ref()) {
@@ -2092,7 +2107,7 @@ impl RedDBRuntime {
                                 dedup_key,
                                 id,
                                 expires_at_ns,
-                                self.queue_dedup_tenant(queue).as_deref(),
+                                tenant.as_deref(),
                             ),
                         )?;
                         rows.inserts
@@ -2105,6 +2120,22 @@ impl RedDBRuntime {
                         config.max_size,
                         1,
                     );
+                    // An open transaction with a push of the same key learns of
+                    // this one at its COMMIT.
+                    let pushed = dedup_key
+                        .clone()
+                        .map(|key| (self.snapshot_manager(), queue.clone(), tenant.clone(), key));
+                    let refuse = move |store: &UnifiedStore, previous: &[RowPublication]| {
+                        let refused = refuse(store, previous)?;
+                        if let (None, Some((manager, queue, tenant, key))) = (&refused, &pushed) {
+                            manager.note_committed_keys(
+                                manager.allocate_committed_xid(),
+                                QUEUE_META_COLLECTION,
+                                [(queue.as_str(), tenant.as_deref(), key.as_str())],
+                            );
+                        }
+                        Ok(refused)
+                    };
                     match self.store_queue_rows_unless(rows, dedup_key.is_some(), refuse)? {
                         Ok(rows) => stored = Some(rows),
                         Err(existing_id) => {
@@ -2124,7 +2155,7 @@ impl RedDBRuntime {
                             dedup_key,
                             id,
                             expires_at_ns,
-                            self.queue_dedup_tenant(queue).as_deref(),
+                            tenant.as_deref(),
                         )?;
                         remembered = Some(metadata_id);
                         self.stamp_xmin_if_in_txn(QUEUE_META_COLLECTION, metadata_id);
@@ -2132,8 +2163,21 @@ impl RedDBRuntime {
                             self.record_pending_queue_dedup(
                                 current_connection_id(),
                                 queue,
+                                tenant.as_deref(),
                                 dedup_key,
                                 metadata_id,
+                            );
+                        } else {
+                            // A versioned queue: a transaction of this one
+                            // command, which holds the publication lock.
+                            let manager = self.snapshot_manager();
+                            let writer = self
+                                .graph_insert_xid()
+                                .unwrap_or_else(|| manager.allocate_committed_xid());
+                            manager.note_committed_keys(
+                                writer,
+                                QUEUE_META_COLLECTION,
+                                [(queue.as_str(), tenant.as_deref(), dedup_key)],
                             );
                         }
                     }

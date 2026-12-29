@@ -17,8 +17,6 @@
 //! A divergence is reported by naming the offending transport alongside the
 //! baseline (embedded) and the mismatching transport's actual values.
 
-#![cfg(all(feature = "redwire", feature = "embedded"))]
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -753,28 +751,14 @@ async fn cross_transport_document_crud_results_are_equivalent() {
     }
 }
 
-#[tokio::test]
-async fn cross_transport_bigint_results_are_equivalent() {
-    let runtime =
-        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
+struct Servers {
+    http: SocketAddr,
+    grpc: u16,
+    redwire: SocketAddr,
+    pgwire: SocketAddr,
+}
 
-    runtime
-        .execute_query(
-            "CREATE TABLE xport_bigint (id BIGSERIAL PRIMARY KEY, big_num BIGINT NOT NULL, note TEXT NULL)",
-        )
-        .expect("create bigint table");
-    runtime
-        .execute_query(
-            "INSERT INTO xport_bigint (big_num, note) VALUES \
-             (42, 'small'), \
-             (9007199254740993, 'beyond_js_safe'), \
-             (-123456789012345, NULL)",
-        )
-        .expect("insert bigint rows");
-
-    let sql = "SELECT id, big_num, note FROM xport_bigint ORDER BY id";
-    let sql_redwire = "SELECT id, big_num, note FROM xport_bigint WHERE id > $1 ORDER BY id";
-
+async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
     // HTTP
     let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
     let http_addr = http_listener.local_addr().expect("http addr");
@@ -803,7 +787,7 @@ async fn cross_transport_bigint_results_are_equivalent() {
         .expect("redwire bind");
     let wire_addr = wire_listener.local_addr().expect("redwire addr");
     tokio::spawn({
-        let rt = Arc::clone(&runtime);
+        let rt = Arc::clone(runtime);
         async move {
             let _ = start_redwire_listener_on(wire_listener, rt).await;
         }
@@ -820,13 +804,50 @@ async fn cross_transport_bigint_results_are_equivalent() {
         ..PgWireConfig::default()
     };
     tokio::spawn({
-        let rt = Arc::clone(&runtime);
+        let rt = Arc::clone(runtime);
         async move {
             start_pg_wire_listener_on(pg_listener, pg_cfg, rt)
                 .await
                 .expect("PG wire server");
         }
     });
+
+    Servers {
+        http: http_addr,
+        grpc: grpc_port,
+        redwire: wire_addr,
+        pgwire: pg_addr,
+    }
+}
+
+#[tokio::test]
+async fn cross_transport_bigint_results_are_equivalent() {
+    let runtime =
+        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
+
+    runtime
+        .execute_query(
+            "CREATE TABLE xport_bigint (id BIGSERIAL PRIMARY KEY, big_num BIGINT NOT NULL, note TEXT NULL)",
+        )
+        .expect("create bigint table");
+    runtime
+        .execute_query(
+            "INSERT INTO xport_bigint (big_num, note) VALUES \
+             (42, 'small'), \
+             (9007199254740993, 'beyond_js_safe'), \
+             (-123456789012345, NULL)",
+        )
+        .expect("insert bigint rows");
+
+    let sql = "SELECT id, big_num, note FROM xport_bigint ORDER BY id";
+    let sql_redwire = "SELECT id, big_num, note FROM xport_bigint WHERE id > $1 ORDER BY id";
+
+    let Servers {
+        http: http_addr,
+        grpc: grpc_port,
+        redwire: wire_addr,
+        pgwire: pg_addr,
+    } = start_servers(&runtime).await;
 
     let embedded = drive_embedded_sql(&runtime, sql);
     let http = drive_http_sql(http_addr, sql);
@@ -852,5 +873,61 @@ async fn cross_transport_bigint_results_are_equivalent() {
             &embedded, actual,
             "BIGINT cross-transport result diverged for {name}: embedded={embedded:?}, {name}={actual:?}"
         );
+    }
+
+    // A document of the user that looks like such a number stays a document.
+    runtime
+        .execute_query("CREATE TABLE xport_document (id INT, doc JSON)")
+        .expect("create document table");
+    runtime
+        .execute_query(r#"INSERT INTO xport_document (id, doc) VALUES (1, {"$int":"5"})"#)
+        .expect("insert document");
+    let sql = "SELECT doc FROM xport_document";
+    let expected = vec![vec![r#"{"$int":"5"}"#.to_string()]];
+    assert_eq!(drive_http_sql(http_addr, sql).1, expected);
+    assert_eq!(drive_grpc_sql(grpc_port, sql).await.1, expected);
+    let sql = "SELECT doc FROM xport_document WHERE id > $1";
+    assert_eq!(drive_redwire_sql(wire_addr, sql).await.1, expected);
+}
+
+/// The row is there before every one of these statements.
+#[tokio::test]
+async fn every_transport_returns_the_columns_of_a_changed_row() {
+    let runtime =
+        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
+    for sql in [
+        "CREATE TABLE xport_upsert (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)",
+        "INSERT INTO xport_upsert (id, name, n) VALUES (1, 'kept', 1)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let write = |n: &str| {
+        format!(
+            "INSERT INTO xport_upsert (id, name, n) VALUES (1, 'other', {n}) \
+             ON CONFLICT (id) DO UPDATE SET n = EXCLUDED.n RETURNING *"
+        )
+    };
+    let servers = start_servers(&runtime).await;
+    for (transport, n, (columns, rows)) in [
+        ("http", "5", drive_http_sql(servers.http, &write("5"))),
+        ("grpc", "6", drive_grpc_sql(servers.grpc, &write("6")).await),
+        // `drive_redwire_sql` binds 0.
+        (
+            "redwire",
+            "0",
+            drive_redwire_sql(servers.redwire, &write("$1")).await,
+        ),
+        (
+            "pgwire",
+            "7",
+            drive_pgwire_sql(servers.pgwire, &write("7")).await,
+        ),
+    ] {
+        assert_eq!(rows.len(), 1, "{transport}: {rows:?}");
+        for (column, value) in [("id", "1"), ("name", "kept"), ("n", n)] {
+            let place = columns.iter().position(|name| name == column);
+            let place = place.unwrap_or_else(|| panic!("{transport}: {column}: {columns:?}"));
+            assert_eq!(rows[0][place], value, "{transport}: {column}");
+        }
     }
 }

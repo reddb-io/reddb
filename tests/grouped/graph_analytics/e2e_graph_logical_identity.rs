@@ -216,3 +216,92 @@ fn versioned_endpoint_aliases_do_not_bypass_node_or_edge_rls() {
     );
     assert_path(&runtime, "legacy", None, rid);
 }
+
+fn assert_stored_node(runtime: &RedDBRuntime, rid: u64, score: Option<i64>) {
+    let rows = runtime
+        .execute_query("SELECT node_key FROM bookmarks")
+        .expect("read the referring table");
+    assert_eq!(rows.result.records.len(), 1);
+    let Some(Value::NodeRef(stored)) = rows.result.records[0].get("node_key") else {
+        panic!("expected one typed NODEREF");
+    };
+    assert_eq!(stored, &rid.to_string());
+
+    let target = runtime.execute_query(&format!("GRAPH PROPERTIES '{stored}'"));
+    if let Some(score) = score {
+        let result = target.expect("visible target");
+        assert_eq!(result.result.records.len(), 1);
+        let node = &result.result.records[0];
+        assert_eq!(node.get("node_id"), Some(&Value::text(stored.as_str())));
+        assert_eq!(node.get("label"), Some(&Value::text("bob")));
+        assert_eq!(node.get("score"), Some(&Value::Integer(score)));
+    } else {
+        let error = target.expect_err("deleted target");
+        assert!(matches!(error, reddb::RedDBError::NotFound(id) if &id == stored));
+    }
+}
+
+#[test]
+fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("links.rdb");
+    let open = || {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        execute(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        runtime
+    };
+    let runtime = open();
+    let rid = fixture(&runtime);
+    execute(
+        &runtime,
+        "CREATE TABLE bookmarks (node_key NODEREF NOT NULL)",
+    );
+    execute(
+        &runtime,
+        &format!("INSERT INTO bookmarks (node_key) VALUES (CAST('{rid}' AS NODEREF))"),
+    );
+    assert_stored_node(&runtime, rid, Some(1));
+
+    execute(&runtime, "BEGIN");
+    execute(&runtime, "UPDATE links NODES SET score=2 WHERE label='bob'");
+    assert_ne!(physical_bob(&runtime), rid);
+    assert_stored_node(&runtime, rid, Some(2));
+    execute(&runtime, "SAVEPOINT changed");
+    execute(&runtime, "UPDATE links NODES SET score=3 WHERE label='bob'");
+    assert_stored_node(&runtime, rid, Some(3));
+    execute(&runtime, "ROLLBACK TO SAVEPOINT changed");
+    assert_stored_node(&runtime, rid, Some(2));
+    execute(&runtime, "COMMIT");
+    assert_stored_node(&runtime, rid, Some(2));
+    drop(runtime);
+
+    let runtime = open();
+    assert_stored_node(&runtime, rid, Some(2));
+    let delete = "DELETE FROM links WHERE label='bob'";
+    execute(&runtime, "BEGIN");
+    execute(&runtime, delete);
+    assert_stored_node(&runtime, rid, None);
+    execute(&runtime, "ROLLBACK");
+    assert_stored_node(&runtime, rid, Some(2));
+    execute(&runtime, "BEGIN");
+    execute(&runtime, delete);
+    execute(&runtime, "COMMIT");
+    assert_stored_node(&runtime, rid, None);
+    drop(runtime);
+
+    let runtime = open();
+    assert_stored_node(&runtime, rid, None);
+    execute(
+        &runtime,
+        "INSERT INTO links NODE (label, score) VALUES ('bob', 9)",
+    );
+    let replacement = runtime
+        .execute_query("GRAPH PROPERTIES 'bob'")
+        .expect("new node");
+    assert_eq!(replacement.result.records.len(), 1);
+    let node = &replacement.result.records[0];
+    let id = node.get("node_id").and_then(Value::as_text).expect("id");
+    assert_ne!(id, rid.to_string());
+    assert_eq!(node.get("score"), Some(&Value::Integer(9)));
+    assert_stored_node(&runtime, rid, None);
+}

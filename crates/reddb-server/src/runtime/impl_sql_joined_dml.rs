@@ -349,9 +349,11 @@ impl RedDBRuntime {
         match (nested, outcome.is_ok()) {
             (false, true) => self.execute_query_inner("COMMIT")?,
             (false, false) => self.execute_query_inner("ROLLBACK")?,
-            (true, true) => self.execute_query_inner(&format!("RELEASE SAVEPOINT {savepoint}"))?,
-            (true, false) => {
-                self.execute_query_inner(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))?
+            (true, success) => {
+                if !success {
+                    self.execute_query_inner(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))?;
+                }
+                self.execute_query_inner(&format!("RELEASE SAVEPOINT {savepoint}"))?
             }
         };
         outcome
@@ -448,7 +450,7 @@ impl RedDBRuntime {
         query: &DeleteQuery,
         source: &SqlDmlSource,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(super::write_gate::WriteKind::Dml)?;
+        self.check_write(super::write_gate::WriteKind::Delete)?;
         let mut relations = JoinedRelations::load(self, &query.table, source)?;
         let returning = relations.target.returning(query.returning.as_deref())?;
         relations.read_returning(&returning)?;
@@ -549,6 +551,7 @@ impl RedDBRuntime {
         relations
             .target
             .validate_assignments(insert_arm.columns.iter().map(String::as_str))?;
+        self.refuse_generated_columns(&query.table, insert_arm.columns.iter())?;
         relations.read_expr(predicate, false)?;
         for (_, expression) in &query.assignment_exprs {
             relations.read_expr(expression, false)?;
@@ -652,5 +655,123 @@ impl RedDBRuntime {
                 "runtime-joined-dml",
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MERGE: &str = "MERGE INTO stock s USING arrivals a ON s.id = a.id \
+        WHEN MATCHED THEN UPDATE SET code = a.code \
+        WHEN NOT MATCHED THEN INSERT (id, code) VALUES (a.id, a.code)";
+
+    fn stock(source: &str) -> RedDBRuntime {
+        let db = RedDBRuntime::in_memory().unwrap();
+        for sql in [
+            "CREATE TABLE stock (id INT PRIMARY KEY, code INT)",
+            "CREATE UNIQUE INDEX stock_code ON stock (code) USING BTREE",
+            "INSERT INTO stock (id, code) VALUES (1, 40)",
+            "CREATE TABLE arrivals (id INT, code INT)",
+            source,
+            "BEGIN",
+        ] {
+            db.execute_query(sql).expect(sql);
+        }
+        db
+    }
+
+    fn assert_stock(db: &RedDBRuntime, code: i64) {
+        let result = db.execute_query("SELECT id, code FROM stock").unwrap();
+        let rows = &result.result.records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
+        assert_eq!(rows[0].get("code"), Some(&Value::Integer(code)));
+    }
+
+    #[test]
+    fn repeated_merge_errors_return_to_the_callers_savepoint() {
+        let db = stock("INSERT INTO arrivals (id, code) VALUES (1, 50), (1, 60)");
+        let parent = db.current_xid().unwrap();
+        db.execute_query("SAVEPOINT user_sp").unwrap();
+        let writer = db.current_xid().unwrap();
+        assert_ne!(writer, parent);
+        db.execute_query("UPDATE stock SET code = 41 WHERE id = 1")
+            .unwrap();
+
+        for _ in 0..2 {
+            let error = db.execute_query(MERGE).unwrap_err().to_string();
+            assert!(error.contains("cannot affect row a second time"), "{error}");
+            assert_eq!(db.current_xid(), Some(writer));
+            assert_stock(&db, 41);
+        }
+        db.execute_query("UPDATE stock SET code = 42 WHERE id = 1")
+            .unwrap();
+        assert_stock(&db, 42);
+        db.execute_query("ROLLBACK TO SAVEPOINT user_sp").unwrap();
+        assert_stock(&db, 40);
+        db.execute_query("RELEASE SAVEPOINT user_sp").unwrap();
+        assert_eq!(db.current_xid(), Some(parent));
+        db.execute_query("COMMIT").unwrap();
+    }
+
+    #[test]
+    fn failed_merge_insert_undoes_only_the_statement_update() {
+        let db = stock("INSERT INTO arrivals (id, code) VALUES (1, 50), (2, 50)");
+        let parent = db.current_xid().unwrap();
+        db.execute_query("UPDATE stock SET code = 41 WHERE id = 1")
+            .unwrap();
+        let error = db.execute_query(MERGE).unwrap_err().to_string();
+        assert!(
+            error.contains("duplicate key violates unique index 'stock_code'"),
+            "{error}"
+        );
+        assert_eq!(db.current_xid(), Some(parent));
+        db.execute_query("COMMIT").unwrap();
+        assert_stock(&db, 41);
+    }
+
+    #[test]
+    fn refused_joined_cascade_leaves_the_previous_delete_in_the_user_savepoint() {
+        let db = RedDBRuntime::in_memory().unwrap();
+        for sql in [
+            "CREATE TABLE orders (id INT PRIMARY KEY)",
+            "CREATE TABLE lines (id INT PRIMARY KEY, oid INT, FOREIGN KEY (oid) REFERENCES orders (id) ON DELETE CASCADE)",
+            "CREATE TABLE holds (line_id INT, FOREIGN KEY (line_id) REFERENCES lines (id))",
+            "INSERT INTO orders (id) VALUES (1), (2)",
+            "INSERT INTO lines (id, oid) VALUES (11, 1), (22, 2)",
+            "INSERT INTO holds (line_id) VALUES (22)",
+            "BEGIN",
+            "SAVEPOINT user_sp",
+        ] {
+            db.execute_query(sql).expect(sql);
+        }
+        let writer = db.current_xid().unwrap();
+        let delete = |id: i64| {
+            db.execute_query(&format!(
+                "DELETE FROM orders USING lines WHERE orders.id = lines.oid AND lines.id = {id}"
+            ))
+        };
+        assert_eq!(delete(11).unwrap().affected_rows, 1);
+        let error = delete(22).unwrap_err().to_string();
+        assert!(error.contains("foreign key"), "{error}");
+        assert_eq!(db.current_xid(), Some(writer));
+
+        let ids = |table: &str| {
+            db.execute_query(&format!("SELECT id FROM {table} ORDER BY id"))
+                .unwrap()
+                .result
+                .records
+                .iter()
+                .map(|r| r.get("id").unwrap().clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("orders"), [Value::Integer(2)]);
+        assert_eq!(ids("lines"), [Value::Integer(22)]);
+        db.execute_query("ROLLBACK TO SAVEPOINT user_sp").unwrap();
+        db.execute_query("RELEASE SAVEPOINT user_sp").unwrap();
+        db.execute_query("COMMIT").unwrap();
+        assert_eq!(ids("orders"), [Value::Integer(1), Value::Integer(2)]);
+        assert_eq!(ids("lines"), [Value::Integer(11), Value::Integer(22)]);
     }
 }

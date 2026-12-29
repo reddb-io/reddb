@@ -43,7 +43,9 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::vfs::fsync_parent_dir;
 
 pub const LOGICAL_WAL_SPOOL_MAGIC: &[u8; 4] = b"RDLW";
 pub const LOGICAL_WAL_SPOOL_VERSION_V1: u8 = 1;
@@ -57,6 +59,7 @@ pub const LOGICAL_WAL_SEEK_INDEX_INTERVAL: u64 = 64;
 /// Above this, a length is compared with the file before memory is reserved.
 const RESERVED_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const BUFFER_BYTES: usize = 256 * 1024;
+const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogicalWalEntry {
@@ -300,27 +303,127 @@ pub fn build_logical_wal_seek_index(path: &Path) -> io::Result<(Vec<(u64, u64)>,
     Ok((index.seek_index, end, index.record_count))
 }
 
-pub fn rewrite_logical_wal_entries(
-    path: &Path,
-    temp_path: &Path,
-    entries: &[LogicalWalEntry],
-) -> io::Result<u64> {
-    let mut temp = BufWriter::with_capacity(BUFFER_BYTES, File::create(temp_path)?);
-    let mut current_lsn = 0;
-    for entry in entries {
-        let frame = encode_logical_wal_v3(
-            entry.term,
-            entry.ownership_epoch,
-            entry.lsn,
-            entry.timestamp_ms,
-            &entry.data,
-        )?;
-        temp.write_all(&frame)?;
-        current_lsn = current_lsn.max(entry.lsn);
+/// The new, shorter log of a cleanup: a copy of the records behind a position.
+///
+/// The copy is made while the log is still read and written. Only the last
+/// step, [`Self::replace_log`], needs the log for itself. A copy that is
+/// dropped before leaves the log as it is.
+pub struct LogicalWalCopy {
+    log: PathBuf,
+    temp_path: PathBuf,
+    temp: File,
+    after_lsn: u64,
+    copied_to: u64,
+    synced: bool,
+    index: LogicalWalSpoolIndex,
+}
+
+impl LogicalWalCopy {
+    /// Records up to `after_lsn` stay out. `start_offset` is the start of a
+    /// record that is not behind the first one to keep.
+    pub fn begin(
+        log: &Path,
+        temp_path: &Path,
+        start_offset: u64,
+        after_lsn: u64,
+    ) -> io::Result<Self> {
+        // One can be left from a cleanup that a crash has ended.
+        let _ = fs::remove_file(temp_path);
+        let temp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temp_path)?;
+        Ok(Self {
+            log: log.to_path_buf(),
+            temp_path: temp_path.to_path_buf(),
+            temp,
+            after_lsn,
+            copied_to: start_offset,
+            synced: false,
+            index: LogicalWalSpoolIndex::default(),
+        })
     }
-    temp.into_inner()?.sync_all()?;
-    fs::rename(temp_path, path)?;
-    Ok(current_lsn)
+
+    /// Offset in the log up to which the copy is complete.
+    pub fn copied_to(&self) -> u64 {
+        self.copied_to
+    }
+
+    /// Copy on to `end_offset`, the end of a record, but stop after about
+    /// `max_bytes`. Records of older versions are written as version 3;
+    /// `complete` fills in what they don't have.
+    ///
+    /// Drop the copy after an error. A record that can't be read is one: its
+    /// followers would be lost.
+    pub fn copy_until(
+        &mut self,
+        end_offset: u64,
+        max_bytes: u64,
+        mut complete: impl FnMut(&mut LogicalWalEntry),
+    ) -> io::Result<()> {
+        let stop = end_offset.min(self.copied_to.saturating_add(max_bytes));
+        if self.copied_to >= stop {
+            return Ok(());
+        }
+        let mut file = File::open(&self.log)?;
+        let file_len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(self.copied_to))?;
+        let mut reader = SpoolReader::new(file, self.copied_to, file_len);
+        let mut temp = BufWriter::with_capacity(COPY_BUFFER_BYTES, &self.temp);
+        self.synced = false;
+        while self.copied_to < stop {
+            let Some(mut entry) = read_logical_wal_frame(&mut reader)? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("no whole log record at offset {}", self.copied_to),
+                ));
+            };
+            self.copied_to = reader.position;
+            if entry.lsn <= self.after_lsn {
+                continue;
+            }
+            complete(&mut entry);
+            let frame = encode_logical_wal_v3(
+                entry.term,
+                entry.ownership_epoch,
+                entry.lsn,
+                entry.timestamp_ms,
+                &entry.data,
+            )?;
+            temp.write_all(&frame)?;
+            self.index.add(self.index.write_offset, entry.lsn);
+            self.index.write_offset += frame.len() as u64;
+        }
+        temp.flush()?;
+        drop(temp);
+        self.temp.sync_all()?;
+        self.synced = true;
+        Ok(())
+    }
+
+    /// Put the copy in the place of the log. Nobody may write to the log since
+    /// the last [`Self::copy_until`], or have it open for writing.
+    pub fn replace_log(mut self) -> io::Result<LogicalWalSpoolIndex> {
+        if !self.synced {
+            self.temp.sync_all()?;
+        }
+        #[cfg(feature = "full")]
+        crate::primary_replica::crash_inject("logical_wal_rewrite_before_rename");
+        fs::rename(&self.temp_path, &self.log)?;
+        #[cfg(feature = "full")]
+        crate::primary_replica::crash_inject("logical_wal_rewrite_after_rename");
+        // Later records go to the new file. Without this, a power failure could
+        // bring the old one back without them.
+        fsync_parent_dir(&self.log);
+        Ok(std::mem::take(&mut self.index))
+    }
+}
+
+impl Drop for LogicalWalCopy {
+    fn drop(&mut self) {
+        // After `replace_log` there is none.
+        let _ = fs::remove_file(&self.temp_path);
+    }
 }
 
 /// The next record, or `None` at the end of the longest valid prefix: a torn
@@ -681,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn read_from_seek_index_and_rewrite_round_trip_many_entries() {
+    fn read_from_seek_index_starts_at_a_checkpoint() {
         let path = temp_path("index");
         let mut bytes = Vec::new();
         let mut offset_64 = 0u64;
@@ -705,11 +808,77 @@ mod tests {
         assert_eq!(tail.first().unwrap().lsn, 65);
         assert_eq!(tail.len(), 6);
 
-        let rewritten = temp_path("rewrite");
-        let max_lsn = rewrite_logical_wal_entries(&path, &rewritten, &tail).unwrap();
-        assert_eq!(max_lsn, 70);
-        assert!(!rewritten.exists());
-        assert_eq!(read_and_repair_logical_wal_entries(&path).unwrap(), tail);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_copy_follows_the_log_and_replaces_it() {
+        let path = temp_path("copy");
+        let copy_path = temp_path("copy-temp");
+        let mut bytes = encode_logical_wal_v2_for_compat(1, 0, b"gone").unwrap();
+        let start_offset = bytes.len() as u64;
+        for lsn in 2..=100u64 {
+            bytes.extend_from_slice(&match lsn {
+                2..=5 => encode_logical_wal_v2_for_compat(lsn, 0, b"old").unwrap(),
+                _ => encode_logical_wal_v3(3, Some(9), lsn, lsn, &[7; 50]).unwrap(),
+            });
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(&copy_path, b"left from a crash").unwrap();
+
+        let complete = |entry: &mut LogicalWalEntry| {
+            entry.term = entry.term.max(1);
+            entry.timestamp_ms = entry.timestamp_ms.max(1);
+        };
+        let mut copy = LogicalWalCopy::begin(&path, &copy_path, start_offset, 3).unwrap();
+        let end = bytes.len() as u64;
+        while copy.copied_to() < end {
+            let before = copy.copied_to();
+            copy.copy_until(end, 500, complete).unwrap();
+            assert!(copy.copied_to() > before && copy.copied_to() < before + 700);
+        }
+        // Written while the copy was made.
+        for lsn in 101..=150u64 {
+            bytes.extend_from_slice(&encode_logical_wal_v3(3, None, lsn, lsn, b"new").unwrap());
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        copy.copy_until(bytes.len() as u64, u64::MAX, complete)
+            .unwrap();
+        let index = copy.replace_log().unwrap();
+
+        assert!(!copy_path.exists());
+        assert_eq!(index, repair_and_index_logical_wal(&path).unwrap());
+        assert_eq!(index.record_count, 147);
+        assert_eq!(index.last_lsn, 150);
+        let entries = read_logical_wal_entries_from(&path, 0).unwrap();
+        assert!(entries.iter().map(|entry| entry.lsn).eq(4..=150));
+        assert_eq!((entries[0].term, entries[0].timestamp_ms), (1, 1));
+        assert_eq!(entries[0].data, b"old");
+        assert_eq!(entries[2].ownership_epoch, Some(9));
+        assert_eq!(entries[2].data, [7; 50]);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_copy_never_skips_a_damaged_record() {
+        let path = temp_path("copy-damaged");
+        let copy_path = temp_path("copy-damaged-temp");
+        let mut bytes = Vec::new();
+        for lsn in 1..=9u64 {
+            bytes.extend_from_slice(&encode_logical_wal_v3(1, None, lsn, lsn, b"value").unwrap());
+        }
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut copy = LogicalWalCopy::begin(&path, &copy_path, 0, 1).unwrap();
+        assert!(copy
+            .copy_until(bytes.len() as u64, u64::MAX, |_| {})
+            .is_err());
+        drop(copy);
+        assert!(!copy_path.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
         let _ = std::fs::remove_file(path);
     }

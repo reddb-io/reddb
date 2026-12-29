@@ -2375,6 +2375,22 @@ impl SortedIndexManager {
         Some(idx.range_lookup_values((Included(low), Included(high)), limit))
     }
 
+    /// The highest whole number in the index of `column`, or 0 if it has none.
+    /// `None` without such an index.
+    pub(super) fn highest_whole_number(&self, collection: &str, column: &str) -> Option<i64> {
+        let indices = read_unpoisoned(&self.indices);
+        let index = indices.get(&(collection.to_string(), column.to_string()))?;
+        let families = [CanonicalKeyFamily::Integer, CanonicalKeyFamily::BigInt];
+        let highest = families.into_iter().filter_map(|family| {
+            let numbers = CanonicalKey::Signed(family, 0)..=CanonicalKey::Signed(family, i64::MAX);
+            match index.entries.range(numbers).next_back()? {
+                (CanonicalKey::Signed(_, number), _) => Some(*number),
+                _ => None,
+            }
+        });
+        Some(highest.max().unwrap_or(0))
+    }
+
     /// Covered-query gt/ge/lt/le projection.
     pub(crate) fn compare_lookup_values(
         &self,

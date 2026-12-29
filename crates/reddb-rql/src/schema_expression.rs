@@ -80,6 +80,13 @@ pub struct SchemaExpression {
     is_virtual: bool,
 }
 
+/// The rest follows from the source.
+impl PartialEq for SchemaExpression {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source && self.is_virtual == other.is_virtual
+    }
+}
+
 impl SchemaExpression {
     pub fn parse(source: String) -> Result<Self, String> {
         Self::parse_with_storage(source, false)

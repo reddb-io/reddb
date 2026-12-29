@@ -1257,3 +1257,40 @@ fn a_row_policy_may_use_a_column_that_the_user_cannot_read() {
         ],
     );
 }
+
+/// `RETURNING` needs the right to read, for tables and documents.
+#[test]
+fn returning_everything_needs_the_right_to_read() {
+    let runtime = runtime();
+    let store = runtime.auth_store().expect("users");
+    store.create_user("blind", "p", Role::Write).expect("user");
+    let policy = r#"{"id":"blind","version":1,"statements":[{"effect":"allow",
+        "actions":["insert","update","delete"],
+        "resources":["database:*","table:*","collection:*"]}]}"#;
+    store
+        .put_policy(Policy::from_json_str(policy).expect("policy"))
+        .expect("store policy");
+    store
+        .attach_policy(PrincipalRef::User(UserId::platform("blind")), "blind")
+        .expect("attach policy");
+    for sql in [
+        "UPDATE clean SET word = 'x' WHERE n = 1 RETURNING *",
+        "UPDATE clean SET word = 'x' WHERE n = 1 RETURNING word",
+        "DELETE FROM clean WHERE n = 1 RETURNING *",
+        "UPDATE stock SET amount = 1 WHERE id = 1 RETURNING *",
+    ] {
+        let answer = run(&runtime, "blind", sql);
+        assert!(answer.is_err(), "{sql}: {answer:?}");
+    }
+    assert_rows(
+        &runtime,
+        &[
+            ("SELECT n FROM clean WHERE word = 'a'", 1),
+            ("SELECT id FROM stock WHERE amount = 10", 2),
+        ],
+    );
+    let changed = run(&runtime, "blind", "UPDATE clean SET word = 'x' WHERE n = 1");
+    assert_eq!(changed, Ok(1));
+    let read_back = "UPDATE clean SET word = 'y' WHERE n = 1 RETURNING *";
+    assert_eq!(clerk(&runtime, read_back), Ok(2));
+}

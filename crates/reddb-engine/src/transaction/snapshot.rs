@@ -6,6 +6,8 @@
 //! write conflict validation, WAL publication and recovery of transaction outcomes.
 //! Moving this state into the shared engine does not itself provide durability.
 
+mod committed_keys;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -184,6 +186,8 @@ pub struct SnapshotManager {
     /// made with the first such change and never taken away again. No thread
     /// holds `state` when it takes one of these locks.
     closed: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<ClosedRows>>>>,
+    /// Who committed a key last. No thread holds `state` when it takes this lock.
+    committed_keys: parking_lot::Mutex<committed_keys::CommittedKeys>,
     /// First number that no row had when this database was opened.
     opened_at: AtomicU64,
     /// Condition variable notified on writer commit/rollback so waiters wake
@@ -500,6 +504,7 @@ impl SnapshotManager {
             autocommit_issued: CachePadded::new(AtomicU64::new(0)),
             cached_read_snapshot: CachePadded::new(parking_lot::RwLock::new(None)),
             closed: parking_lot::RwLock::new(HashMap::new()),
+            committed_keys: Default::default(),
             opened_at: AtomicU64::new(u64::MAX),
             active_wait_mu: parking_lot::Mutex::new(0),
             active_wait_cv: parking_lot::Condvar::new(),

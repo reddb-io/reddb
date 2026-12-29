@@ -293,12 +293,59 @@ static NEXT_STORE_TX_ID: CachePaddedAtomicU64 = CachePaddedAtomicU64::new(1);
 
 pub(crate) use reddb_engine::storage::store_wal::StoreWalAction;
 
+/// The rows of one collection. After `DROP` or `TRUNCATE` the rows with that
+/// name are others, also in a new collection.
+#[derive(Clone, Debug)]
+pub(crate) struct TheseRows {
+    collection: String,
+    of: Arc<parking_lot::ReentrantMutex<()>>,
+    truncations: u64,
+}
+
+impl TheseRows {
+    /// The rows that `collection` has now, if it exists.
+    pub(crate) fn now(store: &UnifiedStore, collection: &str) -> Option<Self> {
+        let rows = store.get_collection(collection)?;
+        Some(Self {
+            collection: collection.to_string(),
+            of: rows.row_constraint_lock(),
+            truncations: rows.truncations(),
+        })
+    }
+
+    fn are_in(&self, rows: &SegmentManager) -> bool {
+        self.truncations == rows.truncations() && Arc::ptr_eq(&self.of, &rows.row_constraint_lock())
+    }
+
+    /// Whether nobody has dropped or emptied the collection since. `DROP` and
+    /// `TRUNCATE` hold the store lock, so with it the answer stays true.
+    pub(crate) fn are_still_there(&self, store: &UnifiedStore) -> bool {
+        store
+            .get_collection(&self.collection)
+            .is_some_and(|rows| self.are_in(&rows))
+    }
+}
+
+/// The collection whose rows `action` changes.
+fn collection_of_rows(action: &StoreWalAction) -> Option<&str> {
+    match action {
+        StoreWalAction::UpsertEntityRecord { collection, .. }
+        | StoreWalAction::DeleteEntityRecord { collection, .. }
+        | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+        | StoreWalAction::BulkStampXmax { collection, .. }
+        | StoreWalAction::BulkDeleteEntityRecords { collection, .. } => Some(collection.as_str()),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
     /// Rows that `actions` adds. They already stand in memory, so they must
     /// go again if the log refuses the actions.
     inserted: Vec<(String, Vec<EntityId>)>,
+    /// The rows that `actions` changes, each collection once.
+    changed: Vec<TheseRows>,
 }
 
 impl DeferredStoreWalActions {
@@ -306,16 +353,7 @@ impl DeferredStoreWalActions {
     pub(crate) fn changed_collection(&self, wanted: impl Fn(&str) -> bool) -> Option<&str> {
         self.actions
             .iter()
-            .filter_map(|action| match action {
-                StoreWalAction::UpsertEntityRecord { collection, .. }
-                | StoreWalAction::DeleteEntityRecord { collection, .. }
-                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
-                | StoreWalAction::BulkStampXmax { collection, .. }
-                | StoreWalAction::BulkDeleteEntityRecords { collection, .. } => {
-                    Some(collection.as_str())
-                }
-                _ => None,
-            })
+            .filter_map(collection_of_rows)
             .find(|collection| wanted(collection))
     }
 }
@@ -405,7 +443,49 @@ impl DeferredStoreWalActions {
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
+        for rows in other.changed {
+            self.changes(rows);
+        }
         self.actions.extend(other.actions);
+    }
+
+    /// The next actions change `rows`. What is here for earlier rows of the
+    /// collection goes: those rows are gone.
+    fn changes(&mut self, rows: TheseRows) {
+        let known = self
+            .changed
+            .iter_mut()
+            .find(|known| known.collection == rows.collection);
+        let Some(known) = known else {
+            self.changed.push(rows);
+            return;
+        };
+        if known.truncations != rows.truncations || !Arc::ptr_eq(&known.of, &rows.of) {
+            self.actions
+                .retain(|action| collection_of_rows(action) != Some(rows.collection.as_str()));
+            *known = rows;
+        }
+    }
+
+    /// Leave out the changes of rows that are gone, and return the names of
+    /// their collections. In the log they would stand after the `DROP` or the
+    /// `TRUNCATE`, and the next start would bring the rows back. The caller
+    /// holds the store lock until the actions are in the log.
+    pub(crate) fn leave_out_rows_that_are_gone(&mut self, store: &UnifiedStore) -> Vec<String> {
+        let mut gone = Vec::new();
+        self.changed.retain(|rows| {
+            let stay = rows.are_still_there(store);
+            if !stay {
+                gone.push(rows.collection.clone());
+            }
+            stay
+        });
+        if !gone.is_empty() {
+            self.actions.retain(|action| {
+                collection_of_rows(action).is_none_or(|name| gone.iter().all(|gone| gone != name))
+            });
+        }
+        gone
     }
 }
 
@@ -438,10 +518,28 @@ pub(super) fn note_deferred_insert(collection: &str, ids: &[EntityId]) {
     });
 }
 
-fn capture_deferred_store_wal_actions(actions: Vec<StoreWalAction>) -> bool {
+fn capture_deferred_store_wal_actions(store: &UnifiedStore, actions: Vec<StoreWalAction>) -> bool {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
         let mut guard = cell.borrow_mut();
         if let Some(pending) = guard.as_mut() {
+            let mut last = None;
+            for name in actions.iter().filter_map(collection_of_rows) {
+                if last == Some(name) {
+                    continue;
+                }
+                last = Some(name);
+                let Some(rows) = store.get_collection(name) else {
+                    continue;
+                };
+                let mut known = pending.changed.iter();
+                if !known.any(|known| known.collection == name && known.are_in(&rows)) {
+                    pending.changes(TheseRows {
+                        collection: name.to_string(),
+                        of: rows.row_constraint_lock(),
+                        truncations: rows.truncations(),
+                    });
+                }
+            }
             pending.actions.extend(actions);
             true
         } else {
@@ -2481,6 +2579,21 @@ impl StoreCommitCoordinator {
         total
     }
 
+    /// The same without waiting: `None` while a lane writes or syncs.
+    pub(super) fn wal_len_now(&self) -> Option<u64> {
+        let header = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+        let mut total = self.primary().wal.try_lock()?.current_lsn();
+        for lane in &self.lanes[1..] {
+            let length = lane.wal.try_lock()?.current_lsn();
+            total = total.saturating_add(length.saturating_sub(header));
+        }
+        Some(total)
+    }
+
+    pub(super) fn lane_count(&self) -> usize {
+        self.lanes.len()
+    }
+
     // A forced barrier also covers file metadata and must always reach the OS.
     // It leaves the records that are still queued where they are.
     fn sync_wal_lane(&self, lane: &WalLane) -> io::Result<()> {
@@ -3677,11 +3790,11 @@ impl StoreCommitCoordinator {
             // while replay constructs replacement generations.
             #[cfg(test)]
             if let Ok(fault) = std::env::var("REDDB_TEST_PAGE_REPLAY_IO") {
-                use crate::storage::engine::pager;
+                let pager = store.pager.as_ref().expect("pager");
                 match fault.as_str() {
-                    "empty" => pager::test_fail_next_pager_write(None, 0),
-                    "partial" => pager::test_fail_next_pager_write(None, 17),
-                    "sync" => pager::test_fail_pager_sync_after(0),
+                    "empty" => pager.faults.fail_next_write(None, 0),
+                    "partial" => pager.faults.fail_next_write(None, 17),
+                    "sync" => pager.faults.fail_sync_after(0),
                     _ => panic!("unknown replay publication I/O fault {fault}"),
                 }
             }
@@ -4766,6 +4879,8 @@ enum PendingGroupedBackend {
 }
 
 pub(crate) struct PendingResultCacheAppend {
+    /// Held until the bytes are in the file.
+    _room: Option<super::disk_room::RoomTaken>,
     backend: PendingGroupedBackend,
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
 }
@@ -5385,6 +5500,7 @@ impl UnifiedStore {
                 }
             } else if let Some(commit) = &self.commit {
                 self.ensure_pager_writeback_available()?;
+                let room = self.take_disk_room(&actions.actions)?;
                 let preferred_lane = DEFERRED_GROUPED_FSYNCS.with(|cell| {
                     cell.borrow().as_ref().and_then(|vec| {
                         vec.iter().rev().find_map(|item| match &item.backend {
@@ -5415,6 +5531,7 @@ impl UnifiedStore {
                 self.remember_checkpoint_rows(actions_vec, references);
                 return Ok(Some((
                     PendingResultCacheAppend {
+                        _room: room,
                         backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                             commit: Arc::clone(commit),
                             _epoch: epoch,
@@ -5443,6 +5560,7 @@ impl UnifiedStore {
             return Ok(None);
         }
         self.ensure_pager_writeback_available()?;
+        let room = self.take_disk_room(&actions.actions)?;
         #[cfg(test)]
         if self
             .test_require_deferred_publication_fence
@@ -5498,6 +5616,7 @@ impl UnifiedStore {
                 self.remember_checkpoint_rows(actions_vec, references);
                 return Ok(Some((
                     PendingResultCacheAppend {
+                        _room: room,
                         backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                             commit: Arc::clone(commit),
                             _epoch: epoch,
@@ -5514,6 +5633,7 @@ impl UnifiedStore {
                 )));
             }
         }
+        drop(room);
         self.append_deferred_store_wal_actions(actions)?;
         Ok(None)
     }
@@ -5526,6 +5646,7 @@ impl UnifiedStore {
             return Ok(());
         }
         self.ensure_pager_writeback_available()?;
+        let _room = self.take_disk_room(&actions.actions)?;
         #[cfg(test)]
         if self
             .test_require_deferred_publication_fence
@@ -5545,10 +5666,15 @@ impl UnifiedStore {
                 "injected deferred WAL append failure",
             )));
         }
+        let _publication = self.vault_publication_lock.lock();
+        let mut actions = actions;
+        actions.leave_out_rows_that_are_gone(self);
+        if actions.is_empty() {
+            return Ok(());
+        }
         if self.config.embedded_wal_path.is_some() {
             return self.append_embedded_store_wal_actions(&actions.actions);
         }
-        let _publication = self.vault_publication_lock.lock();
         let mut actions = actions.actions;
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
         // Deferred transactions need a committed WAL batch even in Strict
@@ -5611,7 +5737,7 @@ impl UnifiedStore {
         self.ensure_pager_writeback_available()?;
         let actions: Vec<StoreWalAction> = actions.into_iter().collect();
         if deferred_store_wal_capture_active() {
-            let captured = capture_deferred_store_wal_actions(actions);
+            let captured = capture_deferred_store_wal_actions(self, actions);
             debug_assert!(captured);
             return Ok(());
         }
@@ -5648,6 +5774,7 @@ impl UnifiedStore {
         {
             return Ok(());
         }
+        let _room = self.take_disk_room(&actions)?;
         let _publication = self.lock_publication_for_actions(&actions);
         let mut actions = actions;
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
@@ -6009,6 +6136,7 @@ impl UnifiedStore {
                 )
                 .map(|pending| {
                     Some(PendingResultCacheAppend {
+                        _room: None,
                         backend: PendingGroupedBackend::Embedded(Some(pending)),
                         epoch_guard,
                     })
@@ -6020,6 +6148,7 @@ impl UnifiedStore {
         };
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
+        let room = self.take_disk_room(actions)?;
         let _publication = self.lock_publication_for_actions(actions);
         let mut actions_vec = actions.to_vec();
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
@@ -6040,6 +6169,7 @@ impl UnifiedStore {
             self.remember_checkpoint_rows(actions_vec, references);
         }
         Ok(Some(PendingResultCacheAppend {
+            _room: room,
             backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                 commit: Arc::clone(commit),
                 _epoch: epoch,
@@ -6110,6 +6240,7 @@ impl UnifiedStore {
                 )
                 .map(|pending| {
                     Some(PendingResultCacheAppend {
+                        _room: None,
                         backend: PendingGroupedBackend::Embedded(Some(pending)),
                         epoch_guard,
                     })
@@ -6121,6 +6252,7 @@ impl UnifiedStore {
         };
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
+        let room = self.take_disk_room_for_rows(prepared.action_bytes().len() as u64)?;
         let _publication = self.lock_publication_for_collection(&prepared.collection);
         let mut extra_actions = Vec::new();
         let epoch_guard = self.append_result_cache_epoch_action_for_collection(
@@ -6144,6 +6276,7 @@ impl UnifiedStore {
             );
         }
         Ok(Some(PendingResultCacheAppend {
+            _room: room,
             backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                 commit: Arc::clone(commit),
                 _epoch: epoch,
@@ -6178,6 +6311,7 @@ impl UnifiedStore {
         }
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
+        let _room = self.take_disk_room_for_rows(prepared.action_bytes().len() as u64)?;
         let _publication = self.lock_publication_for_collection(&prepared.collection);
         let mut extra_actions = Vec::new();
         let epoch_guard = self.append_result_cache_epoch_action_for_collection(
@@ -10423,6 +10557,41 @@ mod bounded_wal_replay_tests {
             assert_eq!(clean.replay_checkpoint_flushes(), 0);
             verify_all(&clean, "pass3");
         }
+    }
+
+    /// The rows need more memory than there is, so the start saves in between
+    /// (B-1151). Without a start nobody could delete anything.
+    #[test]
+    fn a_start_that_saves_in_the_middle_works_on_a_full_disk() {
+        use crate::storage::unified::store::disk_room::FREE_AT_START;
+
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("full.rdb");
+        let config = UnifiedStoreConfig {
+            resident_memory_bytes_max: Some(2 * 1024 * 1024),
+            page_cache_slots: Some(32),
+            durability_mode: DurabilityMode::Strict,
+            ..UnifiedStoreConfig::default()
+        };
+        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("store");
+        store.create_collection("logs").expect("collection");
+        for id in 1..=450u64 {
+            let row = make_named_row("logs", id, "ok", 8 * 1024, 50 + id, 0);
+            store.insert("logs", row).expect("row");
+        }
+        // Without a save, so all rows are only in the log.
+        drop(store);
+
+        let before = FREE_AT_START.replace(1 << 20);
+        let store = UnifiedStore::open_with_config(&path, config);
+        FREE_AT_START.set(before);
+        let store = store.expect("start on a full disk");
+        assert!(store.replay_checkpoint_flushes() > 0);
+        assert_eq!(store.get_collection("logs").expect("logs").count(), 450);
+        let error = store.persist().expect_err("a save needs room").to_string();
+        assert!(error.contains("the disk is almost full"), "{error}");
+        store.set_free_disk_for_test(None);
+        store.persist().expect("saved");
     }
 
     #[test]

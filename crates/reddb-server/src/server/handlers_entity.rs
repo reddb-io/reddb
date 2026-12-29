@@ -5,6 +5,7 @@ use crate::application::entity_payload::{json_string_array_field, parse_kv_value
 use crate::application::patch_payload::{check_patch_of_a_key, lifetime_of_a_key, new_document};
 use crate::application::RuntimeEntityPortCtx;
 use crate::runtime::write_gate::WriteKind;
+use crate::server::header_escape_guard::HeaderEscapeGuard;
 
 impl RedDBServer {
     /// These HTTP endpoints read local storage directly, bypassing SQL routing.
@@ -148,35 +149,39 @@ impl RedDBServer {
             return json_error(400, "field 'items' cannot be empty");
         }
 
-        let mut results = Vec::with_capacity(items.len());
-        for (index, item) in items.iter().enumerate() {
-            let item_body = match json_to_vec(item) {
-                Ok(body) => body,
-                Err(err) => {
-                    return json_error(
-                        400,
-                        format!("failed to encode bulk item at index {index}: {err}"),
-                    )
-                }
-            };
+        let create = |(index, item): (usize, &JsonValue)| {
+            let item_body = json_to_vec(item).map_err(|err| {
+                json_error(
+                    400,
+                    format!("failed to encode bulk item at index {index}: {err}"),
+                )
+            })?;
             let response = handler(self, collection, item_body);
             if response.status >= 400 {
                 let message = String::from_utf8_lossy(&response.body);
-                return json_error(
+                return Err(json_error(
                     response.status,
                     format!("bulk item {index} failed: {message}"),
-                );
+                ));
             }
-
-            let parsed = match std::str::from_utf8(&response.body) {
-                Ok(text) => parse_json(text)
+            Ok::<_, HttpResponse>(
+                std::str::from_utf8(&response.body)
                     .ok()
-                    .map(JsonValue::from)
-                    .unwrap_or(JsonValue::Null),
-                Err(_) => JsonValue::Null,
-            };
-            results.push(parsed);
-        }
+                    .and_then(|text| parse_json(text).ok())
+                    .map_or(JsonValue::Null, JsonValue::from),
+            )
+        };
+        let created = self.runtime.store_whole_entity_list(items.len(), || {
+            items.iter().enumerate().map(create).collect()
+        });
+        let results: Vec<JsonValue> = match created {
+            Ok(Ok(results)) => results,
+            Ok(Err(response)) => return response,
+            Err(err) => {
+                let (status, msg) = crate::server::transport::map_runtime_error(&err);
+                return json_error(status, msg);
+            }
+        };
 
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -764,31 +769,26 @@ impl RedDBServer {
         if let Err(err) = crate::runtime::impl_kv::reject_red_config_kv(collection) {
             return json_error(403, err.to_string());
         }
-        let since_lsn = query
-            .get("since_lsn")
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or_else(|| self.runtime.cdc_current_lsn());
+        let since_lsn = match query.get("since_lsn").map(|v| v.parse::<u64>()) {
+            None => self.runtime.cdc_current_lsn(),
+            Some(Ok(value)) => value,
+            Some(Err(_)) => return json_error(400, "since_lsn must be an unsigned 64-bit integer"),
+        };
         let limit = query
             .get("limit")
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(100)
             .clamp(1, 1000);
 
-        let (watch_key, prefix) = key
-            .strip_suffix(".*")
-            .or_else(|| key.strip_suffix(".%2A"))
-            .or_else(|| key.strip_suffix(".%2a"))
-            .map(|prefix| (prefix, true))
-            .unwrap_or((key, false));
-        let events = if prefix {
+        let batch = if let Some(prefix) = key.strip_suffix(".*") {
             self.runtime
-                .kv_watch_events_since_prefix(collection, watch_key, since_lsn, limit)
+                .kv_watch_batch_since_prefix(collection, prefix, since_lsn, limit)
         } else {
             self.runtime
-                .kv_watch_events_since(collection, watch_key, since_lsn, limit)
+                .kv_watch_batch_since(collection, key, since_lsn, limit)
         };
-        let events = match events {
-            Ok(events) => events,
+        let (events, scanned_through) = match batch {
+            Ok(batch) => batch,
             Err(err) => {
                 let (status, msg) = crate::server::transport::map_runtime_error(&err);
                 return json_error(status, msg);
@@ -797,21 +797,36 @@ impl RedDBServer {
 
         let mut body = Vec::new();
         for event in events {
-            body.extend_from_slice(b"event: kv\n");
-            body.extend_from_slice(b"data: ");
-            body.extend_from_slice(
-                crate::json::to_string(&event.to_json_value())
-                    .unwrap_or_else(|_| "{}".to_string())
-                    .as_bytes(),
-            );
+            let Ok(encoded) = crate::json::to_string(&event.to_json_value()) else {
+                return json_error(500, "failed to encode KV watch event");
+            };
+            body.extend_from_slice(b"event: kv\ndata: ");
+            body.extend_from_slice(encoded.as_bytes());
             body.extend_from_slice(b"\n\n");
         }
 
+        const NEXT_LSN: &str = "X-RedDB-Next-LSN";
         HttpResponse {
             status: 200,
             body: body.into(),
             content_type: "text/event-stream",
-            extra_headers: Vec::new(),
+            extra_headers: vec![
+                (
+                    "Cache-Control",
+                    HeaderEscapeGuard::header_value("no-store")
+                        .expect("static cache-control header is safe"),
+                ),
+                (
+                    NEXT_LSN,
+                    HeaderEscapeGuard::header_value(&scanned_through.to_string())
+                        .expect("decimal LSN is a valid header value"),
+                ),
+                (
+                    "Access-Control-Expose-Headers",
+                    HeaderEscapeGuard::header_value(NEXT_LSN)
+                        .expect("cursor header name is a valid header value"),
+                ),
+            ],
         }
     }
 
@@ -1509,12 +1524,217 @@ mod tests {
         RedDBServer::new(rt)
     }
 
+    #[test]
+    fn kv_watch_cursor_advances_across_filtered_pages() {
+        let server = make_server();
+        let run = |sql: &str| server.runtime.execute_query(sql).expect(sql);
+        run("CREATE KV prices");
+        let start = server.runtime.cdc_current_lsn();
+        run("KV PUT prices.x = 1");
+        run("KV PUT prices.y = 2");
+        let middle = server.runtime.cdc_current_lsn();
+        let limit = middle - start;
+        run("KV PUT prices.fare42 = 95");
+        run("KV PUT prices.z = 3");
+        let end = server.runtime.cdc_current_lsn();
+        assert!(start < middle && middle < end);
+
+        let page = |key: &str, since: Option<u64>| {
+            let mut query = BTreeMap::from([("limit".to_string(), limit.to_string())]);
+            if let Some(lsn) = since {
+                query.insert("since_lsn".to_string(), lsn.to_string());
+            }
+            let response = server.handle_watch_kv("prices", key, &query);
+            assert_eq!(response.status, 200);
+            assert_eq!(response.content_type, "text/event-stream");
+            let wire = String::from_utf8(response.to_http_bytes()).expect("UTF-8 response");
+            let (head, body) = wire.split_once("\r\n\r\n").expect("HTTP headers");
+            assert!(head.contains("Cache-Control: no-store"));
+            assert!(head.contains("Access-Control-Expose-Headers: X-RedDB-Next-LSN"));
+            let cursor = head
+                .lines()
+                .find_map(|line| line.strip_prefix("X-RedDB-Next-LSN: "))
+                .expect("cursor")
+                .parse::<u64>()
+                .expect("decimal LSN");
+            (cursor, body.to_owned())
+        };
+        for key in ["fare42", "fare.*"] {
+            assert_eq!(page(key, None), (end, String::new()));
+            for invalid in ["-1", "18446744073709551616", ""] {
+                let query = BTreeMap::from([("since_lsn".to_owned(), invalid.to_owned())]);
+                assert_eq!(server.handle_watch_kv("prices", key, &query).status, 400);
+            }
+            let (cursor, body) = page(key, Some(start));
+            assert_eq!(cursor, middle);
+            assert!(body.is_empty());
+            let (cursor, body) = page(key, Some(cursor));
+            assert_eq!(cursor, end);
+            assert_eq!(body.matches("event: kv\n").count(), 1);
+            assert!(body.contains(r#""key":"fare42""#));
+            assert_eq!(page(key, Some(cursor)), (end, String::new()));
+        }
+    }
+
+    #[test]
+    fn kv_watch_encoding_failure_discards_the_page_and_cursor() {
+        let server = make_server();
+        let runtime = &server.runtime;
+        runtime
+            .execute_query("CREATE KV prices")
+            .expect("create KV");
+        let since = runtime.cdc_current_lsn();
+        runtime
+            .execute_query("KV PUT prices.fare42 = 95")
+            .expect("put");
+        runtime.cdc_emit_kv(
+            crate::replication::cdc::ChangeOperation::Update,
+            "prices",
+            "fare42",
+            1,
+            Some(JsonValue::Number(95.0)),
+            Some(JsonValue::Number(f64::NAN)),
+        );
+        let query = BTreeMap::from([("since_lsn".to_string(), since.to_string())]);
+        for key in ["fare42", "fare.*"] {
+            let response = server.handle_watch_kv("prices", key, &query);
+            assert_eq!(response.status, 500);
+            assert_eq!(response.content_type, "application/json");
+            let wire = String::from_utf8(response.to_http_bytes()).expect("UTF-8 response");
+            assert!(wire.contains("failed to encode KV watch event"));
+            assert!(!wire.contains("event: kv"));
+            assert!(!wire.contains("X-RedDB-Next-LSN"));
+        }
+    }
+
+    #[test]
+    fn kv_watch_decodes_the_prefix_marker_once() {
+        let server = make_server();
+        for sql in ["CREATE KV prices", "KV PUT prices.fare42 = 95"] {
+            server.runtime.execute_query(sql).expect(sql);
+        }
+        for route in ["/collections/prices/kv", "/v1/kv/prices"] {
+            for (key, matches) in [("fare.%2A", true), ("fare.%252A", false)] {
+                let response = server.route(HttpRequest {
+                    method: "GET".to_string(),
+                    path: format!("{route}/{key}/watch"),
+                    query: BTreeMap::from([("since_lsn".to_string(), "0".to_string())]),
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                });
+                assert_eq!(response.status, 200);
+                assert_eq!(
+                    String::from_utf8_lossy(&response.body).contains(r#""key":"fare42""#),
+                    matches,
+                    "{route}/{key}"
+                );
+            }
+        }
+    }
+
     fn kv_response(server: &RedDBServer, collection: &str, key: &str) -> JsonValue {
         let response = server.handle_get_kv(collection, key);
         assert_eq!(response.status, 200, "{:?}", response.body);
         crate::json::parse_json(std::str::from_utf8(&response.body).expect("UTF-8 response"))
             .expect("JSON response")
             .into()
+    }
+
+    type Create = fn(&RedDBServer, &str, Vec<u8>) -> HttpResponse;
+
+    /// The collection, how it is made, two good items, and one that is refused.
+    const LISTS: [(&str, &str, Create, &str, &str); 4] = [
+        (
+            "people",
+            "CREATE GRAPH people",
+            RedDBServer::handle_create_node,
+            r#"{"label": "A"}, {"label": "B"}"#,
+            "{}",
+        ),
+        (
+            "ties",
+            "CREATE GRAPH ties",
+            RedDBServer::handle_create_edge,
+            r#"{"label": "x", "from": 1, "to": 2}, {"label": "x", "from": 2, "to": 1}"#,
+            r#"{"label": "x"}"#,
+        ),
+        (
+            "points",
+            "CREATE VECTOR points DIM 2 METRIC cosine",
+            RedDBServer::handle_create_vector,
+            r#"{"dense": [1.0, 0.0]}, {"dense": [0.0, 1.0]}"#,
+            r#"{"dense": [1.0, 0.0, 0.0]}"#,
+        ),
+        (
+            "notes",
+            "CREATE DOCUMENT notes",
+            RedDBServer::handle_create_document,
+            r#"{"body": {"a": 1}}, {"body": {"a": 2}}"#,
+            r#"{"body": {"a": 3}, "b": 1}"#,
+        ),
+    ];
+
+    fn bulk(server: &RedDBServer, name: &str, create: Create, items: &str) -> HttpResponse {
+        let body = format!(r#"{{"items": [{items}]}}"#).into_bytes();
+        server.handle_bulk_create(name, body, create)
+    }
+
+    fn how_many(runtime: &RedDBRuntime, name: &str) -> usize {
+        let rows = runtime.execute_query(&format!("SELECT * FROM {name}"));
+        rows.expect(name).result.records.len()
+    }
+
+    /// B-1074: the items before the refused one stayed.
+    #[test]
+    fn a_list_is_stored_whole_or_not_at_all() {
+        let directory = tempfile::tempdir().expect("directory");
+        let open = || {
+            let path = directory.path().join("lists.rdb");
+            RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("runtime")
+        };
+        let server = RedDBServer::new(open());
+        for (name, make, create, good, bad) in LISTS {
+            server.runtime.execute_query(make).expect(make);
+            let refused = bulk(&server, name, create, &format!("{good}, {bad}"));
+            let text = String::from_utf8_lossy(&refused.body);
+            assert!(refused.status >= 400, "{name}: {text}");
+            assert!(text.contains("bulk item 2 failed"), "{name}: {text}");
+            assert_eq!(how_many(&server.runtime, name), 0, "{name}");
+
+            let stored = bulk(&server, name, create, good);
+            let text = String::from_utf8_lossy(&stored.body);
+            assert_eq!(stored.status, 200, "{name}: {text}");
+            assert!(text.contains(r#""count":2"#), "{name}: {text}");
+            assert_eq!(how_many(&server.runtime, name), 2, "{name}");
+
+            // A list makes its collection, as one item does.
+            let new = format!("new_{name}");
+            assert_eq!(bulk(&server, &new, create, good).status, 200, "{new}");
+        }
+        drop(server);
+        let runtime = open();
+        for (name, ..) in LISTS {
+            assert_eq!(how_many(&runtime, name), 2, "{name} after a restart");
+            let new = format!("new_{name}");
+            assert_eq!(how_many(&runtime, &new), 2, "{new} after a restart");
+        }
+    }
+
+    #[test]
+    fn a_refused_list_leaves_the_open_transaction_alone() {
+        let server = make_server();
+        let _request =
+            crate::runtime::request_connection::RequestConnection::enter(&server.runtime);
+        let run = |sql: &str| server.runtime.execute_query(sql).expect(sql);
+        for (name, make, create, good, bad) in LISTS {
+            run(make);
+            run("BEGIN");
+            assert_eq!(bulk(&server, name, create, good).status, 200, "{name}");
+            let refused = bulk(&server, name, create, &format!("{good}, {bad}"));
+            assert!(refused.status >= 400, "{name}");
+            run("COMMIT");
+            assert_eq!(how_many(&server.runtime, name), 2, "{name}");
+        }
     }
 
     #[test]

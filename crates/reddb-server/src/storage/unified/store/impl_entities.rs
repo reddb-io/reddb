@@ -547,6 +547,21 @@ impl UnifiedStore {
         )
     }
 
+    pub(crate) fn stage_storage_metadata_value(
+        &self,
+        key: &str,
+        value: reddb_types::Value,
+        rows: &mut RowPublication,
+    ) -> Result<(), StoreError> {
+        self.try_set_key_value_pairs(
+            "red.storage.metadata",
+            key,
+            vec![(key.to_string(), value)],
+            Some(rows),
+        )?;
+        Ok(())
+    }
+
     /// A reserved SQL identity range is a control write. Its values are
     /// consumed even if the statement inserting them is rolled back.
     pub(crate) fn publish_sql_identity_current(
@@ -557,6 +572,19 @@ impl UnifiedStore {
         self.publish_storage_metadata_and_rows(
             key,
             &crate::serde_json::Value::String(last.to_string()),
+            RowPublication::default(),
+        )
+    }
+
+    /// The counter `key` was compared with its rows after `event`.
+    pub(crate) fn publish_sql_identity_checked(
+        &self,
+        key: &str,
+        event: &str,
+    ) -> Result<(), StoreError> {
+        self.publish_storage_metadata_and_rows(
+            &format!("{key}.checked"),
+            &crate::serde_json::Value::String(event.to_owned()),
             RowPublication::default(),
         )
     }

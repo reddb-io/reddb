@@ -129,7 +129,8 @@ async fn sdk_recovers_acknowledged_relay_before_segment_write_and_promotes() {
     let acknowledged = insert(&primary, 2);
     let primary_address = serve_grpc(primary.clone(), listen());
     let replica_path = directory.path().join("replica.rdb");
-    let options = RedDBOptions::persistent(&replica_path);
+    // Only a single server can open a file that it keeps on disk by itself.
+    let options = RedDBOptions::persistent(&replica_path).with_bounded_disk_residency(false);
     RedDBRuntime::with_options(options.clone())
         .expect("initialize replica file")
         .flush()
@@ -276,7 +277,8 @@ impl ReplicaFixture {
                 .execute_query("CREATE TABLE causal_items (id INT PRIMARY KEY, label TEXT)")
                 .expect("create initial schema");
             let seed_bookmark = insert(&primary, 1);
-            let options = RedDBOptions::persistent(replica_path);
+            // Only a single server can open a file that it keeps on disk by itself.
+            let options = RedDBOptions::persistent(replica_path).with_bounded_disk_residency(false);
             // Boot a local store so the replica can start from WAL with no
             // initial basebackup request to the gated listener.
             RedDBRuntime::with_options(options.clone())

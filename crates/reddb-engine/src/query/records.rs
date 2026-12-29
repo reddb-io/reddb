@@ -6,7 +6,6 @@ use reddb_types::Value;
 use std::collections::BTreeSet;
 
 mod document_body {
-    pub use reddb_types::document_body_codec::decode_container_to_json;
     pub fn is_binary_container(bytes: &[u8]) -> bool {
         bytes.starts_with(reddb_types::document_body_codec::MAGIC)
     }
@@ -278,6 +277,31 @@ impl RowEnvelope {
     }
 }
 
+pub fn query_document_body(bytes: &[u8], numbers: &mut Vec<(String, Value)>) -> Option<Value> {
+    let mut shadowed = false;
+    let json = reddb_types::document_body_codec::decode_container_with_fields(
+        bytes,
+        |key, value, wire| {
+            shadowed |= key == "body";
+            if matches!(wire, crate::json::Value::Object(_))
+                && matches!(
+                    value,
+                    Value::Decimal(_)
+                        | Value::DecimalText(_)
+                        | Value::UnsignedInteger(_)
+                        | Value::BigInt(_)
+                )
+            {
+                numbers.push((key.to_owned(), value.clone()));
+            }
+        },
+    )?;
+    if shadowed {
+        numbers.clear();
+    }
+    crate::json::to_vec(&json).ok().map(Value::Json)
+}
+
 /// The record of a whole table row or document.
 fn whole_row_record(
     entity: &UnifiedEntity,
@@ -343,17 +367,19 @@ fn whole_row_record(
     envelope.push(&mut record);
 
     // The fields of a document are in its body.
-    if let Some(body) = body {
-        if let Some(json) = document_body::decode_container_to_json(&body) {
-            if let Ok(bytes) = crate::json::to_vec(&json) {
-                record.push("body", Value::Json(bytes));
-            }
-        }
-        for (name, value) in document_body::body_fields(&body).unwrap_or_default() {
-            record.push(&name, value);
-        }
+    let Some(body) = body else {
+        return record.finish();
+    };
+    let mut numbers = Vec::new();
+    if let Some(json) = query_document_body(&body, &mut numbers) {
+        record.push("body", json);
     }
-    record.finish()
+    for (name, value) in document_body::body_fields(&body).unwrap_or_default() {
+        record.push(&name, value);
+    }
+    let mut row = record.finish();
+    row.set_document_numbers(numbers);
+    row
 }
 
 /// Append the public envelope after the selected values, preserving user aliases.
@@ -573,10 +599,10 @@ pub fn fill_document_body_fields(
     let Some(bytes) = body else {
         return;
     };
-    if let Some(body_json) = document_body::decode_container_to_json(bytes) {
-        if let Ok(json_bytes) = crate::json::to_vec(&body_json) {
-            record.set("body", Value::Json(json_bytes));
-        }
+    let mut numbers = Vec::new();
+    if let Some(body) = query_document_body(bytes, &mut numbers) {
+        record.set("body", body);
+        record.set_document_numbers(numbers);
     }
     let fields: Vec<(String, Value)> = match columns {
         None => match document_body::body_fields(bytes) {
@@ -1118,13 +1144,43 @@ fn push_time_series_fields(
     push_sorted(record, &ts.fields);
 }
 
-fn timeseries_tags_value(tags: &std::collections::HashMap<String, String>) -> Value {
-    let object = tags
+pub fn timeseries_tags_value(tags: &std::collections::HashMap<String, String>) -> Value {
+    Value::Json(encode_timeseries_tags(tags).unwrap_or_default())
+}
+
+fn encode_timeseries_tags(
+    tags: &std::collections::HashMap<String, String>,
+) -> Result<Vec<u8>, std::fmt::Error> {
+    use crate::serde_json::write_quoted_string;
+
+    let mut entries: Vec<_> = tags.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    let capacity = entries
         .iter()
-        .map(|(key, value)| (key.clone(), decode_stored_tag_value(value)))
-        .collect();
-    let json = crate::json::Value::Object(object);
-    Value::Json(crate::json::to_vec(&json).unwrap_or_default())
+        .fold(2, |size, (key, value)| size + key.len() + value.len() + 6);
+    let mut json = String::with_capacity(capacity);
+    json.push('{');
+    for (index, (key, stored)) in entries.into_iter().enumerate() {
+        if index != 0 {
+            json.push(',');
+        }
+        write_quoted_string(&mut json, key)?;
+        json.push(':');
+        let text = match stored.strip_prefix(TIMESERIES_TAG_JSON_PREFIX) {
+            None => Some(stored.as_str()),
+            Some(encoded) => encoded
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .filter(|s| !s.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'\\'))),
+        };
+        if let Some(text) = text {
+            write_quoted_string(&mut json, text)?;
+        } else {
+            decode_stored_tag_value(stored).write_compact_to(&mut json)?;
+        }
+    }
+    json.push('}');
+    Ok(json.into_bytes())
 }
 
 #[inline(never)]

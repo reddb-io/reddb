@@ -413,6 +413,28 @@ pub fn decode_with_budget<P: PageStore>(
     }
 }
 
+pub(super) fn borrow_inline_value<'a>(
+    is_compressed: bool,
+    payload: &'a [u8],
+    limit_bytes: usize,
+    scratch: &'a mut Vec<u8>,
+) -> Result<&'a [u8], ValueLayoutError> {
+    if !is_compressed {
+        check_read_budget(payload.len(), limit_bytes)?;
+        return Ok(payload);
+    }
+    let required = compressed_output_bytes(payload)?;
+    check_read_budget(required, limit_bytes)?;
+    if required > MAX_VALUE_SIZE {
+        return Err(ValueLayoutError::ValueTooLarge(required));
+    }
+    if required > scratch.len() {
+        scratch.reserve_exact(required - scratch.len());
+        scratch.resize(required, 0);
+    }
+    Ok(value_codec::decode_lz4_into(payload, scratch)?)
+}
+
 fn compressed_output_bytes(bytes: &[u8]) -> Result<usize, ValueLayoutError> {
     value_codec::decoded_length(value_codec::ValueFlag::Lz4, bytes).map_err(ValueLayoutError::Codec)
 }

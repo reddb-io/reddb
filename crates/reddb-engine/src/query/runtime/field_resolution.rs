@@ -49,6 +49,13 @@ pub fn legacy_runtime_system_alias(column: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct DocumentSource<'a> {
+    pub record: &'a UnifiedRecord,
+    pub table_name: Option<&'a str>,
+    pub table_alias: Option<&'a str>,
+}
+
 pub fn resolve_runtime_field(
     record: &UnifiedRecord,
     field: &FieldRef,
@@ -146,6 +153,9 @@ pub fn resolve_runtime_document_path(record: &UnifiedRecord, path: &str) -> Opti
     if let Some(root_value) = record.get(root.as_str()) {
         return resolve_runtime_document_path_from_value(root_value, tail);
     }
+    if root != "body" && runtime_record_has_document_capability(record) {
+        return None;
+    }
     let (flattened_root, flattened_tail) = tail.split_first()?;
     if let Some(value) = record.get(&tail.join(".")) {
         return Some(value.clone());
@@ -154,7 +164,53 @@ pub fn resolve_runtime_document_path(record: &UnifiedRecord, path: &str) -> Opti
     resolve_runtime_document_path_from_value(flattened_value, flattened_tail)
 }
 
+#[derive(Clone, Debug)]
+pub struct CompiledDocumentSegment {
+    key: String,
+    index: Option<usize>,
+}
+
+impl From<String> for CompiledDocumentSegment {
+    fn from(key: String) -> Self {
+        let index = key.parse().ok();
+        Self { key, index }
+    }
+}
+
+impl AsRef<str> for CompiledDocumentSegment {
+    fn as_ref(&self) -> &str {
+        &self.key
+    }
+}
+
+pub trait DocumentPathSegment: AsRef<str> {
+    fn array_index(&self) -> Option<usize>;
+}
+
+impl DocumentPathSegment for CompiledDocumentSegment {
+    fn array_index(&self) -> Option<usize> {
+        self.index
+    }
+}
+
+impl DocumentPathSegment for String {
+    fn array_index(&self) -> Option<usize> {
+        self.parse().ok()
+    }
+}
+
 pub fn resolve_runtime_document_path_from_value(value: &Value, path: &[String]) -> Option<Value> {
+    resolve_document_value_path(value, path)
+}
+
+pub fn resolve_document_value_path(
+    mut value: &Value,
+    mut path: &[impl DocumentPathSegment],
+) -> Option<Value> {
+    while let (Value::Array(items), Some((index, rest))) = (value, path.split_first()) {
+        value = items.get(index.array_index()?)?;
+        path = rest;
+    }
     if path.is_empty() {
         return Some(value.clone());
     }
@@ -165,7 +221,7 @@ pub fn resolve_runtime_document_path_from_value(value: &Value, path: &[String]) 
             // decode it to JSON so dotted `body.field` paths resolve.
             let json = reddb_types::document_body_codec::decode_container_to_json(bytes)
                 .or_else(|| crate::json::from_slice::<JsonValue>(bytes).ok())?;
-            resolve_runtime_document_json_path(&json, path)
+            resolve_document_json_path(&json, path)
         }
         // Phase 2 dotted tenancy: users commonly declare JSON columns
         // as `TEXT` and stash JSON strings — the FieldRef resolver
@@ -176,7 +232,7 @@ pub fn resolve_runtime_document_path_from_value(value: &Value, path: &[String]) 
             let trimmed = raw.trim_start();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
                 let json = crate::json::from_str::<JsonValue>(raw).ok()?;
-                resolve_runtime_document_json_path(&json, path)
+                resolve_document_json_path(&json, path)
             } else {
                 None
             }
@@ -186,21 +242,25 @@ pub fn resolve_runtime_document_path_from_value(value: &Value, path: &[String]) 
 }
 
 pub fn resolve_runtime_document_json_path(value: &JsonValue, path: &[String]) -> Option<Value> {
+    resolve_document_json_path(value, path)
+}
+
+pub fn resolve_document_json_path(
+    value: &JsonValue,
+    path: &[impl DocumentPathSegment],
+) -> Option<Value> {
     let mut current = value;
     for segment in path {
         current = match current {
             JsonValue::Object(entries) => entries
                 .iter()
-                .find_map(|(key, value)| (key == segment).then_some(value))
+                .find_map(|(key, value)| (key == segment.as_ref()).then_some(value))
                 .or_else(|| {
-                    entries
-                        .iter()
-                        .find_map(|(key, value)| key.eq_ignore_ascii_case(segment).then_some(value))
+                    entries.iter().find_map(|(key, value)| {
+                        key.eq_ignore_ascii_case(segment.as_ref()).then_some(value)
+                    })
                 })?,
-            JsonValue::Array(items) => {
-                let index = segment.parse::<usize>().ok()?;
-                items.get(index)?
-            }
+            JsonValue::Array(items) => items.get(segment.array_index()?)?,
             _ => return None,
         };
     }
@@ -279,18 +339,72 @@ pub fn runtime_record_has_document_capability(record: &UnifiedRecord) -> bool {
     if has_capability {
         return true;
     }
-    // Fallback: rows produced by `set_public_row_envelope` skip the
-    // `red_capabilities` summary and only carry `kind`. Issue #551 —
-    // `WHERE body.field` routes through the `document_path_filter`
-    // operator which gates on document capability, so without this
-    // fallback every document row gets dropped before the filter
-    // ever runs.
     record
-        .get("kind")
+        .get("rkind")
+        .or_else(|| record.get("kind"))
         .and_then(|value| match value {
             reddb_types::Value::Text(value) => Some(value),
             _ => None,
         })
         .map(|kind| kind.as_ref() == "document")
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_path_through_native_arrays_matches_json() {
+        let json = br#"[{"sku":"first","lots":[{"code":null},{"code":"blue"}]},{"sku":"second"}]"#;
+        let encoded = Value::Json(json.to_vec());
+        let native = runtime_json_value_to_runtime_value(
+            &crate::json::from_slice::<JsonValue>(json).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(native, Value::Array(_)));
+        for (path, expected) in [
+            ("[0].sku", Some(Value::text("first"))),
+            ("[1].sku", Some(Value::text("second"))),
+            ("[0].lots[0].code", Some(Value::Null)),
+            ("[0].lots[1].code", Some(Value::text("blue"))),
+            ("[2].sku", None),
+            ("[0].unknown", None),
+            ("[x].sku", None),
+        ] {
+            let segments = parse_runtime_document_path(path);
+            let compiled: Vec<_> = segments
+                .iter()
+                .cloned()
+                .map(CompiledDocumentSegment::from)
+                .collect();
+            for value in [&encoded, &native] {
+                assert_eq!(
+                    resolve_runtime_document_path_from_value(value, &segments),
+                    expected,
+                    "{path}"
+                );
+                assert_eq!(
+                    resolve_document_value_path(value, &compiled),
+                    expected,
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_index_keeps_numeric_object_keys_distinct() {
+        let path = [CompiledDocumentSegment::from("01".to_owned())];
+        let object = Value::Json(br#"{"1":"one","01":"padded"}"#.to_vec());
+        assert_eq!(
+            resolve_document_value_path(&object, &path),
+            Some(Value::text("padded"))
+        );
+        let array = Value::Array(vec![Value::Null, Value::text("one")]);
+        assert_eq!(
+            resolve_document_value_path(&array, &path),
+            Some(Value::text("one"))
+        );
+    }
 }

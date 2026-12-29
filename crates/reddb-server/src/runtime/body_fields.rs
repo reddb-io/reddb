@@ -22,6 +22,7 @@ impl RedDBRuntime {
     /// Write `note` for `body.note` in the `SET` list of an UPDATE and of `ON
     /// CONFLICT DO UPDATE`, on both sides of the `=`.
     pub(super) fn resolve_body_fields(&self, expr: &mut QueryExpr) {
+        let joined = matches!(expr, QueryExpr::Update(q) if q.source.is_some());
         let (table, target, taken, assignments, literals) = match expr {
             QueryExpr::Update(q) => {
                 let source = q.source.as_ref();
@@ -55,11 +56,34 @@ impl RedDBRuntime {
         }
         for (name, value) in assignments {
             rename(name);
-            for_each_column(value, &mut |part| {
-                if let Expr::Column { field: read, .. } = part {
-                    if let Some(new) = field(read) {
-                        *read = new;
+            let mut json = false;
+            if !joined {
+                visit_expr(value, &mut |part| {
+                    if let Expr::FunctionCall { name, .. } = part {
+                        json |= matches!(
+                            name.to_ascii_uppercase().as_str(),
+                            "JSON_TYPEOF"
+                                | "JSONB_TYPEOF"
+                                | "JSON_EXTRACT_PATH_TEXT"
+                                | "JSONB_EXTRACT_PATH_TEXT"
+                                | "JSON_BUILD_OBJECT"
+                                | "JSON_BUILD_ARRAY"
+                        );
                     }
+                });
+            }
+            for_each_column(value, &mut |part| {
+                let Expr::Column { field: read, .. } = part else {
+                    return;
+                };
+                let Some(new) = field(read) else { return };
+                *read = new;
+                if json && matches!(read, FieldRef::TableColumn {table, ..} if table == &target) {
+                    *part = Expr::FunctionCall {
+                        name: reddb_rql::ast::DOCUMENT_FIELD_EXPR.into(),
+                        args: vec![part.clone()],
+                        span: reddb_rql::ast::Span::synthetic(),
+                    };
                 }
             });
         }

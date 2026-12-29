@@ -58,7 +58,7 @@ pub fn is_collection_contract_decode_error(error: &std::io::Error) -> bool {
         .is_some_and(|source| source.is::<CollectionContractDecodeError>())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeclaredColumnContract {
     pub name: String,
     pub description: Option<String>,
@@ -81,7 +81,7 @@ pub struct DeclaredColumnContract {
     pub decimal_precision: Option<u8>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CollectionContract {
     pub name: String,
     pub description: Option<String>,

@@ -21,6 +21,7 @@
 //! configured deployments stay on `NotRequired` so the check is a
 //! single atomic load of zero.
 
+use crate::storage::unified::store::disk_room::RoomUse;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use crate::api::{RedDBError, RedDBOptions, RedDBResult};
@@ -48,10 +49,14 @@ const DEFAULT_PRIMARY_REPLICA_OWNER: &str = "CN=primary-replica-primary,O=reddb"
 /// surface in operator-facing logs without leaking internal call sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteKind {
-    /// INSERT / UPDATE / DELETE on a user-visible collection.
+    /// INSERT / UPDATE on a user-visible collection.
     Dml,
-    /// CREATE / DROP / ALTER TABLE, CREATE / DROP INDEX, etc.
+    /// DELETE. It works on an almost full disk too, see `room_use`.
+    Delete,
+    /// CREATE / ALTER TABLE, CREATE INDEX, etc.
     Ddl,
+    /// DROP and TRUNCATE.
+    Drop,
     /// Index build / rebuild outside a DDL statement (e.g. background reindex).
     IndexBuild,
     /// Reclaim / repair / retention sweeps that mutate state.
@@ -81,13 +86,27 @@ pub struct CooperativeHandoffOutcome {
 impl WriteKind {
     fn label(self) -> &'static str {
         match self {
-            WriteKind::Dml => "DML",
-            WriteKind::Ddl => "DDL",
+            WriteKind::Dml | WriteKind::Delete => "DML",
+            WriteKind::Ddl | WriteKind::Drop => "DDL",
             WriteKind::IndexBuild => "index build",
             WriteKind::Maintenance => "maintenance",
             WriteKind::Backup => "backup trigger",
             WriteKind::Serverless => "serverless lifecycle",
             WriteKind::History => "branch or checkpoint change",
+        }
+    }
+
+    /// What it does with the room on the disk.
+    pub(crate) fn room_use(self) -> RoomUse {
+        match self {
+            WriteKind::Dml | WriteKind::Ddl | WriteKind::IndexBuild | WriteKind::History => {
+                RoomUse::Takes
+            }
+            WriteKind::Delete
+            | WriteKind::Drop
+            | WriteKind::Maintenance
+            | WriteKind::Backup
+            | WriteKind::Serverless => RoomUse::Frees,
         }
     }
 }
@@ -245,7 +264,12 @@ impl WriteGate {
         if self.stopping.load(Ordering::Acquire)
             && matches!(
                 kind,
-                WriteKind::Dml | WriteKind::Ddl | WriteKind::IndexBuild | WriteKind::History
+                WriteKind::Dml
+                    | WriteKind::Delete
+                    | WriteKind::Ddl
+                    | WriteKind::Drop
+                    | WriteKind::IndexBuild
+                    | WriteKind::History
             )
         {
             return Err(RedDBError::ReadOnly(format!(
