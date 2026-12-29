@@ -27,6 +27,7 @@ pub mod placement;
 pub mod placement_advisor;
 pub mod placement_policy;
 pub mod range_trace;
+pub mod regional_failover;
 pub mod routing;
 pub mod slot;
 #[cfg(not(target_family = "wasm"))]
