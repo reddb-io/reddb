@@ -4,7 +4,7 @@ description: |
   RedDB — unified multi-model database (tables, documents, graphs, vectors, key-value, queues, time-series).
   Production Helm chart supporting standalone, serverless, primary/read-replica (1P+NR), and 3N+ RF=3 cluster topologies.
 type: application
-version: 0.4.4
+version: 0.5.0
 appVersion: "1.63.0"
 kubeVersion: ">=1.23.0-0"
 home: https://reddb.io
@@ -46,7 +46,7 @@ annotations:
     - name: reddb
       image: ghcr.io/reddb-io/reddb:1.62.20
   artifacthub.io/changes: |
-    - kind: fixed
-      description: replication.commitAckN and replication.commitDeadlineMs now work. Before, they set variables that the server does not read, and commitPolicy=ack_n kept the pods from starting.
     - kind: changed
-      description: The chart refuses commitAckN without commitPolicy=ack_n, and a commitPolicy that the server does not support, such as remote_wal.
+      description: Cluster members require individual persistent volumes. Migrate ephemeral data before upgrading.
+    - kind: fixed
+      description: The chart rejects conflicting cluster and serverless storage settings.

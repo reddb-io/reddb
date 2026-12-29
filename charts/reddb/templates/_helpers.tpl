@@ -262,6 +262,10 @@ true
 {{- end -}}
 {{- end -}}
 
+{{- define "reddb.normalizeStorageMode" -}}
+{{- regexReplaceAll "[^A-Za-z0-9]" (toString .) "" | lower -}}
+{{- end -}}
+
 {{/*
 Validate the deployment mode and fail-closed security contracts.
 */}}
@@ -320,6 +324,35 @@ Validate the deployment mode and fail-closed security contracts.
 {{- $profile := default "" .Values.storage.profile -}}
 {{- if and $profile (not (has $profile (list "embedded" "serverless" "primary-replica" "cluster"))) -}}
 {{- fail (printf "values.storage.profile is not supported (got %q)" $profile) -}}
+{{- end -}}
+{{- $storageModes := list .Values.mode $preset $profile -}}
+{{- range .Values.config.extraEnv -}}
+{{- if has .name (list "REDDB_TOPOLOGY" "REDDB_STORAGE_PRESET" "REDDB_STORAGE_PROFILE" "REDDB_DEPLOY_PROFILE") -}}
+{{- $storageModes = append $storageModes (include "reddb.normalizeStorageMode" .value) -}}
+{{- end -}}
+{{- end -}}
+{{- $args := .Values.config.extraArgs -}}
+{{- range $i, $arg := $args -}}
+{{- $flag := splitn "=" 2 (toString $arg) -}}
+{{- if has $flag._0 (list "--topology" "--storage-preset" "--storage-profile") -}}
+{{- if contains "=" (toString $arg) -}}
+{{- $storageModes = append $storageModes (include "reddb.normalizeStorageMode" $flag._1) -}}
+{{- else if lt (add1 $i) (len $args) -}}
+{{- $storageModes = append $storageModes (include "reddb.normalizeStorageMode" (index $args (add1 $i))) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and (has "serverless" $storageModes) (has "cluster" $storageModes) -}}
+{{- fail "cluster and serverless cannot be combined. Check mode, storage.preset, storage.profile, config.extraEnv and config.extraArgs" -}}
+{{- end -}}
+{{- if eq .Values.mode "cluster" -}}
+{{- if ne (toString .Values.cluster.persistence.enabled) "true" -}}
+{{- fail "mode=cluster requires cluster.persistence.enabled=true for a separate volume per member" -}}
+{{- end -}}
+{{- $size := toString .Values.cluster.persistence.size -}}
+{{- if not (and (regexMatch "^[+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([EPTGMK]i|[EPTGMkmun]|[eE][+-]?[0-9]+)?$" $size) (regexMatch "^[+0.]*[1-9]" $size)) -}}
+{{- fail "cluster.persistence.size must be a positive storage quantity per member, for example 20Gi" -}}
+{{- end -}}
 {{- end -}}
 {{- $packaging := default "" .Values.storage.packaging -}}
 {{- if and $packaging (not (has $packaging (list "single-file" "operational-directory"))) -}}

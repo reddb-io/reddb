@@ -169,10 +169,6 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
-        {{- if not .Values.cluster.persistence.enabled }}
-        - name: data
-          emptyDir: {}
-        {{- end }}
         {{- if .Values.grpc.tls.enabled }}
         - name: grpc-tls
           secret:
@@ -201,7 +197,6 @@ spec:
         {{- include "reddb.configFileVolume" . | nindent 8 }}
         {{- include "reddb.vaultVolume" . | nindent 8 }}
         {{- include "reddb.extraSecretVolumes" . | nindent 8 }}
-  {{- if .Values.cluster.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -220,5 +215,4 @@ spec:
         {{- if .Values.cluster.persistence.storageClass }}
         storageClassName: {{ .Values.cluster.persistence.storageClass | quote }}
         {{- end }}
-  {{- end }}
 {{- end }}

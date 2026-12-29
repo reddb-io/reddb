@@ -68,6 +68,43 @@ for (const route of Object.values(JSON.parse(require('node:fs').readFileSync(0, 
 """
         subprocess.run(['node', '-e', script], input=json.dumps(routes), text=True, check=True)
 
+    def test_native_runner_only_measures_unpublished_main_builds(self):
+        jobs = RELEASE['jobs']
+        build = jobs['build']
+        self.assertEqual(build['permissions'], {'contents': 'read', 'actions': 'read'})
+        self.assertFalse(build['steps'][0]['with']['persist-credentials'])
+        self.assertEqual([name for name, job in jobs.items() if 'reddb-release-linux-x64' in
+                          job.get('runs-on', '')], ['build'])
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const {plan, build, qualification} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const run = (expr, ctx) => vm.runInNewContext(
+  expr.trim().slice(3, -2).replace(/needs\.([\w-]+)/g, 'needs["$1"]'), ctx);
+const route = (github = {}, inputs = {}, mode = 'native-qualify', target = 'x86_64-unknown-linux-gnu') => {
+  const trial = run(plan.outputs.native_trial, {
+    github: {repository: 'reddb-io/reddb', ref: 'refs/heads/main', event_name: 'workflow_dispatch', ...github},
+    inputs: {build_only: true, channel: 'stable', version: '', ...inputs},
+    vars: {RELEASE_WORKERS: mode},
+  });
+  const needs = {plan: {outputs: {native_trial: trial}}};
+  return run(build['runs-on'], {needs, matrix: {target, os: 'hosted'}});
+};
+assert.equal(route(), 'reddb-release-linux-x64');
+for (const github of [{repository:'other/reddb'}, {ref:'refs/tags/v1.2.3'}, {ref:'refs/heads/topic'},
+                      {ref:'refs/pull/1/merge'}, {event_name:'push'}]) assert.equal(route(github), 'hosted');
+for (const inputs of [{build_only:false}, {channel:'rc'}, {version:'1.2.3'}])
+  assert.equal(route({}, inputs), 'hosted');
+for (const mode of ['', 'qualify', 'live']) assert.equal(route({}, {}, mode), 'hosted');
+for (const target of ['aarch64-unknown-linux-gnu', 'x86_64-pc-windows-msvc', 'aarch64-apple-darwin'])
+  assert.equal(route({}, {}, 'native-qualify', target), 'hosted');
+for (const trial of ['true', 'false']) {
+  const needs = Object.fromEntries(qualification.needs.map(n => [n, {result:'success', outputs:{native_trial:trial}}]));
+  assert.equal(run(qualification.if, {needs, inputs:{build_only:true}, cancelled:()=>false}), trial === 'false');
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps(jobs), text=True, check=True)
+
     def test_parallel_native_builds_and_async_docs(self):
         jobs = RELEASE['jobs']
         self.assertEqual(jobs['build']['needs'], jobs['build-addon']['needs'])
@@ -81,6 +118,21 @@ for (const route of Object.values(JSON.parse(require('node:fs').readFileSync(0, 
         self.assertIn('docs.yml/dispatches', docs)
         self.assertIn('GITHUB_STEP_SUMMARY', docs)
         self.assertNotIn('sleep', docs)
+
+    def test_windows_trial_shares_server_and_ffi_compilation(self):
+        step = next(s for s in RELEASE['jobs']['build']['steps'] if s.get('name') == 'Build')
+        target = 'x86_64-pc-windows-msvc'
+        script = step['run'].replace('${{ matrix.target }}', target)
+        script = script.replace('${{ matrix.asset_name }}', 'windows-x86_64')
+        build = f'build --locked --release --target {target}'
+        client = f'{build} --bin red_client -p reddb-io-client --no-default-features'
+        for mode, expected in [('true', [f'{build} -p reddb-io-ffi -p reddb-io', client]),
+                               ('false', [f'{build} -p reddb-io-ffi', client, f'{build} -p reddb-io'])]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                commands = script.replace('${{ needs.plan.outputs.native_trial }}', mode)
+                result = subprocess.run(['bash'], cwd=directory, text=True, capture_output=True,
+                                        input='cargo() { echo "$*"; }\n' + commands, check=True)
+                self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_native_promotion_skips_compilation_but_keeps_smoke_and_upload(self):
         jobs = RELEASE['jobs']
@@ -97,7 +149,7 @@ for (const route of Object.values(JSON.parse(require('node:fs').readFileSync(0, 
             for step in builds:
                 self.assertEqual(step['if'], "needs.plan.outputs.archives == ''")
             check = next(s for s in steps if s.get('name') == smoke)
-            self.assertEqual(check.get('if'), 'matrix.smoke != false' if job == 'build' else None)
+            self.assertNotIn('if', check)
             self.assertTrue(steps[-1]['uses'].startswith('actions/upload-artifact@'))
             self.assertNotIn('if', steps[-1])
 

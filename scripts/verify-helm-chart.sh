@@ -74,6 +74,11 @@ helm template smoke "${CHART}" --namespace reddb-test \
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" >"${TMP}/cluster.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/cluster-values.yaml" --set cluster.replicaCount=5 \
+  --set-string cluster.persistence.enabled=true \
+  --set cluster.persistence.storageClass=test-retain \
+  --set cluster.persistence.size=16Gi >"${TMP}/cluster-five.yaml"
+helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" \
   --set router.enabled=true \
   --set router.autoscaling.enabled=true \
@@ -109,6 +114,44 @@ assert_grep 'name: RED_BACKEND' "${TMP}/serverless.yaml"
 assert_grep 'name: RED_LEASE_REQUIRED' "${TMP}/serverless.yaml"
 assert_grep 'name: RED_SHUTDOWN_TIMEOUT_SECS' "${TMP}/serverless.yaml"
 assert_grep 'name: RED_DRAIN_TIMEOUT_SECS' "${TMP}/serverless.yaml"
+
+assert_template_fails 'cluster.persistence.enabled' \
+  -f "${CHART}/ci/cluster-values.yaml" --set cluster.persistence.enabled=false
+assert_template_fails 'cluster.persistence.enabled' \
+  -f "${CHART}/ci/cluster-values.yaml" --set-string cluster.persistence.enabled=false
+for size in '' 0Gi -1Gi; do
+  assert_template_fails 'cluster.persistence.size' \
+    -f "${CHART}/ci/cluster-values.yaml" --set-string "cluster.persistence.size=${size}"
+done
+assert_template_fails 'cluster and serverless' "${VAULT[@]}" \
+  --set storage.preset=serverless --set storage.profile=cluster
+for field in preset profile; do
+  assert_template_fails 'cluster and serverless' \
+    -f "${CHART}/ci/cluster-values.yaml" --set "storage.${field}=serverless"
+  assert_template_fails 'cluster and serverless' \
+    -f "${CHART}/ci/serverless-values.yaml" --set "storage.${field}=cluster"
+done
+
+for key in REDDB_TOPOLOGY REDDB_STORAGE_PRESET REDDB_STORAGE_PROFILE REDDB_DEPLOY_PROFILE; do
+  assert_template_fails 'cluster and serverless' \
+    -f "${CHART}/ci/cluster-values.yaml" \
+    --set "config.extraEnv[0].name=${key},config.extraEnv[0].value=serverless"
+done
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/serverless-values.yaml" \
+  --set 'config.extraEnv[0].name=REDDB_STORAGE_PROFILE,config.extraEnv[0].value=Clus-ter'
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/serverless-values.yaml" \
+  --set 'config.extraEnv[0].name=REDDB_STORAGE_PROFILE,config.extraEnv[0].value=' \
+  --set 'config.extraEnv[1].name=REDDB_DEPLOY_PROFILE,config.extraEnv[1].value=cluster'
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/cluster-values.yaml" --set 'config.extraArgs={--storage-profile,server-less}'
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/serverless-values.yaml" --set 'config.extraArgs[0]=--storage-preset=Clus_ter'
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/cluster-values.yaml" --set 'config.extraArgs[0]=--topology=serverless'
+assert_template_fails 'cluster and serverless' \
+  -f "${CHART}/ci/serverless-values.yaml" --set 'config.extraArgs={--storage-profile,cluster}'
 
 assert_grep 'name: smoke-reddb-cluster' "${TMP}/cluster.yaml"
 assert_grep 'name: REDDB_CLUSTER_PEERS' "${TMP}/cluster.yaml"
@@ -428,6 +471,23 @@ for probe, args in [("startupProbe", []), ("livenessProbe", []), ("readinessProb
 check_k8s_docs("helm:serverless", tmp_dir / "serverless.yaml")
 check_k8s_docs("helm:primary-replica", tmp_dir / "primary-replica.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True)
 check_k8s_docs("helm:cluster", tmp_dir / "cluster.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True)
+for filename, members, size, storage_class in [
+    ("cluster.yaml", 3, "20Gi", None),
+    ("cluster-five.yaml", 5, "16Gi", "test-retain"),
+]:
+    docs = yaml.safe_load_all((tmp_dir / filename).read_text(encoding="utf-8"))
+    sts, = [doc["spec"] for doc in docs if doc and doc["kind"] == "StatefulSet"]
+    assert sts["replicas"] == members
+    claim, = sts["volumeClaimTemplates"]
+    assert claim["metadata"]["name"] == "data"
+    assert claim["spec"]["accessModes"] == ["ReadWriteOnce"]
+    assert claim["spec"]["resources"]["requests"]["storage"] == size
+    assert claim["spec"].get("storageClassName") == storage_class
+    pod = sts["template"]["spec"]
+    assert all(v["name"] != "data" for v in pod.get("volumes", []))
+    assert any(v["name"] == "data" and v["mountPath"] == "/data"
+               for v in pod["containers"][0]["volumeMounts"])
+
 check_k8s_docs("helm:cluster-router", tmp_dir / "cluster-router.yaml", require_anti_affinity=False, require_pdb=True, require_supervisor_secret=True, expect_kind="Deployment")
 
 # Verify cluster-router keeps data Service strictly ClusterIP and grants router -> data 55055 via podSelector only

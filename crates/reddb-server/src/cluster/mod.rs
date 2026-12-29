@@ -7,6 +7,7 @@ pub mod control_plane;
 pub mod cross_range;
 pub mod drain;
 pub mod erasure;
+pub mod failure_domain;
 pub mod hot_mirror_failover;
 pub mod identity;
 pub mod join;

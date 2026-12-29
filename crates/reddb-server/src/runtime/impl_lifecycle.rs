@@ -1503,7 +1503,7 @@ impl RedDBRuntime {
         // checkpoint publishes the projection.
         runtime.prepare_paged_counts()?;
         runtime.list_chunks_of_recovered_rows();
-        runtime.revalidate_sealed_projections();
+        runtime.revalidate_sealed_projections(super::impl_timeseries::ProjectionRefresh::Reopen);
 
         // Anonymous access is the most consequential posture an operator can
         // choose. Record it before reserving the user-ID floor so the boot-time

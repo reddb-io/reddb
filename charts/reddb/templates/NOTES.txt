@@ -106,7 +106,7 @@ WARNING: config.vault is ON but no certificate source is configured.
   {{- end }}
 {{- end }}
 
-{{- if or (and (ne .Values.mode "cluster") (not .Values.primary.persistence.enabled)) (and (eq .Values.mode "cluster") (not .Values.cluster.persistence.enabled)) }}
+{{- if and (ne .Values.mode "cluster") (not .Values.primary.persistence.enabled) }}
 
 WARNING: Persistence is DISABLED on the active writer — data lives in an emptyDir and is lost on pod restart.
 {{- end }}

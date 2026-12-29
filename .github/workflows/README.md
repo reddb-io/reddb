@@ -29,8 +29,12 @@ and starts when the PR is no draft. To run it on a branch before:
 gh workflow run quick-checks.yml --ref <branch> -f tests=true
 ```
 
-The version PR does not repeat `Tests`, its changes have passed them. The driver
-tests run before a release is published, not in the PR.
+The automated `changeset-release/main` PR does not repeat `Tests`. A manual
+version PR on a maintenance branch follows the usual file rules. Changes to
+`Cargo.toml` or `Cargo.lock` there trigger the Rust suite. For a maintenance
+patch, include the generated version files with the backport before starting
+the suite so the reviewed candidate is tested together. The driver tests run
+before publication.
 
 ## Automatic releases
 
@@ -170,6 +174,17 @@ browser artifact come from the calling release. After the runner group admits
 `build_only=true` run on main. Set it to `live` to prioritize the site build
 for Changesets bot dispatches on version tags. Unset it to restore hosted
 execution. Tag pushes, other branches and manual publications stay hosted.
+For a native build comparison, first confirm the release runner group admits
+`reddb-io/reddb/.github/workflows/release.yml@refs/heads/main`. Record the
+current `RELEASE_WORKERS` value and run the hosted baseline below on main.
+Set `RELEASE_WORKERS=native-qualify` and repeat on the same main commit with
+no version override. Restore the prior value when finished. Only the GNU
+Linux x64 native build moves to the organization runner. This trial cannot
+produce a `RedDB-Build` receipt. On the hosted Windows runner the trial builds
+the server and embedded library in one Cargo invocation. The minimal client
+stays separate. Compare queue time, build steps, cache status, memory and disk
+usage, and confirm the ABI, CLI and SDK checks pass.
+
 The remaining release jobs, including publication, use GitHub runners:
 `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025` and `macos-15`.
 The ARM64 release leg remains native. Platform switches below retain their
@@ -184,6 +199,16 @@ Validate the actual stable release build path without publication:
 gh workflow run release.yml --repo reddb-io/reddb --ref <branch> \
   -f channel=stable -f build_only=true -f publish_cargo=false
 ```
+
+### Measure a published release
+
+Fetch the published tag, then run `python3 scripts/release_time.py RUN_ID`
+with Python 3.11 or later and the GitHub CLI. Use the completed Release run
+for the tag. The clock starts when the first source build job starts and ends
+when the release workflow completes. A `RedDB-Build` receipt brings the
+earlier build and the entire wait for publication into the same measurement.
+The command exits unsuccessfully above 20 minutes or if it cannot verify the
+run. A cancelled or failed publication cannot pass the budget.
 
 ### Reuse qualified native binaries on a stable tag
 

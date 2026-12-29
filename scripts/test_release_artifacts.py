@@ -12,6 +12,46 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import release_artifacts as release
+import release_time
+
+
+class ReleaseTime(unittest.TestCase):
+    def test_first_build_includes_failed_attempts_and_excludes_planning(self):
+        jobs = [
+            dict(name="Select platforms", conclusion="success", started_at="2026-12-29T09:00:00Z"),
+            dict(name="Build linux-x86_64", conclusion="skipped", started_at=None),
+            dict(name="Build windows-x86_64", conclusion="failure", started_at="2026-12-29T09:02:00Z"),
+            dict(name="Build windows-x86_64", conclusion="success", started_at="2026-12-29T09:08:00Z"),
+        ]
+        self.assertEqual(release_time.elapsed(jobs, "2026-12-29T09:22:00Z"), 1200)
+        self.assertEqual(release_time.elapsed(jobs, "2026-12-29T09:22:01Z"), 1201)
+        with self.assertRaises(ValueError):
+            release_time.elapsed(jobs[:2], "2026-12-29T09:22:00Z")
+
+    def test_promoted_build_keeps_the_handoff_on_the_clock(self):
+        source = [dict(name="Build Node addon windows-x86_64", conclusion="success",
+                       started_at="2026-12-25T13:28:58Z"),
+                  dict(name="Record native release artifacts for v1.62.29", conclusion="success",
+                       started_at="2026-12-25T14:25:30Z")]
+        publication = [dict(name="Build linux-x86_64", conclusion="success",
+                            started_at="2026-12-25T15:10:07Z"),
+                       dict(name="GitHub Release", conclusion="success", started_at="2026-12-25T15:25:00Z")]
+        repo = {"full_name": "org/repo"}
+        run = dict(path=".github/workflows/release.yml", status="completed", conclusion="success",
+                   event="push", head_branch="v1.62.29", updated_at="2026-12-25T15:34:00Z", head_sha="a" * 40)
+        build = dict(run, event="workflow_dispatch", run_attempt=1, repository=repo, head_repository=repo)
+        with (patch.dict(os.environ, GITHUB_REPOSITORY="org/repo"),
+              patch.object(release_time, "api", side_effect=[run, build]),
+              patch.object(release_time, "jobs_for", side_effect=[publication, source]),
+              patch.object(release_time, "selection", return_value=("123", "c" * 64)),
+              patch("subprocess.check_output", return_value=run["head_sha"])):
+            self.assertEqual(release_time.measure(456), 7502)
+
+    def test_unsuccessful_release_never_counts_as_on_time(self):
+        run = dict(path=".github/workflows/release.yml", status="completed",
+                   event="push", head_branch="v1.2.3", conclusion="cancelled")
+        with patch.object(release_time, "api", return_value=run), self.assertRaises(ValueError):
+            release_time.measure(456)
 
 
 class Promotion(unittest.TestCase):

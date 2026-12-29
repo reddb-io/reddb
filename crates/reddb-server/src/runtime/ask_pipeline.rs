@@ -1089,7 +1089,7 @@ pub fn filter_values(
     tokens: &TokenSet,
     row_cap: usize,
 ) -> Vec<FilteredRow> {
-    if tokens.literals.is_empty() || candidates.collections.is_empty() {
+    if row_cap == 0 || tokens.literals.is_empty() || candidates.collections.is_empty() {
         return Vec::new();
     }
     let visible = scope.visible_collections();
@@ -1101,7 +1101,7 @@ pub fn filter_values(
     let snapshot = scope.snapshot_context(runtime);
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
-    'collection: for collection in &candidates.collections {
+    for collection in &candidates.collections {
         // Defence-in-depth: redo the visibility check here so a Stage
         // 2 regression can't smuggle an out-of-scope collection
         // through.
@@ -1129,27 +1129,54 @@ pub fn filter_values(
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
 
-        for entity in manager.scan(Some(&snapshot), |_| true) {
-            if !ask_scanned_entity_allowed(runtime, scope, collection, &entity, &mut rls_cache) {
-                continue;
-            }
-            if let Some(hit) = literal_match_in_entity(&entity, &tokens.literals, hint_columns) {
-                if denied
-                    .as_ref()
-                    .is_some_and(|denied| denied.check_entity(&entity, schema).is_err())
-                {
-                    continue;
+        let exhausted = manager.scan_batches(
+            Some(&snapshot),
+            || true,
+            |batch| {
+                for raw in batch {
+                    let EntityData::Row(row) = &raw.data else {
+                        continue;
+                    };
+                    let mut restored;
+                    let entity = if row.named.is_none() && row.schema.is_none() {
+                        restored = raw.clone();
+                        manager.restore_owned_row_schemas(std::iter::once(&mut restored));
+                        &restored
+                    } else {
+                        raw
+                    };
+                    if !ask_scanned_entity_allowed(
+                        runtime,
+                        scope,
+                        collection,
+                        entity,
+                        &mut rls_cache,
+                    ) || denied
+                        .as_ref()
+                        .is_some_and(|denied| denied.check_entity(entity, schema).is_err())
+                    {
+                        continue;
+                    }
+                    let Some((matched_literal, matched_column)) =
+                        literal_match_in_entity(entity, &tokens.literals, hint_columns)
+                    else {
+                        continue;
+                    };
+                    out.push(FilteredRow {
+                        collection: collection.clone(),
+                        entity: entity.clone(),
+                        matched_literal,
+                        matched_column,
+                    });
+                    if out.len() == row_cap {
+                        return false;
+                    }
                 }
-                out.push(FilteredRow {
-                    collection: collection.clone(),
-                    entity,
-                    matched_literal: hit.0,
-                    matched_column: hit.1,
-                });
-                if out.len() >= row_cap {
-                    break 'collection;
-                }
-            }
+                true
+            },
+        );
+        if !exhausted {
+            break;
         }
     }
     out
@@ -1699,6 +1726,51 @@ mod tests {
             depth2.iter().any(|hit| hit.depth == 2),
             "DEPTH 2 should include the second-hop graph hit: {depth2:?}"
         );
+    }
+
+    #[test]
+    fn filter_values_limits_matches_across_batches_and_collections() {
+        let rt = fresh_runtime();
+        for name in ["first_docs", "other_docs"] {
+            rt.execute_query(&format!("CREATE TABLE {name} (id INT, body TEXT)"))
+                .expect("create docs");
+            let rows = (0..600)
+                .map(|id| {
+                    let text = if id == 301 || id == 599 {
+                        "FDD-12313"
+                    } else {
+                        "unrelated"
+                    };
+                    format!("({id}, '{text}')")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!("INSERT INTO {name} (id, body) VALUES {rows}"))
+                .expect("insert docs");
+        }
+        let candidates = CandidateCollections {
+            collections: vec!["first_docs".into(), "other_docs".into()],
+            columns_by_collection: HashMap::new(),
+        };
+        let scope = make_scope(&rt, candidates.collections.iter().cloned().collect());
+        let tokens = TokenSet {
+            keywords: vec![],
+            literals: vec!["FDD-12313".into()],
+        };
+        let read = |cap| filter_values(&rt, &scope, &candidates, &tokens, cap);
+        assert!(read(0).is_empty());
+        assert_eq!(read(1).len(), 1);
+        let rows = read(3);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.collection.as_str())
+                .collect::<Vec<_>>(),
+            ["first_docs", "first_docs", "other_docs"]
+        );
+        assert!(rows
+            .iter()
+            .all(|r| r.matched_column.as_deref() == Some("body")));
+        assert_eq!(read(DEFAULT_ROW_CAP).len(), 4);
     }
 
     #[test]

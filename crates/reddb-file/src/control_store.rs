@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, RwLock};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::embedded::{RdbFileError, RdbFileResult};
@@ -14,6 +17,11 @@ pub const LAST_VOTE_TEMP_EXTENSION: &str = "lastvote.tmp";
 pub const TERM_TEMP_EXTENSION: &str = "term.tmp";
 pub const WATERMARK_TEMP_EXTENSION: &str = "watermark.tmp";
 pub const CONTROL_PLANE_LOG_TEMP_EXTENSION: &str = "cplog.tmp";
+pub const CLUSTER_IDENTITY_VERSION: u32 = 1;
+pub const CLUSTER_IDENTITY_FILE_NAME: &str = "cluster-identity.json";
+pub const CLUSTER_IDENTITY_TEMP_EXTENSION: &str = "cluster-identity.tmp";
+
+const _: () = assert!(CLUSTER_IDENTITY_VERSION >= 1);
 
 /// Closed tag discriminant for entries stored in [`FileControlPlaneLog`]
 /// (ADR 0052: only control-plane metadata, never user data).
@@ -877,6 +885,377 @@ fn persist_range_fences(
     Ok(())
 }
 
+/// Role of a cluster member recorded in its durable per-node identity file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterMemberKind {
+    Data,
+    Witness,
+}
+
+impl fmt::Display for ClusterMemberKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Data => f.write_str("data"),
+            Self::Witness => f.write_str("witness"),
+        }
+    }
+}
+
+/// Durable per-node cluster identity persisted on first boot.
+///
+/// Pinning `entity_id_node_tag` on disk ensures a node keeps its non-zero
+/// `EntityId` prefix across restarts, joins, and peer removals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterNodeIdentityRecord {
+    pub version: u32,
+    pub cluster_id: String,
+    pub node_id: String,
+    pub entity_id_node_tag: u16,
+    pub member_kind: ClusterMemberKind,
+    #[serde(default)]
+    pub failure_domains: BTreeMap<String, String>,
+}
+
+/// Structural validation failure for a [`ClusterNodeIdentityRecord`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterIdentityValidationError {
+    UnsupportedVersion { found: u32, expected: u32 },
+    InvalidClusterId { value: String },
+    InvalidNodeId { value: String },
+    ZeroEntityIdNodeTag,
+    InvalidFailureDomainKey { key: String },
+    InvalidFailureDomainValue { key: String, value: String },
+}
+
+impl fmt::Display for ClusterIdentityValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedVersion { found, expected } => write!(
+                f,
+                "unsupported cluster identity version {found} (expected {expected})"
+            ),
+            Self::InvalidClusterId { value } => write!(
+                f,
+                "invalid cluster_id {value:?}: \
+                 must be non-empty without whitespace or control characters"
+            ),
+            Self::InvalidNodeId { value } => write!(
+                f,
+                "invalid node_id {value:?}: \
+                 must be non-empty without whitespace or control characters"
+            ),
+            Self::ZeroEntityIdNodeTag => {
+                write!(f, "entity_id_node_tag must be >= 1, never 0")
+            }
+            Self::InvalidFailureDomainKey { key } => write!(
+                f,
+                "invalid failure domain key {key:?}: \
+                 must be non-empty without whitespace or control characters"
+            ),
+            Self::InvalidFailureDomainValue { key, value } => write!(
+                f,
+                "invalid failure domain value {value:?} for key {key:?}: \
+                 must be non-empty without whitespace or control characters"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ClusterIdentityValidationError {}
+
+/// Typed identity mismatch detected when restarting against an existing data directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterIdentityMismatch {
+    ClusterId {
+        persisted: String,
+        expected: String,
+    },
+    NodeId {
+        persisted: String,
+        expected: String,
+    },
+    MemberKind {
+        persisted: ClusterMemberKind,
+        expected: ClusterMemberKind,
+    },
+}
+
+impl fmt::Display for ClusterIdentityMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ClusterId {
+                persisted,
+                expected,
+            } => write!(
+                f,
+                "cluster_id mismatch: persisted {persisted:?}, expected {expected:?}"
+            ),
+            Self::NodeId {
+                persisted,
+                expected,
+            } => write!(
+                f,
+                "node_id mismatch: persisted {persisted:?}, expected {expected:?}"
+            ),
+            Self::MemberKind {
+                persisted,
+                expected,
+            } => write!(
+                f,
+                "member_kind mismatch: persisted {persisted}, expected {expected}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ClusterIdentityMismatch {}
+
+/// Failure returned by [`bind_or_verify_cluster_identity`].
+#[derive(Debug)]
+pub enum ClusterIdentityBindError {
+    Validation(ClusterIdentityValidationError),
+    Mismatch(ClusterIdentityMismatch),
+    Io(io::Error),
+}
+
+impl fmt::Display for ClusterIdentityBindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Validation(err) => write!(f, "invalid cluster identity: {err}"),
+            Self::Mismatch(err) => write!(f, "cluster identity mismatch: {err}"),
+            Self::Io(err) => write!(f, "cluster identity I/O error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ClusterIdentityBindError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Validation(err) => Some(err),
+            Self::Mismatch(err) => Some(err),
+            Self::Io(err) => Some(err),
+        }
+    }
+}
+
+impl From<ClusterIdentityValidationError> for ClusterIdentityBindError {
+    fn from(err: ClusterIdentityValidationError) -> Self {
+        Self::Validation(err)
+    }
+}
+
+impl From<ClusterIdentityMismatch> for ClusterIdentityBindError {
+    fn from(err: ClusterIdentityMismatch) -> Self {
+        Self::Mismatch(err)
+    }
+}
+
+impl From<io::Error> for ClusterIdentityBindError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl ClusterNodeIdentityRecord {
+    pub fn new(
+        cluster_id: impl Into<String>,
+        node_id: impl Into<String>,
+        entity_id_node_tag: u16,
+        member_kind: ClusterMemberKind,
+        failure_domains: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            version: CLUSTER_IDENTITY_VERSION,
+            cluster_id: cluster_id.into(),
+            node_id: node_id.into(),
+            entity_id_node_tag,
+            member_kind,
+            failure_domains,
+        }
+    }
+
+    /// Validate all structural invariants of this cluster node identity record.
+    pub fn validate(&self) -> Result<(), ClusterIdentityValidationError> {
+        if self.version != CLUSTER_IDENTITY_VERSION {
+            return Err(ClusterIdentityValidationError::UnsupportedVersion {
+                found: self.version,
+                expected: CLUSTER_IDENTITY_VERSION,
+            });
+        }
+        if !is_valid_cluster_identity_token(&self.cluster_id) {
+            return Err(ClusterIdentityValidationError::InvalidClusterId {
+                value: self.cluster_id.clone(),
+            });
+        }
+        if !is_valid_cluster_identity_token(&self.node_id) {
+            return Err(ClusterIdentityValidationError::InvalidNodeId {
+                value: self.node_id.clone(),
+            });
+        }
+        if self.entity_id_node_tag == 0 {
+            return Err(ClusterIdentityValidationError::ZeroEntityIdNodeTag);
+        }
+        for (key, value) in &self.failure_domains {
+            if !is_valid_cluster_identity_token(key) {
+                return Err(ClusterIdentityValidationError::InvalidFailureDomainKey {
+                    key: key.clone(),
+                });
+            }
+            if !is_valid_cluster_identity_token(value) {
+                return Err(ClusterIdentityValidationError::InvalidFailureDomainValue {
+                    key: key.clone(),
+                    value: value.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that this persisted identity matches the startup configuration.
+    pub fn verify_matches(
+        &self,
+        expected_cluster_id: &str,
+        expected_node_id: &str,
+        expected_kind: ClusterMemberKind,
+    ) -> Result<(), ClusterIdentityMismatch> {
+        if self.cluster_id != expected_cluster_id {
+            return Err(ClusterIdentityMismatch::ClusterId {
+                persisted: self.cluster_id.clone(),
+                expected: expected_cluster_id.to_owned(),
+            });
+        }
+        if self.node_id != expected_node_id {
+            return Err(ClusterIdentityMismatch::NodeId {
+                persisted: self.node_id.clone(),
+                expected: expected_node_id.to_owned(),
+            });
+        }
+        if self.member_kind != expected_kind {
+            return Err(ClusterIdentityMismatch::MemberKind {
+                persisted: self.member_kind,
+                expected: expected_kind,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_cluster_identity_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.trim() == raw
+        && !raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+fn assert_cluster_identity_invariants(record: &ClusterNodeIdentityRecord) {
+    assert_eq!(record.version, CLUSTER_IDENTITY_VERSION);
+    assert!(record.entity_id_node_tag >= 1);
+    assert!(!record.cluster_id.is_empty());
+    assert!(!record.node_id.is_empty());
+}
+
+fn rdb_file_error_to_io(err: RdbFileError) -> io::Error {
+    match err {
+        RdbFileError::Io(io_err) => io_err,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+/// Canonical path to the per-node cluster identity file inside `root`.
+pub fn cluster_identity_path(root: &Path) -> PathBuf {
+    root.join(CLUSTER_IDENTITY_FILE_NAME)
+}
+
+/// Load and validate the durable cluster identity record under `root`.
+///
+/// Returns `Ok(None)` only on a clean boot (absent directory or absent identity file).
+/// Truncated, corrupt, or schema-invalid files fail closed with `io::ErrorKind::InvalidData`.
+pub fn load_cluster_identity(root: &Path) -> io::Result<Option<ClusterNodeIdentityRecord>> {
+    let path = cluster_identity_path(root);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let record: ClusterNodeIdentityRecord =
+                serde_json::from_slice(&bytes).map_err(|err| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("parse {}: {err}", path.display()),
+                    )
+                })?;
+            record.validate().map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid {}: {err}", path.display()),
+                )
+            })?;
+            assert_cluster_identity_invariants(&record);
+            Ok(Some(record))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Windows also reports NotFound for a path through a regular file.
+            // Only an absent root directory or a missing identity file is a clean boot.
+            match fs::metadata(root) {
+                Ok(meta) if meta.is_dir() => Ok(None),
+                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "cluster identity root is not a directory: {}",
+                        root.display()
+                    ),
+                )),
+                Err(meta_err) => Err(meta_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Validate and atomically persist `record` to `cluster-identity.json` under `root`.
+pub fn persist_cluster_identity(root: &Path, record: &ClusterNodeIdentityRecord) -> io::Result<()> {
+    record
+        .validate()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    assert_cluster_identity_invariants(record);
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let path = cluster_identity_path(root);
+    write_bytes_atomically(&path, CLUSTER_IDENTITY_TEMP_EXTENSION, &bytes)
+        .map_err(rdb_file_error_to_io)
+}
+
+/// Bind this data directory to `candidate` on first boot, or verify that an
+/// existing durable identity matches `(cluster_id, node_id, member_kind)`.
+///
+/// On subsequent boots, the existing record is returned verbatim with its
+/// pinned `entity_id_node_tag` so node tags never shift across restarts.
+pub fn bind_or_verify_cluster_identity(
+    root: &Path,
+    candidate: &ClusterNodeIdentityRecord,
+) -> Result<ClusterNodeIdentityRecord, ClusterIdentityBindError> {
+    candidate.validate()?;
+    if let Some(existing) = load_cluster_identity(root)? {
+        existing.verify_matches(
+            &candidate.cluster_id,
+            &candidate.node_id,
+            candidate.member_kind,
+        )?;
+        assert_cluster_identity_invariants(&existing);
+        return Ok(existing);
+    }
+    persist_cluster_identity(root, candidate)?;
+    let persisted = load_cluster_identity(root)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "persisted cluster identity missing immediately after atomic write",
+        )
+    })?;
+    assert_eq!(
+        persisted, *candidate,
+        "invariant: persisted cluster identity must round-trip identically"
+    );
+    Ok(persisted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1212,5 +1591,244 @@ mod tests {
         assert_eq!(log.disk_write_count(), 1);
 
         let _ = fs::remove_file(path);
+    }
+
+    fn sample_cluster_identity(
+        cluster_id: &str,
+        node_id: &str,
+        entity_id_node_tag: u16,
+        member_kind: ClusterMemberKind,
+    ) -> ClusterNodeIdentityRecord {
+        let mut failure_domains = BTreeMap::new();
+        failure_domains.insert("region".to_string(), "us-east-1".to_string());
+        failure_domains.insert("zone".to_string(), "us-east-1a".to_string());
+        failure_domains.insert("host".to_string(), "host-1".to_string());
+        ClusterNodeIdentityRecord::new(
+            cluster_id,
+            node_id,
+            entity_id_node_tag,
+            member_kind,
+            failure_domains,
+        )
+    }
+
+    #[test]
+    fn cluster_identity_round_trip_and_bind_preserves_pinned_entity_id_node_tag() {
+        let dir = tempfile::tempdir().expect("invariant: create temp dir");
+        assert_eq!(
+            load_cluster_identity(dir.path()).expect("invariant: clean boot load"),
+            None
+        );
+
+        let initial = sample_cluster_identity("cluster-prod", "node-1", 7, ClusterMemberKind::Data);
+        let bound = bind_or_verify_cluster_identity(dir.path(), &initial)
+            .expect("invariant: initial bind succeeds");
+        assert_eq!(bound, initial);
+
+        let raw_json = fs::read_to_string(cluster_identity_path(dir.path()))
+            .expect("invariant: read persisted identity json");
+        assert!(raw_json.contains("\"member_kind\": \"data\""));
+
+        let reloaded = load_cluster_identity(dir.path())
+            .expect("invariant: reload persisted identity")
+            .expect("invariant: identity exists after bind");
+        assert_eq!(reloaded, initial);
+
+        // Restarting with a different candidate tag must keep the pinned tag (7).
+        let restart_candidate =
+            sample_cluster_identity("cluster-prod", "node-1", 42, ClusterMemberKind::Data);
+        let rebound = bind_or_verify_cluster_identity(dir.path(), &restart_candidate)
+            .expect("invariant: idempotent bind succeeds");
+        assert_eq!(rebound.entity_id_node_tag, 7);
+        assert_eq!(rebound, initial);
+
+        // Witness role serializes cleanly in snake_case too.
+        let witness_dir = tempfile::tempdir().expect("invariant: create witness temp dir");
+        let witness =
+            sample_cluster_identity("cluster-prod", "witness-1", 3, ClusterMemberKind::Witness);
+        let witness_bound = bind_or_verify_cluster_identity(witness_dir.path(), &witness)
+            .expect("invariant: witness bind succeeds");
+        assert_eq!(witness_bound, witness);
+        let witness_json = fs::read_to_string(cluster_identity_path(witness_dir.path()))
+            .expect("invariant: read witness identity json");
+        assert!(witness_json.contains("\"member_kind\": \"witness\""));
+    }
+
+    #[test]
+    fn cluster_identity_validation_rejects_invalid_records() {
+        let dir = tempfile::tempdir().expect("invariant: create temp dir");
+
+        let zero_tag = sample_cluster_identity("cluster-a", "node-1", 0, ClusterMemberKind::Data);
+        assert_eq!(
+            zero_tag.validate(),
+            Err(ClusterIdentityValidationError::ZeroEntityIdNodeTag)
+        );
+        assert!(persist_cluster_identity(dir.path(), &zero_tag).is_err());
+        assert!(matches!(
+            bind_or_verify_cluster_identity(dir.path(), &zero_tag),
+            Err(ClusterIdentityBindError::Validation(
+                ClusterIdentityValidationError::ZeroEntityIdNodeTag
+            ))
+        ));
+
+        let empty_cluster = sample_cluster_identity("", "node-1", 1, ClusterMemberKind::Data);
+        assert!(matches!(
+            empty_cluster.validate(),
+            Err(ClusterIdentityValidationError::InvalidClusterId { .. })
+        ));
+
+        let padded_cluster =
+            sample_cluster_identity(" cluster-a ", "node-1", 1, ClusterMemberKind::Data);
+        assert!(matches!(
+            padded_cluster.validate(),
+            Err(ClusterIdentityValidationError::InvalidClusterId { .. })
+        ));
+
+        let control_node =
+            sample_cluster_identity("cluster-a", "node\n1", 1, ClusterMemberKind::Data);
+        assert!(matches!(
+            control_node.validate(),
+            Err(ClusterIdentityValidationError::InvalidNodeId { .. })
+        ));
+
+        let mut wrong_version =
+            sample_cluster_identity("cluster-a", "node-1", 1, ClusterMemberKind::Data);
+        wrong_version.version = CLUSTER_IDENTITY_VERSION + 1;
+        assert_eq!(
+            wrong_version.validate(),
+            Err(ClusterIdentityValidationError::UnsupportedVersion {
+                found: CLUSTER_IDENTITY_VERSION + 1,
+                expected: CLUSTER_IDENTITY_VERSION,
+            })
+        );
+
+        let mut bad_domain_key =
+            sample_cluster_identity("cluster-a", "node-1", 1, ClusterMemberKind::Data);
+        bad_domain_key
+            .failure_domains
+            .insert(" zone ".to_string(), "z1".to_string());
+        assert!(matches!(
+            bad_domain_key.validate(),
+            Err(ClusterIdentityValidationError::InvalidFailureDomainKey { .. })
+        ));
+
+        let mut bad_domain_value =
+            sample_cluster_identity("cluster-a", "node-1", 1, ClusterMemberKind::Data);
+        bad_domain_value
+            .failure_domains
+            .insert("rack".to_string(), String::new());
+        assert!(matches!(
+            bad_domain_value.validate(),
+            Err(ClusterIdentityValidationError::InvalidFailureDomainValue { .. })
+        ));
+    }
+
+    #[test]
+    fn cluster_identity_bind_rejects_mismatched_cluster_node_or_kind() {
+        let dir = tempfile::tempdir().expect("invariant: create temp dir");
+        let initial = sample_cluster_identity("cluster-a", "node-1", 3, ClusterMemberKind::Data);
+        bind_or_verify_cluster_identity(dir.path(), &initial)
+            .expect("invariant: initial bind succeeds");
+
+        let wrong_cluster =
+            sample_cluster_identity("cluster-b", "node-1", 3, ClusterMemberKind::Data);
+        assert!(matches!(
+            bind_or_verify_cluster_identity(dir.path(), &wrong_cluster),
+            Err(ClusterIdentityBindError::Mismatch(
+                ClusterIdentityMismatch::ClusterId {
+                    ref persisted,
+                    ref expected,
+                }
+            )) if persisted == "cluster-a" && expected == "cluster-b"
+        ));
+
+        let wrong_node = sample_cluster_identity("cluster-a", "node-2", 3, ClusterMemberKind::Data);
+        assert!(matches!(
+            bind_or_verify_cluster_identity(dir.path(), &wrong_node),
+            Err(ClusterIdentityBindError::Mismatch(
+                ClusterIdentityMismatch::NodeId {
+                    ref persisted,
+                    ref expected,
+                }
+            )) if persisted == "node-1" && expected == "node-2"
+        ));
+
+        let wrong_kind =
+            sample_cluster_identity("cluster-a", "node-1", 3, ClusterMemberKind::Witness);
+        assert!(matches!(
+            bind_or_verify_cluster_identity(dir.path(), &wrong_kind),
+            Err(ClusterIdentityBindError::Mismatch(
+                ClusterIdentityMismatch::MemberKind {
+                    persisted: ClusterMemberKind::Data,
+                    expected: ClusterMemberKind::Witness,
+                }
+            ))
+        ));
+
+        // Failed mismatch checks must leave the persisted record intact.
+        assert_eq!(
+            load_cluster_identity(dir.path()).expect("invariant: reload after mismatch"),
+            Some(initial)
+        );
+    }
+
+    #[test]
+    fn cluster_identity_torn_temp_and_crash_recovery_preserves_stable_identity() {
+        let dir = tempfile::tempdir().expect("invariant: create temp dir");
+        let initial = sample_cluster_identity("cluster-prod", "node-1", 5, ClusterMemberKind::Data);
+        persist_cluster_identity(dir.path(), &initial)
+            .expect("invariant: persist initial identity");
+
+        // Simulate a crash mid-update leaving behind a truncated temporary file
+        // alongside the committed cluster-identity.json.
+        let orphan_tmp = dir.path().join(format!(
+            "cluster-identity.99999.0.{CLUSTER_IDENTITY_TEMP_EXTENSION}"
+        ));
+        fs::write(&orphan_tmp, b"{\"version\":1,\"cluster_id\":\"tru")
+            .expect("invariant: write orphan truncated temp file");
+
+        let loaded = load_cluster_identity(dir.path())
+            .expect("invariant: orphan temp file does not disrupt load")
+            .expect("invariant: intact identity remains loadable");
+        assert_eq!(loaded, initial);
+
+        let rebound = bind_or_verify_cluster_identity(
+            dir.path(),
+            &sample_cluster_identity("cluster-prod", "node-1", 88, ClusterMemberKind::Data),
+        )
+        .expect("invariant: restart recovers stable identity despite orphan temp");
+        assert_eq!(rebound.entity_id_node_tag, 5);
+
+        // Simulate a torn/truncated committed cluster-identity.json: must fail closed
+        // with InvalidData and NEVER silently overwrite the damaged file.
+        let identity_path = cluster_identity_path(dir.path());
+        let torn_bytes = b"{\"version\":1,\"cluster_id\":\"cluster-prod\",\"node_id\":\"no";
+        fs::write(&identity_path, torn_bytes).expect("invariant: write torn identity file");
+
+        let load_err = load_cluster_identity(dir.path())
+            .expect_err("invariant: truncated identity file must fail closed");
+        assert_eq!(load_err.kind(), io::ErrorKind::InvalidData);
+
+        let bind_err = bind_or_verify_cluster_identity(dir.path(), &initial)
+            .expect_err("invariant: bind must fail closed on torn identity file");
+        assert!(matches!(
+            bind_err,
+            ClusterIdentityBindError::Io(ref err) if err.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(
+            fs::read(&identity_path).expect("invariant: read torn identity bytes back"),
+            torn_bytes
+        );
+
+        // A syntactically valid JSON file violating invariants (tag == 0) must also fail closed.
+        let zero_tag_json = concat!(
+            r#"{"version":1,"cluster_id":"cluster-prod","node_id":"node-1","#,
+            r#""entity_id_node_tag":0,"member_kind":"data","failure_domains":{}}"#,
+        )
+        .as_bytes();
+        fs::write(&identity_path, zero_tag_json).expect("invariant: write zero-tag json");
+        let invalid_load_err = load_cluster_identity(dir.path())
+            .expect_err("invariant: zero entity_id_node_tag on disk must fail closed");
+        assert_eq!(invalid_load_err.kind(), io::ErrorKind::InvalidData);
     }
 }
