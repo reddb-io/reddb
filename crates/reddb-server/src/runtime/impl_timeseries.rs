@@ -4678,6 +4678,69 @@ mod hydration_tests {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn first_filtered_window_after_revalidation_skips_old_blocks_without_a_second_scan() {
+        use hypertable_block_cache::telemetry_snapshot;
+        use reddb_engine::storage::scan_metrics::capture;
+
+        if crate::ran_with_test_env(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let opts = RedDBOptions::persistent(dir.path().join("first-window.rdb"))
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+        {
+            let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+            rt.execute_query("CREATE HYPERTABLE samples TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+                .unwrap();
+            for start in (0..2048).step_by(256) {
+                let values = (start..start + 256)
+                    .map(|i| format!("({}, {}, {i})", i / 2, i % 2))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO samples (ts, park, value) VALUES {values}"
+                ))
+                .unwrap();
+            }
+            rt.seal_hypertable_chunks("samples").unwrap();
+            rt.checkpoint().unwrap();
+            let db = rt.db();
+            let mut seal = db.hypertables().projection_seal("samples").unwrap();
+            seal.digest[0] ^= 1;
+            db.hypertables().remember_projection_seal("samples", seal);
+            db.persist_metadata().unwrap();
+        }
+
+        let (rt, boot) = capture(|| RedDBRuntime::with_options(opts).unwrap());
+        assert_eq!(boot.projection_rows_checked, 2048);
+        let before = telemetry_snapshot();
+        let result = rt
+            .execute_query(
+                "SELECT * FROM samples WHERE ts >= 1004 AND park = 1 AND ts < 1024 ORDER BY ts DESC LIMIT 64",
+            )
+            .unwrap()
+            .result;
+        let after = telemetry_snapshot();
+        let ids = result
+            .records
+            .iter()
+            .map(|row| field_as_u64(row.get("value").unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            (1004u64..1024)
+                .rev()
+                .map(|ts| ts * 2 + 1)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(after.projection_rebuilds, before.projection_rebuilds);
+        assert!(after.projection_hits > before.projection_hits);
+        assert!(after.topk_blocks_skipped > before.topk_blocks_skipped);
+    }
+
     /// B-601: a checkpoint read the whole table again for each finished block.
     #[test]
     fn a_checkpoint_reads_the_rows_once_for_all_finished_blocks() {
