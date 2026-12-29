@@ -69,11 +69,14 @@ class _EchoServer(socketserver.ThreadingTCPServer):
 class ScenarioDiscoveryTest(unittest.TestCase):
     def test_discovers_step01_scenarios(self):
         scenarios = discover_scenarios()
-        names = [s.name for s in scenarios]
+        step01 = [s for s in scenarios if s.suite == "step01"]
+        names = [s.name for s in step01]
         self.assertEqual(names, ["step01.old", "step01.blank", "step01.partition"])
-        for s in scenarios:
+        for s in step01:
             self.assertEqual(s.suite, "step01")
             self.assertTrue(s.ci)
+        ci_scenarios = [s for s in scenarios if s.ci]
+        self.assertEqual([s.name for s in ci_scenarios], ["step01.old", "step01.blank", "step01.partition"])
 
     def test_qualify_cli_list_plain_and_json(self):
         proc = subprocess.run(
