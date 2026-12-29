@@ -382,7 +382,10 @@ impl PreparedRegistry {
         let (parsed, vectors) = super::impl_core::parse_for_binding(statement)?;
         // Here too: PostgreSQL clients ask for the column types of the shape.
         let parsed = runtime.resolve_keyword_columns(parsed);
-        let mut indices = user_params::collect_indices(&parsed);
+        let mut indices = match &parsed {
+            QueryExpr::Explain(explain) => user_params::collect_indices(&explain.inner),
+            other => user_params::collect_indices(other),
+        };
         indices.extend(vectors.indices());
         if binding == ParamBinding::UserPlaceholders || !indices.is_empty() {
             let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
@@ -734,10 +737,21 @@ impl<'a> QueryRequestExecutor<'a> {
                     self.prepared.current(self.runtime, id)?
                 };
                 let expr = match prepared.binding {
-                    ParamBinding::UserPlaceholders => {
-                        user_params::bind_with_vectors(&prepared.shape, &prepared.vectors, &params)
-                            .map_err(|error| RedDBError::Query(error.to_string()))?
-                    }
+                    ParamBinding::UserPlaceholders => match &prepared.shape {
+                        QueryExpr::Explain(explain) => {
+                            let bound_inner = user_params::bind_with_vectors(
+                                &explain.inner,
+                                &prepared.vectors,
+                                &params,
+                            )
+                            .map_err(|error| RedDBError::Query(error.to_string()))?;
+                            QueryExpr::Explain(reddb_rql::ast::ExplainQuery {
+                                inner: Box::new(bound_inner),
+                            })
+                        }
+                        other => user_params::bind_with_vectors(other, &prepared.vectors, &params)
+                            .map_err(|error| RedDBError::Query(error.to_string()))?,
+                    },
                     // A shape with no slots is already executable. Statement
                     // kinds the planner does not auto-parameterize (DML, DDL,
                     // commands) land here, and the binder rejects those

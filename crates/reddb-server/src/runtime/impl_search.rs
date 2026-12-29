@@ -27,8 +27,9 @@ fn mark_index_seek_under_filter(
     index_name: &str,
     filtered: Option<(f64, f64)>,
 ) -> bool {
-    if node.operator == "table_scan" {
+    if node.operator == "table_scan" || node.operator == "index_seek" {
         node.operator = "index_seek".to_string();
+        node.details.remove("index_hint");
         node.details
             .insert("index".to_string(), index_name.to_string());
         node.details.insert(
@@ -72,6 +73,7 @@ fn mark_index_skip_scan_under_filter(
 ) -> bool {
     if node.operator == "table_scan" || node.operator == "index_seek" {
         node.operator = "index_skip_scan".to_string();
+        node.details.remove("index_hint");
         node.details
             .insert("index".to_string(), index_name.to_string());
         node.details
@@ -111,6 +113,7 @@ fn mark_rejected_skip_scan_as_table_scan(
     if node.operator == "index_seek" {
         node.operator = "table_scan".to_string();
         node.details.remove("index");
+        node.details.remove("index_hint");
         node.details.insert(
             "reason".to_string(),
             "composite B-tree leading prefix exceeds skip-scan cardinality guardrail".to_string(),
@@ -119,6 +122,55 @@ fn mark_rejected_skip_scan_as_table_scan(
     }
     for child in &mut node.children {
         if mark_rejected_skip_scan_as_table_scan(child) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mark_guarded_index_seek_as_table_scan(
+    node: &mut crate::storage::query::planner::CanonicalLogicalNode,
+    reason: &str,
+) -> bool {
+    if node.operator == "index_seek" {
+        node.operator = "table_scan".to_string();
+        node.details.remove("index");
+        node.details.remove("index_hint");
+        node.details
+            .insert("reason".to_string(), reason.to_string());
+        return true;
+    }
+    for child in &mut node.children {
+        if mark_guarded_index_seek_as_table_scan(child, reason) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mark_unmatched_registry_index_seek_as_table_scan(
+    node: &mut crate::storage::query::planner::CanonicalLogicalNode,
+    registry_index_names: &[String],
+) -> bool {
+    if node.operator == "index_seek" {
+        let points_at_registry_index = node
+            .details
+            .get("index_hint")
+            .or_else(|| node.details.get("index"))
+            .is_some_and(|hint| registry_index_names.iter().any(|name| name == hint));
+        if points_at_registry_index {
+            node.operator = "table_scan".to_string();
+            node.details.remove("index");
+            node.details.remove("index_hint");
+            node.details.insert(
+                "reason".to_string(),
+                "predicate does not match an available runtime index".to_string(),
+            );
+            return true;
+        }
+    }
+    for child in &mut node.children {
+        if mark_unmatched_registry_index_seek_as_table_scan(child, registry_index_names) {
             return true;
         }
     }
@@ -214,12 +266,23 @@ fn filter_field_matches_index_column(
         == Some(column)
 }
 
+fn value_supports_hash_lookup(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Text(_)
+            | Value::Uuid(_)
+            | Value::Integer(_)
+            | Value::BigInt(_)
+            | Value::UnsignedInteger(_)
+    )
+}
+
 fn filter_is_hash_equality(filter: &Filter, column: &str, table: &TableQuery) -> bool {
     matches!(
         filter,
         Filter::Compare { field, op: CompareOp::Eq, value }
             if filter_field_matches_index_column(field, column, table)
-                && matches!(value, Value::Text(_) | Value::Integer(_) | Value::UnsignedInteger(_))
+                && value_supports_hash_lookup(value)
     )
 }
 
@@ -231,6 +294,17 @@ fn filter_has_hash_equality(filter: &Filter, column: &str, table: &TableQuery) -
         }
         other => filter_is_hash_equality(other, column, table),
     }
+}
+
+fn filter_has_hash_predicate(filter: &Filter, column: &str, table: &TableQuery) -> bool {
+    filter_has_hash_equality(filter, column, table)
+        || matches!(
+            filter,
+            Filter::In { field, values }
+                if !values.is_empty()
+                    && filter_field_matches_index_column(field, column, table)
+                    && values.iter().all(value_supports_hash_lookup)
+        )
 }
 
 fn sorted_range_family(value: &Value) -> Option<reddb_types::CanonicalKeyFamily> {
@@ -340,6 +414,55 @@ impl RedDBRuntime {
             let expr = parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?;
             (expr, Vec::new())
         };
+        self.explain_query_expr(query, mode, expr, cte_names)
+    }
+
+    pub fn explain_query_with_params(
+        &self,
+        query: &str,
+        params: &[Value],
+    ) -> RedDBResult<RuntimeQueryExplain> {
+        if params.is_empty() {
+            return self.explain_query(query);
+        }
+        let mode = detect_mode(query);
+        if matches!(mode, QueryMode::Unknown) {
+            return Err(RedDBError::Query("unable to detect query mode".to_string()));
+        }
+        let (expr, vectors, cte_names) = if super::impl_core::has_with_prefix(query) {
+            let (parsed, vectors) = reddb_rql::parser::parse_for_binding(query)
+                .map_err(|err| RedDBError::Query(err.to_string()))?;
+            let names = parsed
+                .with_clause
+                .as_ref()
+                .map(|w| w.ctes.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let inlined = crate::storage::query::executors::inline_ctes(parsed)
+                .map_err(|err| RedDBError::Query(err.to_string()))?;
+            (inlined, vectors, names)
+        } else {
+            let (expr, vectors) = reddb_rql::modes::parse_multi_for_binding(query)
+                .map_err(|err| RedDBError::Query(err.to_string()))?;
+            (expr, vectors, Vec::new())
+        };
+        let bound = crate::storage::query::user_params::bind_with_vectors(&expr, &vectors, params)
+            .map_err(|err| RedDBError::Validation {
+                message: err.to_string(),
+                validation: crate::json!({
+                    "code": "INVALID_PARAMS",
+                    "surface": "query.params",
+                }),
+            })?;
+        self.explain_query_expr(query, mode, bound, cte_names)
+    }
+
+    pub(super) fn explain_query_expr(
+        &self,
+        query: &str,
+        mode: QueryMode,
+        expr: QueryExpr,
+        cte_names: Vec<String>,
+    ) -> RedDBResult<RuntimeQueryExplain> {
         // A plan shows the row count of a table and, after ANALYZE, how many
         // rows hold a value. So it needs the privilege of the statement it
         // describes. SQL `EXPLAIN`, HTTP and gRPC all come through here.
@@ -398,28 +521,126 @@ impl RedDBRuntime {
             return;
         }
         let chunk_prune = self.table_filter_has_hypertable_chunk_prune(table);
-        if self.table_filter_has_geo_h3_route(table) {
-            mark_table_scan_as_geo_h3_index_seek(node);
-        } else if let Some(index_name) = self.table_filter_index_name(table) {
-            mark_table_scan_as_index_seek(node, &index_name);
-        } else if let Some(outcome) = self.table_filter_skip_scan_hint(table) {
-            match outcome {
-                Ok((index_name, skipped_columns, seek_column)) => {
-                    mark_table_scan_as_index_skip_scan(
-                        node,
-                        &index_name,
-                        &skipped_columns,
-                        &seek_column,
-                    );
+        let db_snapshot = self.inner.db.snapshot();
+        let caller_filter_masked = reddb_rql::sql_lowering::effective_table_filter(table)
+            .as_ref()
+            .is_some_and(|filter| self.explain_filter_touches_masked(table, filter));
+        if caller_filter_masked {
+            mark_guarded_index_seek_as_table_scan(
+                node,
+                "predicate references a masked column and cannot use raw indexes",
+            );
+            if let Some((total_chunks, kept_chunks)) = chunk_prune {
+                wrap_plan_as_hypertable_chunk_prune(node, &table.table, total_chunks, kept_chunks);
+            }
+            return;
+        }
+        let policy = super::query_exec::table::explain_table_index_policy(
+            &db_snapshot,
+            table,
+            &self.inner.index_store,
+        );
+        match policy {
+            super::query_exec::table::TableIndexExplainPolicy::Aggregate => {
+                if self.table_filter_has_geo_h3_route(table) {
+                    mark_table_scan_as_geo_h3_index_seek(node);
+                } else if let Some(index_name) = self.table_filter_index_name(table, None) {
+                    mark_table_scan_as_index_seek(node, &index_name);
+                } else if let Some(outcome) = self.table_filter_skip_scan_hint(table, None) {
+                    match outcome {
+                        Ok((index_name, skipped_columns, seek_column)) => {
+                            mark_table_scan_as_index_skip_scan(
+                                node,
+                                &index_name,
+                                &skipped_columns,
+                                &seek_column,
+                            );
+                        }
+                        Err(()) => {
+                            mark_rejected_skip_scan_as_table_scan(node);
+                        }
+                    }
                 }
-                Err(()) => {
-                    mark_rejected_skip_scan_as_table_scan(node);
+            }
+            super::query_exec::table::TableIndexExplainPolicy::Blocked { reason } => {
+                if !is_universal_query_source(&table.table)
+                    && self.table_filter_has_geo_h3_route(table)
+                {
+                    mark_table_scan_as_geo_h3_index_seek(node);
+                } else {
+                    mark_guarded_index_seek_as_table_scan(node, reason);
+                }
+            }
+            super::query_exec::table::TableIndexExplainPolicy::Allowed {
+                bound_filter,
+                lookup_filter,
+                has_expression_residual,
+                has_cron_window,
+                has_ordered_end,
+                has_direct_rid_lookup,
+            } => {
+                if self.table_filter_has_geo_h3_route(table) {
+                    mark_table_scan_as_geo_h3_index_seek(node);
+                } else if let Some(index_name) =
+                    self.table_filter_index_name(table, lookup_filter.as_ref())
+                {
+                    mark_table_scan_as_index_seek(node, &index_name);
+                } else if let Some(outcome) =
+                    self.table_filter_skip_scan_hint(table, bound_filter.as_ref())
+                {
+                    match outcome {
+                        Ok((index_name, skipped_columns, seek_column)) => {
+                            mark_table_scan_as_index_skip_scan(
+                                node,
+                                &index_name,
+                                &skipped_columns,
+                                &seek_column,
+                            );
+                        }
+                        Err(()) => {
+                            mark_rejected_skip_scan_as_table_scan(node);
+                        }
+                    }
+                } else if !has_expression_residual
+                    && !has_cron_window
+                    && !has_ordered_end
+                    && !has_direct_rid_lookup
+                {
+                    let registry_index_names: Vec<String> = self
+                        .inner
+                        .index_store
+                        .list_indices(&table.table)
+                        .into_iter()
+                        .map(|index| index.name)
+                        .collect();
+                    mark_unmatched_registry_index_seek_as_table_scan(node, &registry_index_names);
                 }
             }
         }
         if let Some((total_chunks, kept_chunks)) = chunk_prune {
             wrap_plan_as_hypertable_chunk_prune(node, &table.table, total_chunks, kept_chunks);
         }
+    }
+
+    fn explain_filter_touches_masked(&self, table: &TableQuery, filter: &Filter) -> bool {
+        if crate::runtime::masking::filter_references_masked_column(
+            &table.table,
+            table.alias.as_deref(),
+            filter,
+        ) {
+            return true;
+        }
+        let Some(plan) = self.masking_plan_for_caller(&table.table) else {
+            return false;
+        };
+        let mut columns = std::collections::BTreeSet::new();
+        super::authz::policy_columns::collect_filter_columns(
+            filter,
+            &table.table,
+            table.alias.as_deref(),
+            &mut columns,
+        );
+        columns.iter().any(|column| plan.covers(column))
     }
 
     fn table_filter_has_hypertable_chunk_prune(
@@ -448,8 +669,19 @@ impl RedDBRuntime {
         (kept.len() < chunks.len()).then_some((chunks.len(), kept.len()))
     }
 
-    fn table_filter_index_name(&self, table: &TableQuery) -> Option<String> {
-        let filter = reddb_rql::sql_lowering::effective_table_filter(table)?;
+    fn table_filter_index_name(
+        &self,
+        table: &TableQuery,
+        filter_override: Option<&Filter>,
+    ) -> Option<String> {
+        let owned;
+        let filter = match filter_override {
+            Some(filter) => filter,
+            None => {
+                owned = reddb_rql::sql_lowering::effective_table_filter(table)?;
+                &owned
+            }
+        };
         let mut indices = self
             .inner
             .index_store
@@ -460,11 +692,11 @@ impl RedDBRuntime {
                     let [column] = index.columns.as_slice() else {
                         return false;
                     };
-                    filter_has_hash_equality(&filter, column, table)
+                    filter_has_hash_predicate(filter, column, table)
                 }
                 super::index_store::IndexMethodKind::BTree => match index.columns.as_slice() {
-                    [column] => filter_has_sorted_predicate(&filter, column, table),
-                    columns => filter_has_composite_prefix_range(&filter, columns, table),
+                    [column] => filter_has_sorted_predicate(filter, column, table),
+                    columns => filter_has_composite_prefix_range(filter, columns, table),
                 },
                 _ => false,
             })
@@ -482,13 +714,21 @@ impl RedDBRuntime {
     fn table_filter_skip_scan_hint(
         &self,
         table: &TableQuery,
+        filter_override: Option<&Filter>,
     ) -> Option<Result<(String, Vec<String>, String), ()>> {
-        let filter = reddb_rql::sql_lowering::effective_table_filter(table)?;
+        let owned;
+        let filter = match filter_override {
+            Some(filter) => filter,
+            None => {
+                owned = reddb_rql::sql_lowering::effective_table_filter(table)?;
+                &owned
+            }
+        };
         let mut saw_rejected = false;
         if let Some(outcome) = self
             .inner
             .index_store
-            .paged_btree_skip_scan_hint(&table.table, &filter)
+            .paged_btree_skip_scan_hint(&table.table, filter)
         {
             match outcome {
                 Ok(hint) => return Some(Ok(hint)),
@@ -509,7 +749,7 @@ impl RedDBRuntime {
             })
             .filter_map(|index| {
                 let plan = super::query_exec::indexed_scan::plan_composite_skip_scan(
-                    &filter,
+                    filter,
                     &index.columns,
                 )?;
                 if plan.seek_is_eq

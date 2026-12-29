@@ -1566,30 +1566,43 @@ fn filtered_source_columns(
         Some(alias),
         &mut fields,
     );
+    let has_declared_rid = contract
+        .declared_columns
+        .iter()
+        .any(|column| column.name == "rid");
     if fields.iter().any(|name| {
-        !contract
-            .declared_columns
-            .iter()
-            .any(|column| column.name == *name)
+        !(name == "rid"
+            || contract
+                .declared_columns
+                .iter()
+                .any(|column| column.name == *name))
     }) {
         return Vec::new();
+    }
+    // Every projected row already carries `rid` in the public row envelope.
+    // Dropping non-declared `rid` when other columns are present keeps
+    // `schema_col_indices` / `shared_layout` on the columnar fast path.
+    if !has_declared_rid && fields.len() > 1 {
+        fields.remove("rid");
     }
     fields.into_iter().collect()
 }
 
 fn project_added_order_by_columns(
     db: &RedDB,
-    records: Vec<UnifiedRecord>,
+    mut records: Vec<UnifiedRecord>,
     effective_projections: &[Projection],
     table_name: &str,
     table_alias: &str,
     has_added_order_by_columns: bool,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let has_aliases = effective_projections
-        .iter()
-        .any(|p| matches!(p, Projection::Alias(_, _) | Projection::Field(_, Some(_))));
+    let has_aliases = effective_projections.iter().any(projection_has_alias);
     if !has_added_order_by_columns && !has_aliases {
         return Ok(records);
+    }
+    if !records.is_empty() {
+        let contract = db.collection_contract(table_name);
+        crate::runtime::retention_filter::apply(&mut records, contract.as_ref());
     }
     records
         .iter()
@@ -1607,6 +1620,37 @@ fn project_added_order_by_columns(
         .collect()
 }
 
+/// Column names referenced unqualified in `ORDER BY` that a `SELECT <src> AS <alias>`
+/// projection rebinds to a different source column (`src != alias`).
+fn order_by_shadowed_alias_columns<'a>(
+    order_by: &'a [OrderByClause],
+    resolved_order_by: &[OrderByClause],
+) -> Vec<&'a str> {
+    order_by
+        .iter()
+        .zip(resolved_order_by.iter())
+        .filter_map(|(raw, resolved)| {
+            if raw.expr.is_some() || resolved.expr.is_some() {
+                return None;
+            }
+            let (
+                FieldRef::TableColumn {
+                    table: raw_table,
+                    column: raw_column,
+                },
+                FieldRef::TableColumn {
+                    column: resolved_column,
+                    ..
+                },
+            ) = (&raw.field, &resolved.field)
+            else {
+                return None;
+            };
+            (raw_table.is_empty() && raw_column != resolved_column).then_some(raw_column.as_str())
+        })
+        .collect()
+}
+
 fn finish_ordered_index_records(
     db: &RedDB,
     query: &TableQuery,
@@ -1617,23 +1661,27 @@ fn finish_ordered_index_records(
     table_alias: &str,
     has_added_order_by_columns: bool,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    if !query.order_by.is_empty() && !index_order_satisfied {
-        crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
+    if !query.order_by.is_empty() {
         let resolved_order_by = resolve_order_by_projection_aliases(
             &query.order_by,
             effective_projections,
             table_name,
             table_alias,
         );
-        super::super::join_filter::try_sort_or_top_k_records_with_db(
-            Some(db),
-            &mut records,
-            &resolved_order_by,
-            query.offset,
-            query.limit,
-            Some(table_name),
-            Some(table_alias),
-        )?;
+        let order_shadowed_by_alias =
+            !order_by_shadowed_alias_columns(&query.order_by, &resolved_order_by).is_empty();
+        if !index_order_satisfied || order_shadowed_by_alias {
+            crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
+            super::super::join_filter::try_sort_or_top_k_records_with_db(
+                Some(db),
+                &mut records,
+                &resolved_order_by,
+                query.offset,
+                query.limit,
+                Some(table_name),
+                Some(table_alias),
+            )?;
+        }
     }
 
     if let Some(offset) = query.offset {
@@ -1657,6 +1705,17 @@ fn finish_ordered_index_records(
     )
 }
 
+fn projection_has_alias(projection: &Projection) -> bool {
+    matches!(
+        projection,
+        Projection::Alias(_, _) | Projection::Field(_, Some(_))
+    )
+}
+
+fn projection_has_dotted_alias_source(projection: &Projection) -> bool {
+    matches!(projection, Projection::Alias(source, _) if source.contains('.'))
+}
+
 fn projection_requires_runtime_projection(projection: &Projection) -> bool {
     matches!(
         projection,
@@ -1675,6 +1734,180 @@ fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
     projections
         .iter()
         .any(projection_requires_runtime_projection)
+}
+
+/// True when `query` cannot take direct index/filtered-scan shortcuts and must
+/// execute through the canonical `RuntimeTablePlanHost` projection pipeline.
+///
+/// Plain column aliases (`SELECT col AS alias`, `SELECT rid AS rowid`) are
+/// allowed through the index paths because `finish_ordered_index_records` and
+/// the filtered scan both finalize via `project_added_order_by_columns`.
+pub(crate) fn table_query_requires_runtime_projection(
+    db: &RedDB,
+    query: &TableQuery,
+    effective_projections: &[Projection],
+    effective_filter: &Option<Filter>,
+    index_store: Option<&super::index_store::IndexStore>,
+) -> bool {
+    if projections_require_runtime_projection(effective_projections)
+        || effective_projections
+            .iter()
+            .any(projection_has_dotted_alias_source)
+    {
+        return true;
+    }
+    if effective_filter.is_none() || !effective_projections.iter().any(projection_has_alias) {
+        return false;
+    }
+    // `SESSIONIZE` runs after table execution and reads source column names.
+    if query.sessionize.is_some() {
+        return true;
+    }
+    // Direct `WHERE rid = N` in `execute_runtime_canonical_table_query_inner`
+    // returns raw records without running `project_added_order_by_columns`;
+    // deferring to the canonical table plan still takes its O(1) rid lookup
+    // (`RuntimeTablePlanHost::try_filter_lookup`) and then applies aliases.
+    if extract_point_entity_id(effective_filter).is_some() {
+        return true;
+    }
+    // When `LIMIT` is present and an unqualified `ORDER BY col` is shadowed by
+    // `SELECT other AS col`, paged BTREE `supports_order` and hypertable top-K
+    // inspect the raw `ORDER BY` before alias resolution and could cap early in
+    // the wrong column's order.
+    if query.limit.is_some() && !query.order_by.is_empty() {
+        let table_name = query.table.as_str();
+        let table_alias = query.alias.as_deref().unwrap_or(table_name);
+        let resolved_order_by = resolve_order_by_projection_aliases(
+            &query.order_by,
+            effective_projections,
+            table_name,
+            table_alias,
+        );
+        let shadowed = order_by_shadowed_alias_columns(&query.order_by, &resolved_order_by);
+        if !shadowed.is_empty() {
+            let shadows_hypertable = db
+                .hypertables()
+                .get(table_name)
+                .is_some_and(|spec| shadowed.iter().any(|col| *col == spec.time_column.as_str()));
+            let shadows_indexed = index_store.is_some_and(|store| {
+                store.list_indices(table_name).iter().any(|index| {
+                    index
+                        .columns
+                        .iter()
+                        .any(|col| shadowed.iter().any(|name| *name == col.as_str()))
+                })
+            });
+            if shadows_hypertable || shadows_indexed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) enum TableIndexExplainPolicy {
+    /// Aggregates have their own indexed pushdown paths; keep planner hints.
+    Aggregate,
+    /// Ordinary table scan paths may use secondary indexes.
+    Allowed {
+        bound_filter: Option<Filter>,
+        lookup_filter: Option<Filter>,
+        has_expression_residual: bool,
+        has_cron_window: bool,
+        has_ordered_end: bool,
+        has_direct_rid_lookup: bool,
+    },
+    /// A runtime guard forces a full table scan even if a matching index exists.
+    Blocked { reason: &'static str },
+}
+
+/// Shared runtime-guard evaluation for `EXPLAIN` so `EXPLAIN` only advertises
+/// `index_seek` when `execute_runtime_canonical_table_query_inner` can actually
+/// enter an index lookup path.
+pub(crate) fn explain_table_index_policy(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &super::index_store::IndexStore,
+) -> TableIndexExplainPolicy {
+    let effective_projections = effective_table_projections(query);
+    let effective_group_by = effective_table_group_by_exprs(query);
+    let effective_having = effective_table_having_filter(query);
+    if reddb_engine::query::runtime::aggregation::has_aggregate_projections(&effective_projections)
+        || !effective_group_by.is_empty()
+        || effective_having.is_some()
+    {
+        return TableIndexExplainPolicy::Aggregate;
+    }
+    if is_universal_query_source(&query.table) {
+        return TableIndexExplainPolicy::Blocked {
+            reason: "universal source scans collections without a single table index",
+        };
+    }
+    let effective_filter = super::bound_table_filter(db, query);
+    let filter_touches_masked = effective_filter.as_ref().is_some_and(|filter| {
+        crate::runtime::masking::filter_references_masked_column(
+            &query.table,
+            query.alias.as_deref(),
+            filter,
+        )
+    });
+    if filter_touches_masked {
+        return TableIndexExplainPolicy::Blocked {
+            reason: "predicate references a masked column and cannot use raw indexes",
+        };
+    }
+    if !index_store.collection_indexes_queryable(&query.table) {
+        return TableIndexExplainPolicy::Blocked {
+            reason: "collection indexes are not currently queryable",
+        };
+    }
+    let has_direct_rid_lookup = extract_point_entity_id(&effective_filter).is_some()
+        || super::helpers::extract_entity_ids_in_from_filter(&effective_filter).is_some();
+    let has_cron_window = effective_filter
+        .as_ref()
+        .is_some_and(|filter| cron_filter_window(filter, query).is_some())
+        && indexed_query_can_retry(db, query, index_store);
+    let has_expression_residual = effective_filter.as_ref().is_some_and(|filter| {
+        indexed_query_can_retry(db, query, index_store)
+            && super::expression_residual::lookup_filter(filter, &query.table, index_store)
+                .is_some()
+    });
+    let has_ordered_end = super::ordered_end::plan(db, query, index_store).is_some();
+    let requires_runtime_projection = table_query_requires_runtime_projection(
+        db,
+        query,
+        &effective_projections,
+        &effective_filter,
+        Some(index_store),
+    );
+    let uses_document_projection =
+        runtime_projections_use_document_path(&effective_projections, query);
+    if (requires_runtime_projection || uses_document_projection)
+        && !has_direct_rid_lookup
+        && !has_cron_window
+        && !has_expression_residual
+        && !has_ordered_end
+    {
+        return TableIndexExplainPolicy::Blocked {
+            reason: if uses_document_projection {
+                "document-path projection bypasses flat table index lookup"
+            } else {
+                "runtime projection bypasses direct index lookup"
+            },
+        };
+    }
+    let lookup_filter = effective_filter
+        .as_ref()
+        .and_then(|filter| like_prefix_candidates(db, &query.table, filter))
+        .or_else(|| effective_filter.clone());
+    TableIndexExplainPolicy::Allowed {
+        bound_filter: effective_filter,
+        lookup_filter,
+        has_expression_residual,
+        has_cron_window,
+        has_ordered_end,
+        has_direct_rid_lookup,
+    }
 }
 
 fn can_project_filtered_documents(projections: &[Projection], order_by: &[OrderByClause]) -> bool {
@@ -2575,14 +2808,16 @@ fn execute_runtime_canonical_table_query_inner(
     let effective_filter = super::bound_table_filter(db, query);
     let effective_group_by = effective_table_group_by_exprs(query);
     let effective_having = effective_table_having_filter(query);
-    // Filtered/index-only shortcuts materialize source column names. An
-    // alias needs the canonical projection node to rename the result.
-    let requires_runtime_projection =
-        projections_require_runtime_projection(&effective_projections)
-            || (effective_filter.is_some()
-                && effective_projections
-                    .iter()
-                    .any(|p| matches!(p, Projection::Alias(_, _) | Projection::Field(_, Some(_)))));
+    // Allow plain column aliases (`col AS alias`, `rid AS rowid`) to use index
+    // lookups; `finish_ordered_index_records` and the filtered scan rename them
+    // via `project_added_order_by_columns`.
+    let requires_runtime_projection = table_query_requires_runtime_projection(
+        db,
+        query,
+        &effective_projections,
+        &effective_filter,
+        index_store,
+    );
     let uses_document_projection =
         runtime_projections_use_document_path(&effective_projections, query);
 
