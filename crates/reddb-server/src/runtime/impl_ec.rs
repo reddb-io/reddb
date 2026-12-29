@@ -1320,8 +1320,10 @@ mod tests {
     fn cold_counter_recovers_both_sides_of_the_outbox_commit() {
         use crate::replication::cdc::ChangeRecord;
         use crate::replication::ReplicationConfig;
+        use crate::runtime::transactional_replication::TEST_REPLICATION_CRASH_AT;
         use std::path::Path;
         const CHILD: &str = "REDDB_EC_CRASH_CHILD";
+        const POINT: &str = "REDDB_EC_CRASH_AT";
         let open = |path: &Path| {
             open_cold(
                 replication_options(path)
@@ -1334,9 +1336,12 @@ mod tests {
             let rt = open(Path::new(&path));
             let wallets = rt.db().store().get_collection("wallets").expect("wallets");
             assert!(wallets.has_backing() && wallets.query_all(|_| true).is_empty());
-            println!("starting counter consolidation");
+            let point = std::env::var(POINT).expect("counter crash point");
+            println!("starting counter consolidation: {point}");
             std::io::stdout().flush().expect("signal parent");
+            TEST_REPLICATION_CRASH_AT.set(Some(point));
             let result = rt.ec_consolidate("wallets", "balance", None);
+            TEST_REPLICATION_CRASH_AT.set(None);
             panic!("missed crash point: {result:?}");
         }
         for (point, committed) in [("before_wal", false), ("after_wal", true)] {
@@ -1352,6 +1357,10 @@ mod tests {
             let tx = rt.ec_add("wallets", "balance", id, 7.0, None).expect("add");
             let markers = EcFieldConfig::new("wallets", "balance").tx_collection_name();
             rt.checkpoint().expect("checkpoint pending");
+            rt.primary_replication()
+                .expect("primary")
+                .sync_durable_projections()
+                .expect("sync pending amount");
             let base = rt.primary_logical_head_lsn();
             drop(rt);
             let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
@@ -1361,13 +1370,16 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(CHILD, &path)
-                .env("REDDB_TRANSACTION_REPLICATION_CRASH_AT", point)
+                .env(POINT, point)
+                .env_remove("REDDB_TRANSACTION_REPLICATION_CRASH_AT")
                 .output().expect("child");
             assert_eq!(child.status.code(), Some(173), "{point}: {child:?}");
             assert!(
-                String::from_utf8_lossy(&child.stdout).contains("starting counter consolidation"),
+                String::from_utf8_lossy(&child.stdout)
+                    .contains(&format!("starting counter consolidation: {point}")),
                 "{point}: {child:?}"
             );
+            let mut consolidation_lsn = None;
             for first in [true, false] {
                 let rt = open(&path);
                 let pending = first && !committed;
@@ -1405,22 +1417,48 @@ mod tests {
                     .logical_wal_spool
                     .as_ref()
                     .expect("spool")
-                    .read_since(base, 100)
+                    .read_since(base, usize::MAX)
                     .expect("records");
-                let transactions = log
-                    .iter()
-                    .map(|(_, bytes)| ChangeRecord::decode(bytes).expect("record"))
-                    .filter(|record| record.operation == ChangeOperation::Transaction)
-                    .collect::<Vec<_>>();
-                assert_eq!(transactions.len(), 1, "{point}");
-                assert_eq!(
-                    transactions[0]
+                let mut found = None;
+                for (lsn, bytes) in log {
+                    let record = ChangeRecord::decode(&bytes).expect("record");
+                    assert_eq!(
+                        record.operation,
+                        ChangeOperation::Transaction,
+                        "{point} at {lsn}"
+                    );
+                    let members = record
                         .refresh_records
-                        .as_ref()
                         .expect("members")
-                        .len(),
-                    2
-                );
+                        .iter()
+                        .map(|member| ChangeRecord::decode(member).expect("transaction member"))
+                        .collect::<Vec<_>>();
+                    if let [rule] = members.as_slice() {
+                        assert_eq!(
+                            (rule.operation, rule.collection.as_str()),
+                            (ChangeOperation::AccessRules, "red.vault"),
+                            "{point} at {lsn}"
+                        );
+                        continue;
+                    }
+                    assert_eq!(members.len(), 2, "{point} at {lsn}");
+                    for (collection, entity_id) in [(markers.as_str(), tx), ("wallets", id)] {
+                        assert!(
+                            members.iter().any(|member| {
+                                member.operation == ChangeOperation::Update
+                                    && member.collection == collection
+                                    && member.entity_id == entity_id
+                            }),
+                            "{point} at {lsn}: missing update for {collection} {entity_id}"
+                        );
+                    }
+                    assert!(
+                        found.replace(lsn).is_none(),
+                        "{point}: duplicate consolidation"
+                    );
+                }
+                let lsn = found.expect("missing counter consolidation");
+                assert_eq!(*consolidation_lsn.get_or_insert(lsn), lsn, "{point}");
             }
         }
     }
