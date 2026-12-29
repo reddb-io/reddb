@@ -81,6 +81,7 @@ impl KvAtomicOps<'_> {
             applied: false,
         };
         if transaction_xid.is_some() {
+            let _turn = self.runtime.turn_to_write()?;
             let mut pending = self.runtime.inner.pending_vault_writes.write();
             let writes = pending.entry(current_connection_id()).or_default();
             if let Some(first) = writes.iter().find(|previous| {

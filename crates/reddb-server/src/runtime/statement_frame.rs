@@ -537,6 +537,7 @@ impl StatementExecutionFrame {
         runtime: &RedDBRuntime,
         identity_source: StatementIdentity<'_>,
     ) -> RedDBResult<Self> {
+        runtime.refuse_statement_of_ended_transaction(&identity_source)?;
         let query = identity_source.text();
         let conn_id = current_connection_id();
         // A transaction neither reads nor keeps answers: see `result_cache_safe`.
