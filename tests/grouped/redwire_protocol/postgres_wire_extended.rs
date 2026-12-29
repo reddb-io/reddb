@@ -909,7 +909,7 @@ async fn postgres_retention_preserves_legacy_schema_and_uses_explicit_column() {
         "CREATE TABLE explicit_retention (id INT, first_time TIMESTAMP NOT NULL, event_time TIMESTAMP NOT NULL)",
         "INSERT INTO explicit_retention (id, first_time, event_time) VALUES (1, 4000000000, 1), (2, 1, 4000000000)",
     ] {
-        runtime.execute_query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     }
     runtime.checkpoint().unwrap();
     drop(runtime);

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, rt as runtime};
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -860,10 +861,7 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
         &rt,
         "CREATE VIEW rounded_labels AS SELECT ROUND(label, 2) AS value FROM labels",
     );
-    let error = rt
-        .execute_query("SELECT * FROM rounded_labels")
-        .expect_err("text is not a number")
-        .to_string();
+    let error = rt.exec_err("SELECT * FROM rounded_labels").to_string();
     assert!(
         error.contains("ROUND: the first argument must be a number"),
         "{error}"

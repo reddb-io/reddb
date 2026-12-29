@@ -270,9 +270,7 @@ pub(super) mod tests {
     }
 
     fn execute(runtime: &RedDBRuntime, query: &str) {
-        runtime
-            .execute_query(query)
-            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        runtime.exec(query);
     }
 
     fn insert_nodes(runtime: &RedDBRuntime, collection: &str, labels: &[&str]) {

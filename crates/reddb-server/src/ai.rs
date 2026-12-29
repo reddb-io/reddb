@@ -2555,9 +2555,9 @@ pub(crate) mod tests {
     fn auto_embed_missing_gateway_connection_fails_before_row_write() {
         let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
         runtime.exec("CREATE TABLE gateway_docs (id INT, body TEXT)");
-        let error = runtime.execute_query(
+        let error = runtime.exec_err(
             "INSERT INTO gateway_docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Gateway/Embedding'",
-        ).expect_err("missing connection");
+        );
         assert!(error.to_string().contains("endpoint"), "{error}");
         let result = runtime.exec("SELECT * FROM gateway_docs");
         assert!(

@@ -10804,12 +10804,10 @@ mod bounded_wal_replay_tests {
                     let update_sql = format!("UPDATE {tbl} SET val = $1 WHERE id = $2");
                     for step in 1..=UPDATES_PER_TABLE {
                         let target_id = ((step - 1) % SEED_ROWS) + 1;
-                        let _res = worker_rt
-                            .execute_query_with_params(
-                                &update_sql,
-                                &[Value::Integer(step * 10), Value::Integer(target_id)],
-                            )
-                            .expect("fast param update under concurrent checkpoint");
+                        let _res = worker_rt.exec_params(
+                            &update_sql,
+                            &[Value::Integer(step * 10), Value::Integer(target_id)],
+                        );
                     }
                     for extra in 1..=INSERTS_PER_TABLE {
                         let new_id = SEED_ROWS + extra;

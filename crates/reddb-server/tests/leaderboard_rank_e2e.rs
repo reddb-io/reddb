@@ -14,14 +14,11 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed: {sql}\n  -> {e}"));
+    rt.exec(sql);
 }
 
 fn rank_of(rt: &RedDBRuntime, sql: &str) -> Option<u64> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed: {sql}\n  -> {e}"));
+    let result = rt.exec(sql);
     result
         .result
         .records
@@ -34,9 +31,7 @@ fn rank_of(rt: &RedDBRuntime, sql: &str) -> Option<u64> {
 }
 
 fn rank_range_rows(rt: &RedDBRuntime, sql: &str) -> Vec<(u64, u64, String)> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed: {sql}\n  -> {e}"));
+    let result = rt.exec(sql);
     result
         .result
         .records
@@ -62,10 +57,7 @@ fn rank_range_rows(rt: &RedDBRuntime, sql: &str) -> Vec<(u64, u64, String)> {
 }
 
 fn query_snapshot(rt: &RedDBRuntime, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed: {sql}\n  -> {e}"))
-        .result;
+    let result = rt.exec(sql).result;
     let rows = result
         .records
         .iter()
@@ -87,9 +79,7 @@ struct ApproxRow {
 }
 
 fn approx_rank_of(rt: &RedDBRuntime, sql: &str) -> Option<ApproxRow> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed: {sql}\n  -> {e}"));
+    let result = rt.exec(sql);
     let rec = result.result.records.first()?;
     let rank = match rec.get("rank") {
         Some(Value::UnsignedInteger(n)) => *n,

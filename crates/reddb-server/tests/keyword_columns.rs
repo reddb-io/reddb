@@ -1,3 +1,5 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
@@ -11,6 +13,7 @@ use reddb_server::runtime::query_request::{
 };
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 fn runtime(statements: &[&str]) -> RedDBRuntime {
@@ -22,9 +25,7 @@ fn runtime(statements: &[&str]) -> RedDBRuntime {
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
@@ -35,9 +36,7 @@ fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
 }
 
 fn texts(runtime: &RedDBRuntime, sql: &str, field: &str) -> Vec<Option<String>> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let result = runtime.exec(sql);
     result
         .result
         .records

@@ -130,9 +130,7 @@ fn vector_analysis_keeps_the_target_privilege_gate() {
     set_current_auth_identity("alice".to_string(), Role::Read);
     let sql = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1";
     assert!(rt.execute_query(sql).is_err());
-    let error = rt
-        .execute_query(&format!("EXPLAIN ANALYZE {sql}"))
-        .expect_err("no grant");
+    let error = rt.exec_err(&format!("EXPLAIN ANALYZE {sql}"));
     assert!(error.to_string().contains("permission denied"), "{error}");
 }
 

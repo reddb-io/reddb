@@ -3621,14 +3621,12 @@ mod hydration_tests {
     fn invalid_tags_after_batch_hit_leave_no_points() {
         let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
         runtime.exec("CREATE TIMESERIES latency");
-        let error = runtime
-            .execute_query(
-                r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
+        let error = runtime.exec_err(
+            r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
                    ('cpu',1,'{"host":"a"}',1000),
                    ('cpu',2,'{"host":"a"}',2000),
                    ('cpu',3,'bad',3000)"#,
-            )
-            .expect_err("invalid tags must fail the batch");
+        );
         assert!(
             error
                 .to_string()
@@ -4376,10 +4374,7 @@ mod hydration_tests {
     fn value_types_read_before_a_change_are_not_used_after_it() {
         const TABLE: &str = "CREATE HYPERTABLE m TIME_COLUMN ts CHUNK_INTERVAL '1h'";
         const ROW: &str = "INSERT INTO m (ts, value) VALUES (3, 0.0)";
-        let run = |rt: &RedDBRuntime, sql: &str| {
-            rt.execute_query(sql)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"))
-        };
+        let run = |rt: &RedDBRuntime, sql: &str| rt.exec(sql);
         let changes: [(&str, &[&str], bool, bool); 4] = [
             ("a new row in an old block", &[ROW], false, false),
             ("a new row and a checkpoint", &[ROW], true, false),

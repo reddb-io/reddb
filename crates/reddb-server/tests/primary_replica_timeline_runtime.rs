@@ -251,9 +251,7 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
         session
             .inject_bookmark(&divergent_bookmark)
             .expect("inject old primary's bookmark");
-        let error = session
-            .execute_query("SELECT name FROM promotion_items WHERE id = 3")
-            .expect_err("a matching LSN on the new term cannot satisfy a divergent bookmark");
+        let error = session.exec_err("SELECT name FROM promotion_items WHERE id = 3");
         assert!(error.to_string().contains("term"), "{error}");
         session
             .inject_bookmark(&committed.bookmark.expect("new primary bookmark"))
@@ -375,9 +373,7 @@ fn causal_reads_reject_a_pinned_snapshot_and_allow_read_committed() {
     assert!(session.bookmark_token().is_some());
 
     session.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
-    let error = session
-        .execute_query("SELECT name FROM causal_items WHERE id = 1")
-        .expect_err("causal guard cannot certify a pinned snapshot");
+    let error = session.exec_err("SELECT name FROM causal_items WHERE id = 1");
     assert!(error.to_string().contains("fresh snapshot"), "{error}");
     session.exec("ROLLBACK");
 

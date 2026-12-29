@@ -76,9 +76,7 @@ fn update_on_blockchain_returns_immutable_error() {
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     rt.exec("INSERT INTO audit_log (actor) VALUES ('alice')");
 
-    let err = rt
-        .execute_query("UPDATE audit_log SET actor = 'mallory' WHERE actor = 'alice'")
-        .expect_err("update must be rejected");
+    let err = rt.exec_err("UPDATE audit_log SET actor = 'mallory' WHERE actor = 'alice'");
     match err {
         RedDBError::InvalidOperation(msg) => {
             assert!(
@@ -96,9 +94,7 @@ fn delete_on_blockchain_returns_immutable_error() {
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
     rt.exec("INSERT INTO audit_log (actor) VALUES ('alice')");
 
-    let err = rt
-        .execute_query("DELETE FROM audit_log WHERE actor = 'alice'")
-        .expect_err("delete must be rejected");
+    let err = rt.exec_err("DELETE FROM audit_log WHERE actor = 'alice'");
     match err {
         RedDBError::InvalidOperation(msg) => {
             assert!(
@@ -114,9 +110,7 @@ fn delete_on_blockchain_returns_immutable_error() {
 fn user_supplied_reserved_columns_without_full_set_rejected_with_conflict() {
     let rt = rt();
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
-    let err = rt
-        .execute_query("INSERT INTO audit_log (actor, block_height) VALUES ('alice', 9999)")
-        .expect_err("partial reserved-col supply must be rejected");
+    let err = rt.exec_err("INSERT INTO audit_log (actor, block_height) VALUES ('alice', 9999)");
     match err {
         RedDBError::InvalidOperation(msg) => {
             assert!(

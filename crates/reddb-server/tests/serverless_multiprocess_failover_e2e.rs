@@ -255,10 +255,9 @@ fn serverless_multiprocess_contender_child() -> ExitCode {
         lease.release().expect("winner releases lease");
     } else {
         let error = runtime
-            .execute_query(&format!(
+            .exec_err(&format!(
                 "INSERT INTO serverless_process_writes (id, holder) VALUES ({contender}, 'writer-{contender}')"
             ))
-            .expect_err("lease loser write must be fenced")
             .to_string();
         assert!(
             error.contains("writer lease not held"),

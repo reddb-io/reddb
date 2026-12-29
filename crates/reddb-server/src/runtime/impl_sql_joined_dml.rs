@@ -678,7 +678,7 @@ mod tests {
         db.exec("UPDATE stock SET code = 41 WHERE id = 1");
 
         for _ in 0..2 {
-            let error = db.execute_query(MERGE).unwrap_err().to_string();
+            let error = db.exec_err(MERGE).to_string();
             assert!(error.contains("cannot affect row a second time"), "{error}");
             assert_eq!(db.current_xid(), Some(writer));
             assert_stock(&db, 41);
@@ -697,7 +697,7 @@ mod tests {
         let db = stock("INSERT INTO arrivals (id, code) VALUES (1, 50), (2, 50)");
         let parent = db.current_xid().unwrap();
         db.exec("UPDATE stock SET code = 41 WHERE id = 1");
-        let error = db.execute_query(MERGE).unwrap_err().to_string();
+        let error = db.exec_err(MERGE).to_string();
         assert!(
             error.contains("duplicate key violates unique index 'stock_code'"),
             "{error}"

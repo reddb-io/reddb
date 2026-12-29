@@ -155,9 +155,7 @@ fn out_of_order_arrival_within_query_is_sorted() {
 fn missing_descriptor_and_clause_yields_typed_error() {
     let rt = setup_events();
     insert(&rt, 1, "u1", 0);
-    let err = &rt
-        .execute_query("SELECT id, session_id FROM events SESSIONIZE ORDER BY ts")
-        .expect_err("expected MissingSessionKey error");
+    let err = &rt.exec_err("SELECT id, session_id FROM events SESSIONIZE ORDER BY ts");
     let msg = format!("{err}");
     assert!(
         msg.contains("MissingSessionKey"),

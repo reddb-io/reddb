@@ -1,12 +1,9 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use reddb::RedDBRuntime;
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-        .result
-        .records
-        .len()
+    rt.exec(sql).result.records.len()
 }
 
 fn seed_users(rt: &RedDBRuntime) {
@@ -57,9 +54,7 @@ fn show_sample_uses_normal_select_tenant_filter() {
 fn show_sample_missing_collection_reports_select_path_error() {
     let rt = open_runtime();
 
-    let err = rt
-        .execute_query("SHOW SAMPLE missing_users")
-        .expect_err("SHOW SAMPLE should fail for missing collections");
+    let err = rt.exec_err("SHOW SAMPLE missing_users");
     assert!(
         err.to_string().contains("missing_users"),
         "unexpected error: {err:?}"

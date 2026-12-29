@@ -881,9 +881,7 @@ struct Scenario<'a> {
 
 impl Scenario<'_> {
     fn sql(&self, sql: &str) {
-        self.runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        self.runtime.exec(sql);
     }
 
     fn create(&mut self, table: &str) {

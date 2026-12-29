@@ -12,8 +12,7 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    rt.exec(sql);
 }
 
 #[test]

@@ -494,9 +494,7 @@ mod tests {
 
     fn change_rows(runtime: &RedDBRuntime, between: impl Fn()) {
         let run = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         };
         run("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
         run("INSERT INTO notes (id, body) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
@@ -562,9 +560,7 @@ mod tests {
             "INSERT INTO notes (id, body) VALUES (2, 'b') WITH TTL 1 ms",
             "INSERT INTO notes (id, body) VALUES (3, 'c') WITH TTL 1 h",
         ] {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(rows(&runtime), [(1, "a".to_string()), (3, "c".to_string())]);

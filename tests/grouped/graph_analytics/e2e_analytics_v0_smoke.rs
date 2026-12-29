@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, text};
 #[path = "../../support/mod.rs"]
 mod support;
@@ -164,8 +165,7 @@ fn analytics_v0_descriptors_query_without_metric_output_execution() {
     seed_catalog(&rt);
     assert_catalog_visible(&rt);
     let err = rt
-        .execute_query("READ METRIC product.daily_active_users")
-        .expect_err("metric output read must remain unsupported in Analytics v0")
+        .exec_err("READ METRIC product.daily_active_users")
         .to_string();
     assert!(
         err.contains("not yet implemented"),

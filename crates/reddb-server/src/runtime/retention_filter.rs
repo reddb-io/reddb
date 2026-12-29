@@ -124,9 +124,7 @@ mod tests {
             format!("INSERT INTO retention_boundary (id, occurred_at) VALUES (1, {event_time})"),
             "ALTER COLLECTION retention_boundary SET RETENTION 1500 ms ON occurred_at".to_string(),
         ] {
-            runtime
-                .execute_query(&sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(&sql);
         }
         let select = "SELECT id FROM retention_boundary";
         runtime.sweep_retention_tick_at(1024, event_time + 1_499);
@@ -200,9 +198,7 @@ mod tests {
             "INSERT INTO clicks (page) VALUES ('a'), ('b')",
             "ALTER COLLECTION clicks SET RETENTION 7 d",
         ] {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         }
         let rows = |sql: &str| runtime.exec(sql).result.records.len();
         assert_eq!(rows("SELECT * FROM clicks"), 2);

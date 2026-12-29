@@ -124,9 +124,7 @@ fn p1_document_create_unique_index_rejects_duplicates_and_populates_lookup() {
     rt.exec(
         r#"INSERT INTO docs DOCUMENT VALUES ({"name":"bob","score":30,"service":{"tier":"silver"}})"#,
     );
-    let err = rt
-        .execute_query("CREATE UNIQUE INDEX idx_score_mem ON docs (score)")
-        .expect_err("CREATE UNIQUE INDEX must reject duplicate document body field in memory");
+    let err = rt.exec_err("CREATE UNIQUE INDEX idx_score_mem ON docs (score)");
     assert!(
         err.to_string().contains("share the same"),
         "unexpected error: {err}"
@@ -569,30 +567,24 @@ fn parameterized_between_and_in_preserve_sql_3vl_and_indexed_parity() {
         ));
     }
 
-    let param_between = rt
-        .execute_query_with_params(
-            "SELECT id FROM metrics WHERE bucket BETWEEN $1 AND $2 ORDER BY id ASC",
-            &[Value::BigInt(30), Value::BigInt(60)],
-        )
-        .expect("param BETWEEN");
+    let param_between = rt.exec_params(
+        "SELECT id FROM metrics WHERE bucket BETWEEN $1 AND $2 ORDER BY id ASC",
+        &[Value::BigInt(30), Value::BigInt(60)],
+    );
     assert_eq!(param_between.result.records.len(), 4);
-    let null_between = rt
-        .execute_query_with_params(
-            "SELECT id FROM metrics WHERE bucket BETWEEN $1 AND $2",
-            &[Value::Null, Value::BigInt(60)],
-        )
-        .expect("param NULL BETWEEN");
+    let null_between = rt.exec_params(
+        "SELECT id FROM metrics WHERE bucket BETWEEN $1 AND $2",
+        &[Value::Null, Value::BigInt(60)],
+    );
     assert!(
         null_between.result.records.is_empty(),
         "BETWEEN with NULL bound must return 0 rows under SQL 3VL"
     );
 
-    let param_in = rt
-        .execute_query_with_params(
-            "SELECT id FROM metrics WHERE id IN ($1, $2, $3) ORDER BY id ASC",
-            &[Value::BigInt(2), Value::Null, Value::BigInt(15)],
-        )
-        .expect("param IN with NULL");
+    let param_in = rt.exec_params(
+        "SELECT id FROM metrics WHERE id IN ($1, $2, $3) ORDER BY id ASC",
+        &[Value::BigInt(2), Value::Null, Value::BigInt(15)],
+    );
     assert_eq!(param_in.result.records.len(), 2);
     assert_eq!(
         param_in.result.records[0].get("id"),

@@ -157,7 +157,7 @@ fn an_answer_belongs_to_its_values() {
     for _ in 0..3 {
         for vector in &searches {
             let params = [Value::Vector(vector.clone())];
-            let got = found(runtime.execute_query_with_params(sql, &params).unwrap());
+            let got = found(runtime.exec_params(sql, &params));
             let same = format!("VECTOR SEARCH v SIMILAR TO {} LIMIT 1", text(vector));
             assert_eq!(got, found(runtime.exec(&same)));
             let values = vec![ParamValue::Vector(vector.clone())];

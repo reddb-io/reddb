@@ -22,9 +22,7 @@ fn as_of_value(
 ) -> Option<String> {
     let sql =
         format!("SELECT value FROM {collection} AS OF COMMIT '{commit_hash}' WHERE key = '{key}'");
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(&sql);
     assert!(
         result.result.records.len() <= 1,
         "AS OF must resolve at most one visible version per key, got {} for `{sql}`",
@@ -42,9 +40,7 @@ fn as_of_value(
 
 fn live_value(rt: &RedDBRuntime, collection: &str, key: &str) -> Option<String> {
     let sql = format!("SELECT value FROM {collection} WHERE key = '{key}'");
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(&sql);
     assert!(
         result.result.records.len() <= 1,
         "live read must resolve at most one visible version per key, got {}",

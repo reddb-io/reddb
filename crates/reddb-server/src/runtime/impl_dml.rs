@@ -4844,9 +4844,7 @@ mod tests {
         let update = "UPDATE bulk_conflict SET rev = rev + 1";
         for sql in [update, "DELETE FROM bulk_conflict"] {
             let before = runtime.cdc_current_lsn();
-            let error = runtime
-                .execute_query(sql)
-                .expect_err("pending tail row conflicts");
+            let error = runtime.exec_err(sql);
             assert!(
                 error.to_string().contains("serialization conflict"),
                 "{sql}: {error}"
@@ -5526,17 +5524,13 @@ mod tests {
         rt.exec("CREATE TABLE events (id INT, payload TEXT) APPEND ONLY");
         let inserted = rt.exec("INSERT INTO events (id, payload) VALUES (1, 'hello')");
         assert_eq!(inserted.affected_rows, 1);
-        let update_err = rt
-            .execute_query("UPDATE events SET payload = 'mut' WHERE id = 1")
-            .unwrap_err();
+        let update_err = rt.exec_err("UPDATE events SET payload = 'mut' WHERE id = 1");
         let msg = format!("{update_err}");
         assert!(
             msg.contains("APPEND ONLY") && msg.contains("UPDATE is rejected"),
             "expected UPDATE rejection message, got: {msg}"
         );
-        let delete_err = rt
-            .execute_query("DELETE FROM events WHERE id = 1")
-            .unwrap_err();
+        let delete_err = rt.exec_err("DELETE FROM events WHERE id = 1");
         let msg = format!("{delete_err}");
         assert!(
             msg.contains("APPEND ONLY") && msg.contains("DELETE is rejected"),
@@ -6456,12 +6450,7 @@ mod tests {
     }
 
     fn b159_check_documents(rt: &RedDBRuntime) {
-        let query = |sql: &str| {
-            rt.execute_query(sql)
-                .unwrap_or_else(|err| panic!("{sql}: {err}"))
-                .result
-                .records
-        };
+        let query = |sql: &str| rt.exec(sql).result.records;
         let titles = |sql: &str| {
             query(sql)
                 .iter()
@@ -6562,8 +6551,7 @@ mod tests {
             "code NOT IN (SELECT code FROM docs WHERE org = 'x')",
         ];
         let read = |rt: &RedDBRuntime, sql: &str| -> Vec<Vec<Option<Value>>> {
-            rt.execute_query(sql)
-                .unwrap_or_else(|err| panic!("{sql}: {err}"))
+            rt.exec(sql)
                 .result
                 .records
                 .iter()
@@ -6651,11 +6639,9 @@ mod tests {
                     "SET CONFIG storage.binary_document_body = {binary}"
                 ));
                 assert_eq!(rt.binary_document_body_enabled(), binary);
-                let err = rt
-                    .execute_query(
-                        r#"INSERT INTO docs DOCUMENT VALUES ({"title":"prefix"}),({"rid":3})"#,
-                    )
-                    .unwrap_err();
+                let err = rt.exec_err(
+                    r#"INSERT INTO docs DOCUMENT VALUES ({"title":"prefix"}),({"rid":3})"#,
+                );
                 assert!(err.to_string().contains("reserved system field"), "{err}");
                 let result = rt.exec(r#"INSERT INTO docs DOCUMENT VALUES ({"title":"first","info":{"tag":"a"}}),({"title":"second","info":{"tag":"b"}}) RETURNING *"#);
                 assert_eq!(result.affected_rows, 2);
@@ -6918,7 +6904,7 @@ mod tests {
             let rt = open();
             rt.exec(B143_CREATE);
             pause_insert_batch(1, || panic!("dimension validation must precede every save"));
-            let err = rt.execute_query(&vector_batch_sql(true)).unwrap_err();
+            let err = rt.exec_err(&vector_batch_sql(true));
             assert!(
                 err.to_string().contains("vector dimension mismatch"),
                 "{err}"
@@ -6929,7 +6915,7 @@ mod tests {
                 .store()
                 .test_fail_deferred_wal_append
                 .store(true, std::sync::atomic::Ordering::Release);
-            let err = rt.execute_query(&vector_batch_sql(false)).unwrap_err();
+            let err = rt.exec_err(&vector_batch_sql(false));
             assert!(
                 err.to_string()
                     .contains("injected deferred WAL append failure"),
@@ -7055,7 +7041,7 @@ mod tests {
         rt.exec(B143_CREATE);
         let primary = rt.primary_replication().unwrap();
         let start = primary.current_logical_lsn();
-        let err = rt.execute_query(&vector_batch_sql(true)).unwrap_err();
+        let err = rt.exec_err(&vector_batch_sql(true));
         assert!(
             err.to_string().contains("vector dimension mismatch"),
             "{err}"
@@ -7067,7 +7053,7 @@ mod tests {
             .store()
             .test_fail_deferred_wal_append
             .store(true, std::sync::atomic::Ordering::Release);
-        let error = rt.execute_query(&vector_batch_sql(false)).unwrap_err();
+        let error = rt.exec_err(&vector_batch_sql(false));
         assert!(
             error
                 .to_string()
@@ -7303,7 +7289,7 @@ mod tests {
                 "INSERT INTO v VECTOR (dense, embedding, content) VALUES ([1, 0], [0, 1], 'dup')",
                 "INSERT INTO v VECTOR (embedding, content, content) VALUES ([1, 0], 'a', 'b')",
             ] {
-                let err = rt.execute_query(bad_sql).unwrap_err();
+                let err = rt.exec_err(bad_sql);
                 assert!(
                     matches!(err, crate::RedDBError::InvalidOperation(_)),
                     "expected InvalidOperation for `{bad_sql}`, got {err:?}"

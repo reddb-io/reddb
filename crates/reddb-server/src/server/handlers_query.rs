@@ -2878,12 +2878,10 @@ mod tests {
                 .expect("runtime");
         runtime.exec("CREATE TABLE response_buffers (payload TEXT)");
         let payload = "x".repeat(64 * 1024);
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO response_buffers (payload) VALUES ($1)",
-                &[Value::text(payload.clone())],
-            )
-            .expect("seed fits budget");
+        runtime.exec_params(
+            "INSERT INTO response_buffers (payload) VALUES ($1)",
+            &[Value::text(payload.clone())],
+        );
         let servers = [
             RedDBServer::new(runtime.clone()),
             RedDBServer::new(runtime.clone()),
@@ -2970,9 +2968,7 @@ mod tests {
         );
         drop(retried);
         if check_writes {
-            runtime
-                .execute_query_with_params(insert, &[competing_payload])
-                .expect("the identical write fits after transport releases its buffers");
+            runtime.exec_params(insert, &[competing_payload]);
             assert_eq!(
                 runtime
                     .exec("SELECT COUNT(*) AS n FROM response_buffers")
@@ -3272,10 +3268,7 @@ mod tests {
             set_current_tenant(tenant.into());
             set_current_auth_principal(UserId::scoped(tenant, user), Role::Read);
             let sql = format!("ASK 'e a segunda?' THREAD '{token}'");
-            let denied = server
-                .runtime
-                .execute_query(&sql)
-                .expect_err("foreign conversation");
+            let denied = server.runtime.exec_err(&sql);
             clear_current_auth_identity();
             clear_current_tenant();
             assert!(denied.to_string().contains("conversation unavailable"));

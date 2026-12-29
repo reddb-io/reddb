@@ -345,6 +345,22 @@ impl RedDBRuntime {
             .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
     }
 
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn exec_params(&self, query: &str, params: &[Value]) -> RuntimeQueryResult {
+        self.execute_query_with_params(query, params)
+            .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn exec_err(&self, query: &str) -> RedDBError {
+        match self.execute_query(query) {
+            Err(err) => err,
+            Ok(res) => panic!("expected query to fail: {query}\ngot: {res:?}"),
+        }
+    }
+
     pub fn execute_query_with_params(
         &self,
         query: &str,

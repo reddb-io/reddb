@@ -62,12 +62,7 @@ pub fn read_output_unsupported(path: &str) -> RedDBError {
     ))
 }
 
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
+use crate::auth::now_ms;
 
 pub fn create(
     store: &UnifiedStore,

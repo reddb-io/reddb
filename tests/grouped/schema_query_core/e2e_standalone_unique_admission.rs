@@ -185,11 +185,10 @@ fn standalone_unique_admission_uses_physical_key_encoding() {
     seed(&runtime);
     assert_eq!(
         runtime
-            .execute_query_with_params(
+            .exec_params(
                 "INSERT INTO unique_probe (id,body) VALUES ($1,'skipped') ON CONFLICT DO NOTHING",
                 &[reddb_types::Value::UnsignedInteger(1)],
             )
-            .expect("signed and unsigned share the existing HASH encoding")
             .affected_rows,
         0
     );
@@ -242,11 +241,9 @@ fn standalone_unique_rejects_another_active_writer_without_partial_install() {
     runtime.exec("BEGIN");
     runtime.exec("INSERT INTO unique_probe (id,body) VALUES (2,'pending')");
     set_current_connection_id(2_292_021);
-    let error = runtime
-        .execute_query(
-            "INSERT INTO unique_probe (id,body) VALUES (2,'competitor') ON CONFLICT DO NOTHING",
-        )
-        .expect_err("active writer reserves its key");
+    let error = runtime.exec_err(
+        "INSERT INTO unique_probe (id,body) VALUES (2,'competitor') ON CONFLICT DO NOTHING",
+    );
     assert!(error.to_string().contains("serialization conflict"));
     set_current_connection_id(2_292_020);
     runtime.exec("ROLLBACK");
@@ -334,12 +331,7 @@ fn creating_a_composite_unique_hash_index_checks_existing_tuples() {
 const METHODS: [&str; 3] = ["", " USING BTREE", " USING HASH"];
 
 fn count(runtime: &RedDBRuntime, sql: &str) -> usize {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        .result
-        .records
-        .len()
+    runtime.exec(sql).result.records.len()
 }
 
 fn unique_runtime(using: &str) -> RedDBRuntime {
@@ -564,11 +556,9 @@ fn creating_a_unique_index_ignores_dead_row_versions_for_every_method() {
         }
         runtime.exec("DELETE FROM versions WHERE id = 1");
         runtime.exec("INSERT INTO versions (id,body) VALUES (1,'live')");
-        runtime
-            .execute_query(&format!(
-                "CREATE UNIQUE INDEX versions_id ON versions (id){using}"
-            ))
-            .unwrap_or_else(|error| panic!("[{using}] dead versions are not duplicates: {error}"));
+        runtime.exec(&format!(
+            "CREATE UNIQUE INDEX versions_id ON versions (id){using}"
+        ));
         assert!(runtime
             .execute_query("INSERT INTO versions (id,body) VALUES (1,'dup')")
             .is_err());
@@ -584,9 +574,7 @@ fn unique_index_is_dropped_and_recreated_cleanly() {
             .execute_query("INSERT INTO uq (id,body) VALUES (1,'dup')")
             .unwrap_or_else(|error| panic!("[{using}] a dropped index enforces nothing: {error}"));
         runtime.exec("DELETE FROM uq WHERE body = 'dup'");
-        runtime
-            .execute_query(&format!("CREATE UNIQUE INDEX uq_id ON uq (id){using}"))
-            .unwrap_or_else(|error| panic!("[{using}] recreate under the same name: {error}"));
+        runtime.exec(&format!("CREATE UNIQUE INDEX uq_id ON uq (id){using}"));
         assert!(
             runtime
                 .execute_query("INSERT INTO uq (id,body) VALUES (1,'dup')")

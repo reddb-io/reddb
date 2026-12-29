@@ -123,8 +123,7 @@ fn geo_query(limit: usize) -> String {
 }
 
 fn hit_names(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\n{err:?}"))
+    rt.exec(sql)
         .result
         .records
         .iter()

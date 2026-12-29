@@ -23,9 +23,7 @@ fn insert_vector(rt: &RedDBRuntime, collection: &str, dense: &str, content: &str
     let sql = format!(
         "INSERT INTO {collection} VECTOR (dense, content) VALUES ({dense}, '{content}') RETURNING rid"
     );
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(&sql);
     let record = result
         .result
         .records
@@ -40,9 +38,7 @@ fn insert_vector(rt: &RedDBRuntime, collection: &str, dense: &str, content: &str
 
 fn search_contents(rt: &RedDBRuntime, collection: &str, dense: &str, limit: usize) -> Vec<String> {
     let sql = format!("VECTOR SEARCH {collection} SIMILAR TO {dense} LIMIT {limit}");
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(&sql);
     result
         .result
         .records
@@ -312,9 +308,7 @@ fn concurrent_versioned_vector_delete_conflicts_on_second_commit() {
     set_current_connection_id(80002);
     rt.exec("COMMIT");
     set_current_connection_id(80003);
-    let err = rt
-        .execute_query("COMMIT")
-        .expect_err("T2 commit must conflict");
+    let err = rt.exec_err("COMMIT");
     let msg = format!("{err:?}");
     assert!(
         msg.contains("serialization conflict"),

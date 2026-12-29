@@ -263,9 +263,7 @@ mod tests {
         {
             let runtime = open(&path);
             for statement in statements {
-                runtime
-                    .execute_query(statement)
-                    .unwrap_or_else(|error| panic!("{statement}: {error}"));
+                runtime.exec(statement);
                 agrees(&runtime.db());
                 runtime.checkpoint().expect("checkpoint");
                 agrees(&runtime.db());

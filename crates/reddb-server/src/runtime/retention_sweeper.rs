@@ -684,12 +684,10 @@ mod tests {
         runtime.exec("CREATE TABLE ttl_reuse (id INTEGER, payload TEXT)");
         let payload = "x".repeat(64 * 1024);
         for id in 0..8 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO ttl_reuse (id, payload) VALUES ($1, $2) WITH EXPIRES AT 1",
-                    &[Value::Integer(id), Value::text(payload.clone())],
-                )
-                .expect("TTL payload");
+            runtime.exec_params(
+                "INSERT INTO ttl_reuse (id, payload) VALUES ($1, $2) WITH EXPIRES AT 1",
+                &[Value::Integer(id), Value::text(payload.clone())],
+            );
         }
         runtime.checkpoint().expect("initial checkpoint");
         let (initial_page_count, initial_in_use) = {
@@ -738,13 +736,11 @@ mod tests {
         let free_before_reuse = pager.free_page_count().expect("free pages");
 
         for id in 100..108 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO ttl_reuse (id, payload) VALUES ($1, $2) \
+            runtime.exec_params(
+                "INSERT INTO ttl_reuse (id, payload) VALUES ($1, $2) \
                      WITH EXPIRES AT 9999999999999",
-                    &[Value::Integer(id), Value::text(payload.clone())],
-                )
-                .expect("replacement payload");
+                &[Value::Integer(id), Value::text(payload.clone())],
+            );
         }
         runtime.checkpoint().expect("reuse checkpoint");
         let total_after_reuse = pager.page_count().expect("page count after reuse");
@@ -916,9 +912,7 @@ mod tests {
         }
 
         let single_int = |rt: &RedDBRuntime, sql: &str, col: &str| -> i64 {
-            let res = rt
-                .execute_query(sql)
-                .unwrap_or_else(|e| panic!("`{sql}`: {e}"));
+            let res = rt.exec(sql);
             match res.result.records.first().and_then(|r| r.get(col)) {
                 Some(Value::Integer(n)) => *n,
                 Some(Value::BigInt(n)) => *n,

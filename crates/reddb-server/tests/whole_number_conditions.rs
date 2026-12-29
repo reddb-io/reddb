@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 const EDGE: i64 = 1 << 53;
 const NUMBERS: &[i64] = &[
@@ -57,9 +60,7 @@ fn change(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let result = runtime.exec(sql);
     numbers(&result.result.records)
 }
 
@@ -110,9 +111,7 @@ fn check(numbers: &[i64], calculations: &[Calculation]) {
             for wanted in numbers.iter().map(|n| calculate(*n)) {
                 let equal = ids(&|n| n == wanted);
                 let sql = format!("SELECT id AS v FROM {from} WHERE {expr} = $1");
-                let result = runtime
-                    .execute_query_with_params(&sql, &[Value::Integer(wanted)])
-                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                let result = runtime.exec_params(&sql, &[Value::Integer(wanted)]);
                 let mut found = self::numbers(&result.result.records);
                 found.sort_unstable();
                 assert_eq!(found, equal, "{sql} with {wanted}");
@@ -248,12 +247,10 @@ fn unsigned_numbers_are_compared_exactly_too() {
     ] {
         change(&runtime, sql);
     }
-    runtime
-        .execute_query_with_params(
-            "INSERT INTO u (id, n) VALUES (3, $1)",
-            &[Value::UnsignedInteger(1 << 63)],
-        )
-        .expect("insert unsigned boundary");
+    runtime.exec_params(
+        "INSERT INTO u (id, n) VALUES (3, $1)",
+        &[Value::UnsignedInteger(1 << 63)],
+    );
     assert_eq!(
         run(
             &runtime,

@@ -86,14 +86,13 @@ mod tests {
         let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
         seed.exec("CREATE TABLE count_rows (id INTEGER, payload TEXT)");
         for id in 0..12 {
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO count_rows (id, payload) VALUES ($1, $2)",
                 &[
                     Value::Integer(id),
                     Value::text("large payload".repeat(2048)),
                 ],
-            )
-            .expect("row");
+            );
         }
         seed.flush().expect("seed checkpoint");
         drop(seed);
@@ -266,9 +265,7 @@ mod tests {
             "SELECT COUNT(payload) FROM count_rows",
             "SELECT id, COUNT(*) FROM count_rows GROUP BY id",
         ] {
-            let error = runtime
-                .execute_query(sql)
-                .expect_err("payload-dependent scan must fail");
+            let error = runtime.exec_err(sql);
             assert!(
                 error.to_string().contains("unexpected COUNT payload"),
                 "{sql}: {error}"

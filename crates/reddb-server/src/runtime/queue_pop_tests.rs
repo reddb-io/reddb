@@ -401,7 +401,7 @@ fn a_limited_queue_takes_no_message_too_many() {
             run(&rt, &format!("QUEUE PUSH q 'm{round}{message}'"));
         }
         for refused in ["QUEUE PUSH q 'x'", "QUEUE PUSH q BATCH ('x', 'y')"] {
-            let error = rt.execute_query(refused).expect_err("the queue is full");
+            let error = rt.exec_err(refused);
             assert!(error.to_string().contains("is full"), "{error}");
         }
         assert_eq!(payloads(&rt, "QUEUE POP q COUNT 2").len(), 2);

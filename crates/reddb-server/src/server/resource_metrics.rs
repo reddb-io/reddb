@@ -2814,14 +2814,13 @@ mod tests {
             seed.exec("CREATE TABLE items (id INTEGER, payload TEXT)");
             let pad = "x".repeat(1024);
             for i in 0..400i64 {
-                seed.execute_query_with_params(
+                seed.exec_params(
                     "INSERT INTO items (id, payload) VALUES ($1, $2)",
                     &[
                         reddb_types::Value::Integer(i),
                         reddb_types::Value::text(format!("{i:04}-{pad}")),
                     ],
-                )
-                .expect("insert");
+                );
             }
             seed.flush().expect("flush pages to disk");
         }
@@ -2911,14 +2910,13 @@ mod tests {
             seed.exec("CREATE TABLE items (id INTEGER, payload TEXT)");
             let pad = "z".repeat(1024);
             for i in 0..320i64 {
-                seed.execute_query_with_params(
+                seed.exec_params(
                     "INSERT INTO items (id, payload) VALUES ($1, $2)",
                     &[
                         reddb_types::Value::Integer(i),
                         reddb_types::Value::text(format!("{i:04}-{pad}")),
                     ],
-                )
-                .expect("insert");
+                );
             }
             seed.flush().expect("flush pages to disk");
         }

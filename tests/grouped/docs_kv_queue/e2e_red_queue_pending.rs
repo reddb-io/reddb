@@ -115,10 +115,7 @@ fn red_queue_pending_tenant_filtering() {
     );
     set_current_connection_id(53601);
     set_current_auth_identity("alice".to_string(), Role::Read);
-    let err = rt
-        .execute_query("SELECT * FROM red.queue_pending")
-        .expect_err("tenant-less non-admin should be rejected")
-        .to_string();
+    let err = rt.exec_err("SELECT * FROM red.queue_pending").to_string();
     assert!(err.contains("active tenant"), "error was: {err}");
     set_current_tenant("acme".to_string());
     let result = rt.exec("SELECT * FROM red.queue_pending").result;

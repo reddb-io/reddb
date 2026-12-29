@@ -2351,12 +2351,10 @@ mod b72c_reopen_tests {
             assert_eq!(cnt.result.records.len(), 1);
 
             let t2 = Instant::now();
-            let pk = runtime
-                .execute_query_with_params(
-                    "SELECT id, grp, val, payload FROM bench WHERE id = $1",
-                    &[Value::Integer(13_579)],
-                )
-                .expect("pk lookup");
+            let pk = runtime.exec_params(
+                "SELECT id, grp, val, payload FROM bench WHERE id = $1",
+                &[Value::Integer(13_579)],
+            );
             pk_us.push(t2.elapsed().as_micros());
             assert_eq!(pk.result.records.len(), 1);
             assert_eq!(
@@ -2532,12 +2530,10 @@ mod b72c_reopen_tests {
                 rt.snapshot_manager().peek_next_xid() > max_xid_before,
                 "pass {pass}: XID allocator must resume above persisted max XID ({max_xid_before})"
             );
-            let pk = rt
-                .execute_query_with_params(
-                    "SELECT z_id, a_grp, m_val, b_note FROM orders WHERE z_id = $1",
-                    &[Value::Integer(42)],
-                )
-                .expect("pk");
+            let pk = rt.exec_params(
+                "SELECT z_id, a_grp, m_val, b_note FROM orders WHERE z_id = $1",
+                &[Value::Integer(42)],
+            );
             assert_eq!(pk.result.records.len(), 1);
             assert_eq!(
                 pk.result.records[0].get("b_note"),
@@ -2663,31 +2659,25 @@ mod b72c_reopen_tests {
         let cnt = rt.exec("SELECT COUNT(*) AS n FROM ledger");
         assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(519)));
 
-        let upd = rt
-            .execute_query_with_params(
-                "SELECT amount FROM ledger WHERE z_id = $1",
-                &[Value::Integer(10)],
-            )
-            .expect("updated pk");
+        let upd = rt.exec_params(
+            "SELECT amount FROM ledger WHERE z_id = $1",
+            &[Value::Integer(10)],
+        );
         assert_eq!(
             upd.result.records[0].get("amount"),
             Some(&Value::Integer(99999))
         );
 
-        let del = rt
-            .execute_query_with_params(
-                "SELECT z_id FROM ledger WHERE z_id = $1",
-                &[Value::Integer(20)],
-            )
-            .expect("deleted pk");
+        let del = rt.exec_params(
+            "SELECT z_id FROM ledger WHERE z_id = $1",
+            &[Value::Integer(20)],
+        );
         assert!(del.result.records.is_empty());
 
-        let wal_row = rt
-            .execute_query_with_params(
-                "SELECT amount FROM ledger WHERE z_id = $1",
-                &[Value::Integer(520)],
-            )
-            .expect("wal inserted pk");
+        let wal_row = rt.exec_params(
+            "SELECT amount FROM ledger WHERE z_id = $1",
+            &[Value::Integer(520)],
+        );
         assert_eq!(
             wal_row.result.records[0].get("amount"),
             Some(&Value::Integer(520 * 3))

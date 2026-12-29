@@ -608,9 +608,7 @@ fn a_row_from_an_older_version_can_still_be_updated() {
             format!("UPDATE {table} SET n = 7 WHERE id > 0"),
             format!("UPDATE {table} SET pw = PASSWORD('new') WHERE id = 1"),
         ] {
-            runtime
-                .execute_query(&statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            runtime.exec(&statement);
         }
         assert_eq!(matches(&runtime, table, "n = 7"), 2, "{table}");
         assert_eq!(

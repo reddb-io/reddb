@@ -11,9 +11,7 @@ const READS: i64 = 150;
 const SCALE: i64 = 1_000_000;
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    runtime.exec(sql)
 }
 
 fn number(record: &UnifiedRecord, name: &str) -> i64 {

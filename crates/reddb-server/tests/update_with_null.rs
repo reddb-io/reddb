@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 const NUMERIC: &[&str] = &[
     "a + 1",
@@ -36,9 +39,7 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<(Value, Value)> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let result = runtime.exec(sql);
     let mut rows: Vec<_> = result
         .result
         .records
@@ -169,8 +170,7 @@ fn other_errors_and_not_null_still_refuse_the_update() {
         run(&runtime, sql);
     }
     let plain = runtime
-        .execute_query("UPDATE t SET must = NULL WHERE id = 2")
-        .expect_err("NOT NULL")
+        .exec_err("UPDATE t SET must = NULL WHERE id = 2")
         .to_string();
     for (set, expected) in [
         ("must = a + 1", plain.as_str()),
@@ -204,10 +204,7 @@ fn a_short_assignment_says_what_to_write_for_null() {
     ] {
         run(&runtime, sql);
     }
-    let error = runtime
-        .execute_query("UPDATE t SET a -= 1")
-        .expect_err("NULL")
-        .to_string();
+    let error = runtime.exec_err("UPDATE t SET a -= 1").to_string();
     assert!(error.contains("a = COALESCE(a, 0) - ..."), "{error}");
     run(&runtime, "UPDATE t SET a = COALESCE(a, 0) - 1");
     let rows = text(&run(&runtime, "SELECT id, a AS v FROM t"));

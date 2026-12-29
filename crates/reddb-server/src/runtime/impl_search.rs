@@ -6583,17 +6583,13 @@ mod citation_wedge_tests {
     fn ask_as_rql_and_execute_are_removed_with_didactic_errors() {
         let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
 
-        let err = rt
-            .execute_query("ASK 'who owns passport FDD-12313?' AS RQL")
-            .expect_err("AS RQL was removed");
+        let err = rt.exec_err("ASK 'who owns passport FDD-12313?' AS RQL");
         assert!(
             err.to_string().contains("AS RQL was removed") && err.to_string().contains("PLAN"),
             "AS RQL must reject with a didactic error naming PLAN, got: {err}"
         );
 
-        let err = rt
-            .execute_query("ASK 'list travelers' EXECUTE")
-            .expect_err("EXECUTE was removed");
+        let err = rt.exec_err("ASK 'list travelers' EXECUTE");
         assert!(
             err.to_string().contains("EXECUTE was removed") && err.to_string().contains("PLAN"),
             "EXECUTE must reject with a didactic error naming PLAN, got: {err}"
@@ -7180,9 +7176,7 @@ mod search_scan_tests {
     }
 
     fn execute(runtime: &RedDBRuntime, query: &str) {
-        runtime
-            .execute_query(query)
-            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        runtime.exec(query);
     }
 
     fn insert_every_model(runtime: &RedDBRuntime) {

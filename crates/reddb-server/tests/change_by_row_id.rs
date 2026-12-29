@@ -20,9 +20,7 @@ const CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191
 fn runtime(statements: &[&str]) -> RedDBRuntime {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in statements {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     }
     runtime
 }
@@ -191,9 +189,7 @@ fn with_vault(statements: &[&str]) -> (tempfile::TempDir, RedDBRuntime) {
         .expect("create user");
     runtime.set_auth_store(Arc::new(auth));
     for sql in statements {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     }
     (dir, runtime)
 }

@@ -520,9 +520,7 @@ mod b164_tests {
             "CREATE VECTOR b164_hidden_vec DIM 2 METRIC cosine",
             "INSERT INTO b164_hidden_vec VECTOR (dense, content) VALUES ([1.0, 0.0], 'x')",
         ] {
-            runtime
-                .execute_query(statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            runtime.exec(statement);
         }
         runtime.checkpoint().expect("checkpoint");
 

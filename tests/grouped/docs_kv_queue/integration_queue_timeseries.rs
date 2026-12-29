@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, rt};
 #[path = "../../support/mod.rs"]
 mod support;
@@ -18,9 +19,7 @@ use std::collections::{HashMap, HashSet};
 use support::{checkpoint_and_reopen, PersistentDbPath};
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
-    rt.execute_query(sql)
-        .expect_err("query should fail")
-        .to_string()
+    rt.exec_err(sql).to_string()
 }
 
 fn text(record: &UnifiedRecord, column: &str) -> String {
@@ -1014,9 +1013,7 @@ fn test_ordering_key_rejects_priority_queue_push() {
     let rt = rt();
 
     exec(&rt, "CREATE QUEUE urgent_keyed PRIORITY");
-    let err = rt
-        .execute_query("QUEUE PUSH urgent_keyed 'job' KEY 'account-a'")
-        .expect_err("KEY onto priority queue must fail");
+    let err = rt.exec_err("QUEUE PUSH urgent_keyed 'job' KEY 'account-a'");
     assert!(
         format!("{err:?}").contains("ordering key"),
         "unexpected error: {err:?}"

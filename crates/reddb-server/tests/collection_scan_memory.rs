@@ -55,15 +55,13 @@ fn collection_pages_bound_payload_memory_and_preserve_cursor_and_row_schema() {
             params.push(Value::Json(payload.clone()));
             values.push(format!("(${}, ${})", params.len() - 1, params.len()));
         }
-        runtime
-            .execute_query_with_params(
-                &format!(
-                    "INSERT INTO wide_rows (id, payload) VALUES {}",
-                    values.join(",")
-                ),
-                &params,
-            )
-            .unwrap();
+        runtime.exec_params(
+            &format!(
+                "INSERT INTO wide_rows (id, payload) VALUES {}",
+                values.join(",")
+            ),
+            &params,
+        );
     }
     for offset in [0, 511, 1023, 1024, usize::MAX] {
         let baseline = LIVE_BYTES.load(Ordering::Relaxed);

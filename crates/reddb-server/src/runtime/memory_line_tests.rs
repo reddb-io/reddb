@@ -7,9 +7,7 @@ const MIB: u64 = 1024 * 1024;
 const LIMIT: u64 = 1000 * MIB;
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn refused(runtime: &RedDBRuntime, sql: &str) {
@@ -229,9 +227,7 @@ fn truncate_and_vacuum_free_memory_as_they_go() {
         assert_eq!((count(runtime, "a"), count(runtime, "b")), (0, 100));
         let found = runtime.exec("SELECT n FROM b WHERE id = 99");
         assert_eq!(found.result.records.len(), 1);
-        runtime
-            .execute_query("SELECT id FROM c")
-            .expect_err("dropped");
+        runtime.exec_err("SELECT id FROM c");
     };
     check(&runtime);
     run(&runtime, "INSERT INTO a (id, n) VALUES (7, 7)");

@@ -217,12 +217,10 @@ mod tests {
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
                 .unwrap();
         runtime.exec("CREATE TABLE direct_response_budget (payload TEXT)");
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO direct_response_budget (payload) VALUES ($1)",
-                &[reddb_types::Value::text("x".repeat(64 * 1024))],
-            )
-            .unwrap();
+        runtime.exec_params(
+            "INSERT INTO direct_response_budget (payload) VALUES ($1)",
+            &[reddb_types::Value::text("x".repeat(64 * 1024))],
+        );
         let sql = "SELECT payload FROM direct_response_budget LIMIT 1";
         let response = crate::wire::query_direct::try_handle_query_binary_direct(&runtime, sql)
             .expect("LIMIT scan stays on the direct path");
@@ -328,12 +326,10 @@ mod tests {
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
                 .expect("runtime");
         runtime.exec("CREATE TABLE binary_response_budget (payload TEXT)");
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO binary_response_budget (payload) VALUES ($1)",
-                &[reddb_types::Value::text("x".repeat(64 * 1024))],
-            )
-            .unwrap();
+        runtime.exec_params(
+            "INSERT INTO binary_response_budget (payload) VALUES ($1)",
+            &[reddb_types::Value::text("x".repeat(64 * 1024))],
+        );
         let sql = "SELECT payload FROM binary_response_budget OFFSET 0";
         assert!(crate::wire::query_direct::try_handle_query_binary_direct(&runtime, sql).is_none());
         let mut statements = crate::wire::listener::PreparedStatements::default();

@@ -168,11 +168,7 @@ mod tests {
         let path = folder.path().join("full.rdb");
         let runtime = open(&path);
         let store = runtime.db().store();
-        let run = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        };
+        let run = |sql: &str| runtime.exec(sql);
         run("CREATE TABLE t (id INTEGER, n INTEGER)");
         run("CREATE TABLE gone (id INTEGER)");
         run("INSERT INTO t (id, n) VALUES (1, 0), (2, 0), (3, 0)");
@@ -232,11 +228,7 @@ mod tests {
         let folder = tempfile::tempdir().expect("folder");
         let runtime = open(&folder.path().join("less.rdb"));
         let store = runtime.db().store();
-        let run = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        };
+        let run = |sql: &str| runtime.exec(sql);
         for sql in [
             "CREATE TABLE t (id INTEGER, owner TEXT)",
             "INSERT INTO t (id, owner) VALUES (1, 'a')",

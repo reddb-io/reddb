@@ -2317,8 +2317,7 @@ mod tests {
             let rt = open_disk_runtime(&dir.path().join("kept.rdb"));
             let run = |connection: u64, sql: &str| {
                 set_current_connection_id(connection);
-                rt.execute_query(sql)
-                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                rt.exec(sql);
             };
             run(1, "CREATE TABLE kept (id INTEGER, grp INTEGER, val TEXT)");
             run(1, "CREATE UNIQUE INDEX kept_val ON kept (val)");

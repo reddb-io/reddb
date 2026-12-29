@@ -108,8 +108,7 @@ fn config_schema_type_is_validated_and_versioned() {
     assert_eq!(integer(row, "schema_version"), 1);
 
     let err = rt
-        .execute_query("ROTATE CONFIG app_settings feature_flag = 'yes'")
-        .expect_err("rotate should inherit bool schema")
+        .exec_err("ROTATE CONFIG app_settings feature_flag = 'yes'")
         .to_string();
     assert!(err.contains("type mismatch"), "{err}");
 
@@ -144,13 +143,11 @@ fn config_accepts_supported_schema_types_but_plain_kv_stays_schemaless() {
         "PUT CONFIG typed object_value = {\"enabled\":true} WITH TYPE object",
         "PUT CONFIG typed array_value = [1, 2, 3] WITH TYPE array",
     ] {
-        rt.execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        rt.exec(sql);
     }
 
     let err = rt
-        .execute_query("PUT CONFIG typed url_value = 'not-a-url' WITH TYPE url")
-        .expect_err("invalid url should be rejected")
+        .exec_err("PUT CONFIG typed url_value = 'not-a-url' WITH TYPE url")
         .to_string();
     assert!(err.contains("type mismatch"), "{err}");
 

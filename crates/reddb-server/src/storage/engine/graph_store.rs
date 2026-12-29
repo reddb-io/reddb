@@ -800,8 +800,7 @@ mod tests {
             "INSERT INTO links EDGE (label,from,to) VALUES ('calls','alice','support')",
             "INSERT INTO links EDGE (label,from,to) VALUES ('calls','support','alice')",
         ] {
-            rt.execute_query(sql)
-                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            rt.exec(sql);
         }
         check(&rt);
         rt.checkpoint().expect("checkpoint");

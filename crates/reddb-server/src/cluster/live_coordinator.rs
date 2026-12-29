@@ -28716,9 +28716,7 @@ mod tests {
         ];
 
         for &(sql, ref expected_rows, expected_cols) in parity_queries {
-            let st_res = standalone
-                .execute_query(sql)
-                .unwrap_or_else(|e| panic!("standalone failed for `{sql}`: {e}"));
+            let st_res = standalone.exec(sql);
             let one_res = run_coord(Arc::clone(&one_coord), sql)
                 .await
                 .expect("join one")
@@ -30065,9 +30063,7 @@ mod tests {
         ];
 
         for &(sql, expected_cols) in cases {
-            let st = standalone
-                .execute_query(sql)
-                .unwrap_or_else(|e| panic!("standalone `{sql}` failed: {e}"));
+            let st = standalone.exec(sql);
             let expected_vec: Vec<String> =
                 expected_cols.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(
@@ -30510,8 +30506,7 @@ mod tests {
 
         let dump_query = |rt: &RedDBRuntime, sql: &str, cols: &[&str]| -> Vec<String> {
             let mut rows: Vec<String> = rt
-                .execute_query(sql)
-                .unwrap_or_else(|e| panic!("reopen `{sql}`: {e}"))
+                .exec(sql)
                 .result
                 .records
                 .into_iter()
@@ -32656,9 +32651,7 @@ mod tests {
             coord.cluster_bloom_shadow_mode(),
             ClusterBloomShadowMode::Shadow
         );
-        let err = rt
-            .execute_query("SET CONFIG runtime.cluster_bloom_shadow.enabled = 'prune'")
-            .expect_err("pruning mode MUST be rejected");
+        let err = rt.exec_err("SET CONFIG runtime.cluster_bloom_shadow.enabled = 'prune'");
         assert!(
             err.to_string().contains("pruning is disabled"),
             "unexpected error: {err}"

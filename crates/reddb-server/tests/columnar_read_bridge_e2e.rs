@@ -23,10 +23,9 @@ const NEW_PROJECTED: &[(u64, i64)] = &[
 
 fn insert(rt: &RedDBRuntime, collection: &str, rows: &[(u64, i64)]) {
     for (ts, value) in rows {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO {collection} (ts, value) VALUES ({ts}, {value})"
-        ))
-        .unwrap_or_else(|e| panic!("insert ({ts}, {value}): {e}"));
+        ));
     }
 }
 

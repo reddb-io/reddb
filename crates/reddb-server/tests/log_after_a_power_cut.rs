@@ -60,9 +60,7 @@ fn killed_server(folder: &Path) -> PathBuf {
     std::fs::create_dir_all(&running).expect("folder");
     let runtime = open(&running).expect("start");
     let run = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql:.60}: {error}"));
+        runtime.exec(sql);
     };
     run("CREATE TABLE t (id INT, v TEXT)");
     for id in 0..ROWS {

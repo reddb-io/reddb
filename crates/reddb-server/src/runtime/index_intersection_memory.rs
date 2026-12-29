@@ -266,7 +266,7 @@ mod tests {
             "UPDATE intersection_budget SET b = 0 WHERE a BETWEEN 0 AND 4095 AND b BETWEEN 0 AND 4095",
         ] {
             let held = hold_except(&runtime, 4096);
-            let error = runtime.execute_query(sql).unwrap_err();
+            let error = runtime.exec_err(sql);
             assert!(error.to_string().contains("budget"), "{error}");
             drop(held);
         }

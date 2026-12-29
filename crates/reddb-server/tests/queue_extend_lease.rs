@@ -68,11 +68,9 @@ fn queue_extend_rejects_a_delivery_from_another_queue() {
     let read = runtime.exec("QUEUE READ jobs CONSUMER worker COUNT 1");
     let delivery_id = delivery_id(&read);
 
-    let error = runtime
-        .execute_query(&format!(
-            "QUEUE EXTEND other WITH delivery_id = '{delivery_id}'"
-        ))
-        .expect_err("cross-queue lease extension must fail");
+    let error = runtime.exec_err(&format!(
+        "QUEUE EXTEND other WITH delivery_id = '{delivery_id}'"
+    ));
     assert!(
         error
             .to_string()
@@ -92,11 +90,9 @@ fn queue_extend_rejects_a_delivery_after_ack() {
     runtime.exec(&format!(
         "QUEUE ACK jobs WITH delivery_id = '{delivery_id}'"
     ));
-    let error = runtime
-        .execute_query(&format!(
-            "QUEUE EXTEND jobs WITH delivery_id = '{delivery_id}'"
-        ))
-        .expect_err("an acknowledged delivery cannot be extended");
+    let error = runtime.exec_err(&format!(
+        "QUEUE EXTEND jobs WITH delivery_id = '{delivery_id}'"
+    ));
 
     assert!(
         error.to_string().contains("live pending delivery"),

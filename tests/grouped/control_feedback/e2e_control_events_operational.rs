@@ -44,9 +44,7 @@ fn ddl_and_rls_control_events_record_allowed_denied_and_error_outcomes() {
     .expect_err("read-only principal should not create DDL");
     assert!(denied.to_string().contains("permission denied"));
 
-    let duplicate = rt
-        .execute_query("CREATE TABLE docs (id INT)")
-        .expect_err("duplicate DDL should fail");
+    let duplicate = rt.exec_err("CREATE TABLE docs (id INT)");
     assert!(duplicate.to_string().contains("already exists"));
 
     let rows = control_event_rows(&rt);

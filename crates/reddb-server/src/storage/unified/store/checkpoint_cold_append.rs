@@ -1819,8 +1819,7 @@ mod catalog_count_tests {
 
     fn run(rt: &RedDBRuntime, connection: u64, sql: &str) {
         set_current_connection_id(connection);
-        rt.execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        rt.exec(sql);
     }
 
     fn assert_count(rt: &RedDBRuntime, visible: usize) {

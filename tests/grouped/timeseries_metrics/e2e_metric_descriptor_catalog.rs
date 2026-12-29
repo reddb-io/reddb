@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, rt as runtime, text};
 #[path = "../../support/mod.rs"]
 mod support;
@@ -78,8 +79,7 @@ fn alter_metric_descriptor_rejects_immutable_kind() {
         "CREATE METRIC infra.db.qps TYPE counter ROLE operational",
     );
     let err = rt
-        .execute_query("ALTER METRIC infra.db.qps SET KIND gauge")
-        .expect_err("kind change should fail")
+        .exec_err("ALTER METRIC infra.db.qps SET KIND gauge")
         .to_string();
     assert!(
         err.contains("'kind' cannot be changed"),
@@ -90,8 +90,7 @@ fn alter_metric_descriptor_rejects_immutable_kind() {
         "expected error to surface the attempted value, got {err}"
     );
     let err = rt
-        .execute_query("ALTER METRIC infra.db.qps SET TYPE gauge")
-        .expect_err("type change should fail")
+        .exec_err("ALTER METRIC infra.db.qps SET TYPE gauge")
         .to_string();
     assert!(
         err.contains("'kind' cannot be changed"),
@@ -112,8 +111,7 @@ fn alter_metric_descriptor_rejects_path_rename() {
         "CREATE METRIC infra.cache.hit_rate TYPE ratio ROLE kpi",
     );
     let err = rt
-        .execute_query("ALTER METRIC infra.cache.hit_rate SET PATH infra.cache.hits")
-        .expect_err("path rename should fail")
+        .exec_err("ALTER METRIC infra.cache.hit_rate SET PATH infra.cache.hits")
         .to_string();
     assert!(
         err.contains("'path' cannot be changed"),
@@ -125,8 +123,7 @@ fn alter_metric_descriptor_rejects_path_rename() {
 fn alter_metric_descriptor_rejects_unknown_descriptor() {
     let rt = runtime();
     let err = rt
-        .execute_query("ALTER METRIC infra.never.declared SET ROLE kpi")
-        .expect_err("unknown descriptor should fail")
+        .exec_err("ALTER METRIC infra.never.declared SET ROLE kpi")
         .to_string();
     assert!(
         err.contains("does not exist"),
@@ -142,8 +139,7 @@ fn alter_metric_descriptor_rejects_invalid_role() {
         "CREATE METRIC infra.queue.depth TYPE gauge ROLE operational",
     );
     let err = rt
-        .execute_query("ALTER METRIC infra.queue.depth SET ROLE bogus")
-        .expect_err("invalid role should fail")
+        .exec_err("ALTER METRIC infra.queue.depth SET ROLE bogus")
         .to_string();
     assert!(
         err.contains("invalid metric descriptor role"),

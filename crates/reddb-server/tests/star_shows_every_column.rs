@@ -1,3 +1,5 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::{store::AuthStore, AuthConfig};
 use reddb_server::grpc::proto::{red_db_client::RedDbClient, QueryRequest};
 use reddb_server::grpc::{GrpcServerOptions, RedDBGrpcServer};
@@ -9,6 +11,7 @@ use reddb_wire::redwire::{
     build_query_with_params_frame, read_frame_async, write_frame_async, Frame, MessageKind,
     MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
 };
+use runtime_ext::RuntimeTestExt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -18,9 +21,7 @@ const ROWS: i64 = 100;
 const WITH_RARE: i64 = 42;
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn start() -> RedDBRuntime {
@@ -70,10 +71,7 @@ fn a_column_of_one_row_is_in_the_answer() {
             ("SELECT * FROM {t} WHERE id IN (SELECT id FROM o)", 1),
         ] {
             let sql = sql.replace("{t}", name);
-            let answer = runtime
-                .execute_query(&sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-                .result;
+            let answer = runtime.exec(&sql).result;
             let has_rare = |record: &&reddb_server::storage::query::UnifiedRecord| {
                 matches!(record.get("id"), Some(Value::Integer(WITH_RARE)))
             };

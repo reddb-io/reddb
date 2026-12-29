@@ -1,30 +1,22 @@
+#[path = "support/ui_bridge_helpers.rs"]
+mod ui_bridge_helpers;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
-use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
-use reddb_server::server::header_escape_guard::HeaderEscapeGuard;
 use reddb_server::server::ui_bridge::{
     spawn_ui_bridge_remote, RemoteRedwireTarget, UiBridgeConfig,
 };
 use reddb_server::wire::tls::generate_self_signed_cert;
 use reddb_server::wire::WireTlsConfig;
 use reddb_server::RedDBRuntime;
-use reddb_wire::redwire::{
-    build_auth_response_anonymous_payload, build_auth_response_frame, build_client_hello_frame,
-    build_query_frame, drain_next_frame, frame_to_bytes, Frame, MessageKind,
-    MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
-};
+use reddb_wire::redwire::{build_query_frame, MessageKind};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
-
-const TIMEOUT: Duration = Duration::from_secs(20);
-
-type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+use tokio_tungstenite::connect_async;
+use ui_bridge_helpers::{
+    anonymous_handshake, next_frame, send_frame, ws_request, WsStream, TIMEOUT,
+};
 
 fn remote_runtime() -> Arc<RedDBRuntime> {
     Arc::new(RedDBRuntime::in_memory().expect("runtime"))
@@ -60,74 +52,6 @@ async fn spawn_remote_tls() -> (SocketAddr, Vec<u8>) {
         let _ = reddb_server::wire::start_redwire_tls_listener_on(listener, rt, &tls_config).await;
     });
     (addr, cert_pem.into_bytes())
-}
-
-fn ws_request(
-    url: &str,
-    origin: &str,
-) -> tokio_tungstenite::tungstenite::handshake::client::Request {
-    let mut req = url.into_client_request().expect("client request");
-    req.headers_mut().insert(
-        "Origin",
-        HeaderEscapeGuard::header_value(origin).expect("origin value"),
-    );
-    req
-}
-
-async fn send_frame(ws: &mut WsStream, frame: &Frame) {
-    ws.send(Message::Binary(Bytes::from(frame_to_bytes(frame))))
-        .await
-        .expect("send frame");
-}
-
-async fn next_frame(ws: &mut WsStream, buf: &mut Vec<u8>) -> Frame {
-    loop {
-        if let Some(frame) = drain_next_frame(buf).expect("decode frame") {
-            return frame;
-        }
-        let msg = timeout(TIMEOUT, ws.next())
-            .await
-            .expect("frame within budget")
-            .expect("ws stream open")
-            .expect("ws message");
-        match msg {
-            Message::Binary(bytes) => buf.extend_from_slice(&bytes),
-            Message::Close(_) => panic!("ws closed before a full frame arrived"),
-            _ => {}
-        }
-    }
-}
-
-async fn anonymous_handshake(ws: &mut WsStream, buf: &mut Vec<u8>) {
-    ws.send(Message::Binary(Bytes::from(vec![
-        REDWIRE_MAGIC,
-        MAX_KNOWN_MINOR_VERSION,
-    ])))
-    .await
-    .expect("send preamble");
-
-    send_frame(
-        ws,
-        &build_client_hello_frame(1, ["anonymous"], 0, Some("ui-bridge-remote-e2e"))
-            .expect("hello frame"),
-    )
-    .await;
-    let ack = next_frame(ws, buf).await;
-    assert_eq!(ack.kind, MessageKind::HelloAck, "expected HelloAck");
-
-    send_frame(
-        ws,
-        &build_auth_response_frame(2, build_auth_response_anonymous_payload())
-            .expect("auth response frame"),
-    )
-    .await;
-    let ok = next_frame(ws, buf).await;
-    assert_eq!(
-        ok.kind,
-        MessageKind::AuthOk,
-        "anonymous handshake should AuthOk: {}",
-        String::from_utf8_lossy(&ok.payload)
-    );
 }
 
 async fn assert_query_round_trip(ws: &mut WsStream, buf: &mut Vec<u8>) {

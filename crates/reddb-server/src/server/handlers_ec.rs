@@ -182,9 +182,7 @@ mod tests {
     use reddb_types::Value;
 
     fn run(runtime: &RedDBRuntime, sql: &str) {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     }
 
     fn ids(runtime: &RedDBRuntime, collection: &str) -> Vec<u64> {

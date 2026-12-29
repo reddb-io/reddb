@@ -1562,9 +1562,7 @@ mod artifact_memory_tests {
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
         let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("runtime");
         let run = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         };
         run("CREATE TABLE changed (id INT, n INT)");
         run("CREATE TABLE other (id INT)");

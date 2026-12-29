@@ -101,10 +101,9 @@ fn as_int(value: Option<&Value>) -> i64 {
 }
 
 fn read_fingerprint(rt: &RedDBRuntime, collection: &str) -> Vec<(String, i64, String)> {
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "SELECT name, score, city FROM {collection} ORDER BY name"
     ))
-    .unwrap_or_else(|err| panic!("fingerprint read: {err:?}"))
     .result
     .records
     .iter()

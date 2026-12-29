@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, read_event_payload, rt};
 use reddb::catalog::{CollectionModel, SubscriptionOperation};
 use reddb::runtime::mvcc::{clear_current_tenant, set_current_tenant};
@@ -519,9 +520,7 @@ fn drop_subscription_stops_events_to_that_queue() {
     let e2 = read_event_payload(&rt, "e3_q2");
     assert_eq!(e2["op"], "insert");
     exec(&rt, "QUEUE GROUP CREATE e3_q1 evt_readers");
-    let result = &rt
-        .execute_query("QUEUE READ e3_q1 GROUP evt_readers CONSUMER c1 COUNT 1")
-        .unwrap_or_else(|err| panic!("{err}"));
+    let result = &rt.exec("QUEUE READ e3_q1 GROUP evt_readers CONSUMER c1 COUNT 1");
     assert!(
         result.result.records.is_empty(),
         "e3_q1 should be empty after s1 was dropped"

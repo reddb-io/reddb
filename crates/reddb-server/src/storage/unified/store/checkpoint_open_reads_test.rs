@@ -26,8 +26,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(i64, i64)> {
         other => panic!("{sql}: {other:?}"),
     };
     let mut rows: Vec<_> = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        .exec(sql)
         .result
         .records
         .iter()

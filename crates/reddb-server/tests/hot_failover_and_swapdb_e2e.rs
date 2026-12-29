@@ -350,9 +350,7 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> reddb_server::RuntimeQueryResult {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    runtime.exec(sql)
 }
 
 fn texts(result: &reddb_server::RuntimeQueryResult, column: &str) -> Vec<String> {
@@ -711,9 +709,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         "FILTER ADD processados 'pedido-42'",
         "FILTER ADD processados 'pedido-99'",
     ] {
-        primary
-            .execute_query(q)
-            .unwrap_or_else(|err| panic!("primary query `{q}` failed: {err}"));
+        primary.exec(q);
     }
     primary.exec("QUEUE POP expedicao");
     primary.exec("FILTER DELETE processados 'pedido-99'");

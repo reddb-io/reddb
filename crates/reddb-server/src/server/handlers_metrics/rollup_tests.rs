@@ -593,9 +593,7 @@ fn assert_rejected_reset(options: RedDBOptions, primary: bool) {
         .store()
         .test_fail_deferred_wal_append
         .store(true, std::sync::atomic::Ordering::Release);
-    let error = rt
-        .execute_query("TRUNCATE METRICS sre")
-        .expect_err("injected publication failure");
+    let error = rt.exec_err("TRUNCATE METRICS sre");
     assert_original(&rt);
     assert_eq!(rt.primary_logical_head_lsn(), head);
     assert!(

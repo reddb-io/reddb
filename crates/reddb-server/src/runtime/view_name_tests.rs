@@ -18,9 +18,7 @@ fn with_large_stack(test: fn()) {
 }
 
 fn ok(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    runtime.exec(sql)
 }
 
 fn refused(runtime: &RedDBRuntime, sql: &str, reason: &str) {

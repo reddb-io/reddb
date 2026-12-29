@@ -83,9 +83,7 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
     assert_eq!(prior.current_row_count, 2);
     assert!(prior.last_error.is_none());
     q.exec("DROP TABLE t");
-    let err = q
-        .execute_query("REFRESH MATERIALIZED VIEW mv")
-        .expect_err("refresh against missing source must error");
+    let err = q.exec_err("REFRESH MATERIALIZED VIEW mv");
     let _ = err.to_string();
 
     let after = rt

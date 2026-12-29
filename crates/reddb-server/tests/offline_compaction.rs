@@ -372,9 +372,7 @@ fn pending_multimodel_wal_child() {
         ]
     };
     for query in queries {
-        runtime
-            .execute_query(query)
-            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        runtime.exec(query);
     }
     let store = runtime.db().store();
     let vectors = store.get_collection("embeddings").unwrap();
@@ -414,9 +412,7 @@ fn run_multimodel_wal_recovery(probabilistic_before_ddl: bool) {
             "CREATE FILTER seen",
             "CREATE COLLECTION embeddings KIND vector.turbo DIM 2 METRIC cosine",
         ] {
-            runtime
-                .execute_query(query)
-                .unwrap_or_else(|error| panic!("{query}: {error}"));
+            runtime.exec(query);
         }
         runtime.checkpoint().unwrap();
         runtime.graceful_shutdown(false).unwrap();

@@ -44,9 +44,7 @@ fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
 
 fn resolver_matches(rt: &RedDBRuntime, resolver_expr: &str) -> bool {
     let sql = format!("SELECT id FROM t WHERE 'sk-secret' = {resolver_expr}");
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("query `{sql}` should execute: {err}"));
+    let result = rt.exec(&sql);
     !result.result.records.is_empty()
 }
 

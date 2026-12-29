@@ -151,9 +151,7 @@ mod tests {
     fn the_join_limit_counts_result_rows_only() {
         let rt = mk_runtime();
         let rows = |sql: &str| {
-            let answer = rt
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            let answer = rt.exec(sql);
             answer.result.records.clone()
         };
         rows("CREATE TABLE many (id INT, grp INT)");
@@ -232,9 +230,7 @@ mod tests {
     fn cold_group_limit_survives_reopen_and_overlay_update() {
         let (_directory, options, runtime) = cold_limit_fixture();
         let sql = "SELECT cohort, COUNT(*) FROM limit_groups GROUP BY cohort";
-        let error = runtime
-            .execute_query(sql)
-            .expect_err("cold configured ceiling applies");
+        let error = runtime.exec_err(sql);
         assert!(
             matches!(
                 error,

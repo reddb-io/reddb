@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -142,9 +143,7 @@ fn seed_security_journey_collections(runtime: &RedDBRuntime) {
         "CREATE KV private_cache",
         "KV PUT private_cache.seed = 'private'",
     ] {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("fixture `{sql}` failed: {error}"));
+        runtime.exec(sql);
     }
 }
 

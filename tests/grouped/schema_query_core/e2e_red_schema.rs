@@ -176,10 +176,7 @@ fn cleanup_scope() {
 }
 
 fn query_snapshot(rt: &RedDBRuntime, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-        .result;
+    let result = rt.exec(sql).result;
     let rows = result
         .records
         .iter()
@@ -882,10 +879,7 @@ fn show_stats_requires_tenant_for_non_admin_identity() {
     exec(&rt, "CREATE TABLE users (id INT)");
     set_current_connection_id(24403);
     set_current_auth_identity("alice".to_string(), Role::Read);
-    let err = rt
-        .execute_query("SHOW STATS")
-        .expect_err("tenant-less non-admin should be rejected")
-        .to_string();
+    let err = rt.exec_err("SHOW STATS").to_string();
     assert!(err.contains("active tenant"), "error was: {err}");
     set_current_tenant("acme".to_string());
     let scoped =
@@ -956,9 +950,7 @@ fn governance_and_evidence_views_are_queryable_and_minimize_secret_material() {
     exec(&rt, "CREATE TABLE audit_docs (id INT)");
     let denied = {
         set_current_auth_identity("alice".to_string(), Role::Read);
-        let err = rt
-            .execute_query("CREATE TABLE denied_audit_docs (id INT)")
-            .expect_err("reader must not create tables");
+        let err = rt.exec_err("CREATE TABLE denied_audit_docs (id INT)");
         clear_current_auth_identity();
         err
     };
@@ -1205,9 +1197,7 @@ fn lint_policy_unknown_id_errors() {
     let rt = runtime();
     let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
     rt.set_auth_store(auth);
-    let err = rt
-        .execute_query("LINT POLICY 'missing'")
-        .expect_err("missing policy must error");
+    let err = rt.exec_err("LINT POLICY 'missing'");
     assert!(format!("{err:?}").contains("missing"));
     cleanup_scope();
 }
@@ -1454,12 +1444,10 @@ fn red_stats_reports_retained_request_result_ownership_through_clones() {
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(4 * 1024 * 1024))
             .expect("runtime");
     exec(&runtime, "CREATE TABLE result_usage (payload TEXT)");
-    runtime
-        .execute_query_with_params(
-            "INSERT INTO result_usage (payload) VALUES ($1)",
-            &[Value::text("x".repeat(8192))],
-        )
-        .expect("seed");
+    runtime.exec_params(
+        "INSERT INTO result_usage (payload) VALUES ($1)",
+        &[Value::text("x".repeat(8192))],
+    );
     let prepared = PreparedRegistry::new();
     let result = QueryRequestExecutor::new(&runtime, &prepared)
         .execute(QueryRequest::sql(
@@ -2366,10 +2354,7 @@ fn red_collections_requires_tenant_for_non_admin_identity() {
     exec(&rt, "CREATE TABLE events (id INT)");
     set_current_connection_id(24401);
     set_current_auth_identity("alice".to_string(), Role::Read);
-    let err = rt
-        .execute_query("SELECT * FROM red.collections")
-        .expect_err("tenant-less non-admin should be rejected")
-        .to_string();
+    let err = rt.exec_err("SELECT * FROM red.collections").to_string();
     assert!(err.contains("active tenant"), "error was: {err}");
     set_current_tenant("acme".to_string());
     let result = rt.exec("SELECT tenant_id FROM red.collections WHERE name = 'events'");

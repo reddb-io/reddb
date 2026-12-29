@@ -2508,8 +2508,7 @@ mod b78c_tests {
     use crate::RedDBRuntime;
 
     fn exec(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
-        rt.execute_query(sql)
-            .unwrap_or_else(|e| panic!("SQL failed: {sql}\nerr: {e}"))
+        rt.exec(sql)
     }
 
     fn canonical_json(v: crate::serde_json::Value) -> crate::serde_json::Value {

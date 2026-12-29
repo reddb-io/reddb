@@ -11,8 +11,7 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    rt.exec(sql);
 }
 
 #[test]
@@ -154,9 +153,7 @@ fn shutdown_during_wait_returns_explicit_cancellation_error() {
         registry.cancel_all();
     });
 
-    let err = rt
-        .execute_query("QUEUE READ qwait_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect_err("cancellation should surface as Err");
+    let err = rt.exec_err("QUEUE READ qwait_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     canceler.join().unwrap();
 
     let msg = format!("{err}");

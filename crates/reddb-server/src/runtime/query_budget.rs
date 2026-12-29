@@ -823,16 +823,13 @@ mod tests {
             let cancelled_join_sql = "SELECT o.plan, COUNT(*) AS cnt, AVG(i.score) AS avg_score \
                                       FROM j_items i INNER JOIN j_orgs o ON i.org_id = o.id \
                                       WHERE i.score > 49.0 GROUP BY o.plan ORDER BY o.plan";
-            let join_err = runtime
-                .execute_query(cancelled_join_sql)
-                .expect_err("cancelled join aggregate must fail");
+            let join_err = runtime.exec_err(cancelled_join_sql);
             assert!(
                 matches!(join_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")),
                 "unexpected join error: {join_err}"
             );
             let gb_err = runtime
-                .execute_query("SELECT org_id, COUNT(*), AVG(score) FROM j_items GROUP BY org_id")
-                .expect_err("cancelled group by must fail");
+                .exec_err("SELECT org_id, COUNT(*), AVG(score) FROM j_items GROUP BY org_id");
             assert!(
                 matches!(gb_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")),
                 "unexpected group by error: {gb_err}"

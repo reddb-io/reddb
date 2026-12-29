@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 use std::time::{Duration, Instant};
 
 const SETUP: &[&str] = &[
@@ -28,9 +31,7 @@ const PEOPLE: &str = "MATCH (a:person) RETURN a.name";
 const FRIENDS: &str = "MATCH (a)-[r:knows]->(b) RETURN a.name, b.name";
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn runtime() -> RedDBRuntime {
@@ -46,9 +47,7 @@ fn runtime_with(options: RedDBOptions) -> RedDBRuntime {
 }
 
 fn answer(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let result = runtime.exec(sql);
     let mut rows: Vec<String> = result
         .result
         .records

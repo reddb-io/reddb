@@ -9,8 +9,7 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    rt.exec(sql);
 }
 
 fn delivery_ids(result: &reddb_server::RuntimeQueryResult) -> Vec<String> {
@@ -79,12 +78,10 @@ fn queue_claim_descending_order_is_rejected() {
     exec(&rt, "CREATE QUEUE qdesc");
     exec(&rt, "QUEUE PUSH qdesc 'job-1'");
 
-    let err = rt
-        .execute_query(
-            "UPDATE qdesc SET status = 'processing' \
+    let err = rt.exec_err(
+        "UPDATE qdesc SET status = 'processing' \
              CLAIM LIMIT 1 ORDER BY enqueued_at DESC",
-        )
-        .expect_err("descending ORDER BY conflicts with FIFO delivery");
+    );
     let msg = format!("{err:?}");
     assert!(
         msg.contains("cannot be expressed") && msg.contains("FIFO"),
@@ -99,10 +96,7 @@ fn queue_claim_exact_is_rejected() {
     exec(&rt, "QUEUE PUSH qexact 'job-1'");
 
     let err = rt
-        .execute_query(
-            "UPDATE qexact SET status = 'processing' CLAIM EXACT 3 ORDER BY enqueued_at ASC",
-        )
-        .expect_err("CLAIM EXACT cannot be expressed through queue delivery");
+        .exec_err("UPDATE qexact SET status = 'processing' CLAIM EXACT 3 ORDER BY enqueued_at ASC");
     let msg = format!("{err:?}");
     assert!(
         msg.contains("CLAIM EXACT") && msg.contains("cannot be expressed"),

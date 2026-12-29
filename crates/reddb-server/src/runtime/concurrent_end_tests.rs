@@ -17,11 +17,7 @@ fn update_during_a_rollback(
     phase: MutationTestPhase,
     condition: &str,
 ) -> (u64, usize) {
-    let run = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-    };
+    let run = |sql: &str| runtime.exec(sql);
     run(&format!(
         "CREATE TABLE {table} (id INTEGER {key}, n INTEGER)"
     ));

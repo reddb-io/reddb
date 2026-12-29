@@ -5297,7 +5297,7 @@ mod tests {
                 (6, 'books', 1), (5, 'books', 2), (2, 'books', 3)",
         );
         let run = |sql: &str, params: &[Value], expected: &[i64]| {
-            let result = runtime.execute_query_with_params(sql, params).unwrap();
+            let result = runtime.exec_params(sql, params);
             let actual = result
                 .result
                 .records
@@ -5380,12 +5380,10 @@ mod tests {
             ("LIMIT 1 OFFSET 1", 0),
             ("LIMIT 0", 0),
         ] {
-            let result = runtime
-                .execute_query_with_params(
-                    &format!("SELECT * FROM page_point WHERE entity_id = $1 {window}"),
-                    std::slice::from_ref(eid),
-                )
-                .unwrap();
+            let result = runtime.exec_params(
+                &format!("SELECT * FROM page_point WHERE entity_id = $1 {window}"),
+                std::slice::from_ref(eid),
+            );
             assert_eq!(result.result.records.len(), count, "{window}");
         }
     }
@@ -6440,8 +6438,7 @@ mod tests {
     }
 
     fn exec(rt: &RedDBRuntime, sql: &str) {
-        rt.execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        rt.exec(sql);
     }
 
     #[test]
@@ -6481,17 +6478,13 @@ mod tests {
         exec(&rt, "CREATE TABLE where_errors (id INT)");
         exec(&rt, "INSERT INTO where_errors (id) VALUES (1)");
 
-        let overflow = rt
-            .execute_query("SELECT id FROM where_errors WHERE 9223372036854775807 + 1 > 0")
-            .expect_err("WHERE integer overflow must propagate");
+        let overflow = rt.exec_err("SELECT id FROM where_errors WHERE 9223372036854775807 + 1 > 0");
         assert!(
             overflow.to_string().contains("numeric overflow"),
             "unexpected overflow error: {overflow}"
         );
 
-        let division = rt
-            .execute_query("SELECT id FROM where_errors WHERE 1 / 0 > 0")
-            .expect_err("WHERE division by zero must propagate");
+        let division = rt.exec_err("SELECT id FROM where_errors WHERE 1 / 0 > 0");
         assert!(
             division.to_string().contains("division by zero"),
             "unexpected division error: {division}"
@@ -6516,16 +6509,12 @@ mod tests {
                 ["present"],
             );
         }
-        let error = rt
-            .execute_query("SELECT name FROM sparse_values WHERE n / 0 > 0")
-            .expect_err("present document values must still report arithmetic errors");
+        let error = rt.exec_err("SELECT name FROM sparse_values WHERE n / 0 > 0");
         assert!(error.to_string().contains("division by zero"), "{error}");
 
         exec(&rt, "CREATE TABLE strict_values (n INT)");
         exec(&rt, "INSERT INTO strict_values (n) VALUES (1)");
-        let error = rt
-            .execute_query("SELECT n FROM strict_values WHERE missing + 1 > 1")
-            .expect_err("unknown table columns must remain errors");
+        let error = rt.exec_err("SELECT n FROM strict_values WHERE missing + 1 > 1");
         assert!(error.to_string().contains("unknown column"), "{error}");
     }
 
@@ -6542,16 +6531,12 @@ mod tests {
             assert_eq!(result.result.records.len(), 1);
             assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(2)));
         }
-        let error = rt
-            .execute_query("SELECT id FROM nullable_values WHERE n / 0 > 0")
-            .expect_err("present values still report arithmetic failures");
+        let error = rt.exec_err("SELECT id FROM nullable_values WHERE n / 0 > 0");
         assert!(error.to_string().contains("division by zero"), "{error}");
     }
 
     fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
-        let result = rt
-            .execute_query(&format!("SELECT rid FROM {table} WHERE id = {id}"))
-            .unwrap_or_else(|err| panic!("select rid from {table}: {err:?}"));
+        let result = rt.exec(&format!("SELECT rid FROM {table} WHERE id = {id}"));
         match result.result.records[0].get("rid") {
             Some(Value::UnsignedInteger(id)) => *id,
             Some(Value::Integer(id)) => *id as u64,
@@ -6560,9 +6545,7 @@ mod tests {
     }
 
     fn text_values(rt: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
-        let result = rt
-            .execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        let result = rt.exec(sql);
         result
             .result
             .records
@@ -7651,14 +7634,12 @@ mod tests {
                  WHERE org_id = 3 AND score BETWEEN 100.0 AND 700.0 \
                  ORDER BY score DESC, id ASC LIMIT 10 OFFSET 2",
         );
-        let param_page = rt
-            .execute_query_with_params(
-                "SELECT id, title, score FROM page_items \
+        let param_page = rt.exec_params(
+            "SELECT id, title, score FROM page_items \
                  WHERE org_id = $1 AND score BETWEEN $2 AND $3 \
                  ORDER BY score DESC, id ASC LIMIT 10 OFFSET 2",
-                &[Value::BigInt(3), Value::Float(100.0), Value::Float(700.0)],
-            )
-            .expect("param page");
+            &[Value::BigInt(3), Value::Float(100.0), Value::Float(700.0)],
+        );
         assert_eq!(
             param_page.result.records.len(),
             lit_page.result.records.len()
@@ -7673,19 +7654,15 @@ mod tests {
             assert_eq!(a.get("id"), b.get("id"));
             assert_eq!(a.get("score"), b.get("score"));
         }
-        let null_between = rt
-            .execute_query_with_params(
-                "SELECT id FROM page_items WHERE org_id = $1 AND score BETWEEN $2 AND $3",
-                &[Value::BigInt(3), Value::Null, Value::Float(700.0)],
-            )
-            .expect("null between");
+        let null_between = rt.exec_params(
+            "SELECT id FROM page_items WHERE org_id = $1 AND score BETWEEN $2 AND $3",
+            &[Value::BigInt(3), Value::Null, Value::Float(700.0)],
+        );
         assert!(null_between.result.records.is_empty());
-        let param_in = rt
-            .execute_query_with_params(
-                "SELECT id, title FROM page_items WHERE id IN ($1, $2, $3) ORDER BY id",
-                &[Value::BigInt(5), Value::BigInt(250), Value::BigInt(599)],
-            )
-            .expect("param in");
+        let param_in = rt.exec_params(
+            "SELECT id, title FROM page_items WHERE id IN ($1, $2, $3) ORDER BY id",
+            &[Value::BigInt(5), Value::BigInt(250), Value::BigInt(599)],
+        );
         let ids: Vec<_> = param_in
             .result
             .records

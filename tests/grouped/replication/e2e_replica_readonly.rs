@@ -113,10 +113,7 @@ fn replica_rejects_every_change_of_branches_and_checkpoints() {
         email: "test@reddb.io".into(),
     };
     let path = support::temp_db_file("replica-branches");
-    let exec = |rt: &RedDBRuntime, sql: &str| {
-        rt.execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-    };
+    let exec = |rt: &RedDBRuntime, sql: &str| rt.exec(sql);
     let count = |rt: &RedDBRuntime, sql: &str| exec(rt, sql).result.records.len();
     let (first, second) = {
         let rt = RedDBRuntime::with_options(

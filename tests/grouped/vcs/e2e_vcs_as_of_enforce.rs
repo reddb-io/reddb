@@ -15,9 +15,7 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
 }
 
 fn single_text(rt: &RedDBRuntime, sql: &str, column: &str) -> String {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get(column) {
         Some(Value::Text(value)) => value.to_string(),
@@ -64,12 +62,10 @@ fn as_of_commit_sql_parses_and_executes() {
 fn as_of_unknown_commit_errors() {
     let rt = rt();
     let _ = commit(&rt, 1, "c1");
-    let err = rt
-        .execute_query(
-            "SELECT * FROM red.vcs.commits AS OF COMMIT \
+    let err = rt.exec_err(
+        "SELECT * FROM red.vcs.commits AS OF COMMIT \
              '0000000000000000000000000000000000000000000000000000000000000000'",
-        )
-        .expect_err("unknown commit hash");
+    );
     let msg = format!("{err}");
     assert!(msg.contains("not found"), "got `{msg}`");
 }

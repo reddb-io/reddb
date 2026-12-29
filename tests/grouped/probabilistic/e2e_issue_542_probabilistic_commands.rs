@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, only_record, rt as runtime, uint_value};
 #[path = "../../support/mod.rs"]
 mod support;
@@ -73,9 +74,7 @@ fn runtime_error_message_for_star_select_names_correct_command_forms() {
     let rt = runtime();
     exec(&rt, "CREATE HLL visitors");
 
-    let err = rt
-        .execute_query("SELECT * FROM visitors")
-        .expect_err("SELECT * from an HLL should fail with guided error");
+    let err = rt.exec_err("SELECT * FROM visitors");
     let message = format!("{err:?}");
     assert!(
         message.contains(

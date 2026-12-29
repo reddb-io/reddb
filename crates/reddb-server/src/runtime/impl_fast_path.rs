@@ -5738,12 +5738,10 @@ mod tests {
         rt.exec(
             "CREATE TABLE fp_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL)",
         );
-        let empty = rt
-            .execute_query_with_params(
-                "SELECT id, title FROM fp_items WHERE id = $1",
-                &[Value::BigInt(1)],
-            )
-            .expect("empty lookup");
+        let empty = rt.exec_params(
+            "SELECT id, title FROM fp_items WHERE id = $1",
+            &[Value::BigInt(1)],
+        );
         assert!(empty.result.records.is_empty());
 
         rt.exec(
@@ -5751,9 +5749,7 @@ mod tests {
              (1, 10, 'alpha', 'p1'), (2, 10, 'beta', 'p2'), (3, 20, 'gamma', 'p3')",
         );
         let sql = "SELECT id, title FROM fp_items WHERE id = $1";
-        let r1 = rt
-            .execute_query_with_params(sql, &[Value::BigInt(2)])
-            .expect("param bigint");
+        let r1 = rt.exec_params(sql, &[Value::BigInt(2)]);
         assert_eq!(r1.result.columns, vec!["id", "title"]);
         assert_eq!(r1.result.records.len(), 1);
         assert_eq!(r1.result.records[0].get("id"), Some(&Value::BigInt(2)));
@@ -5775,9 +5771,7 @@ mod tests {
             let value = star.result.records[0].get(key).expect("public field");
             assert_eq!(r1.result.records[0].get(key), Some(value), "{key}");
         }
-        let r2 = rt
-            .execute_query_with_params(sql, &[Value::Integer(3)])
-            .expect("param integer coerced");
+        let r2 = rt.exec_params(sql, &[Value::Integer(3)]);
         assert_eq!(
             r2.result.records[0].get("title"),
             Some(&Value::text("gamma"))
@@ -5788,29 +5782,21 @@ mod tests {
             lit.result.records[0].get("title"),
             Some(&Value::text("alpha"))
         );
-        let null_res = rt
-            .execute_query_with_params(sql, &[Value::Null])
-            .expect("null param");
+        let null_res = rt.exec_params(sql, &[Value::Null]);
         assert!(null_res.result.records.is_empty());
-        let miss = rt
-            .execute_query_with_params(sql, &[Value::BigInt(999)])
-            .expect("miss");
+        let miss = rt.exec_params(sql, &[Value::BigInt(999)]);
         assert!(miss.result.records.is_empty());
         crate::runtime::mvcc::set_current_connection_id(910_001);
         rt.exec("BEGIN");
         rt.exec("UPDATE fp_items SET title = 'beta-tx' WHERE id = 2");
-        let own = rt
-            .execute_query_with_params(sql, &[Value::BigInt(2)])
-            .expect("own tx read");
+        let own = rt.exec_params(sql, &[Value::BigInt(2)]);
         assert_eq!(
             own.result.records[0].get("title"),
             Some(&Value::text("beta-tx"))
         );
 
         crate::runtime::mvcc::set_current_connection_id(910_002);
-        let other = rt
-            .execute_query_with_params(sql, &[Value::BigInt(2)])
-            .expect("other read");
+        let other = rt.exec_params(sql, &[Value::BigInt(2)]);
         assert_eq!(
             other.result.records[0].get("title"),
             Some(&Value::text("beta"))
@@ -5841,10 +5827,7 @@ mod tests {
             "CREATE TABLE gb_items (id BIGINT PRIMARY KEY, org_id BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)",
         );
         let dup_batch = rt
-            .execute_query(
-                "INSERT INTO gb_items (id, org_id, score) VALUES (1, 1, 10.0), (1, 2, 20.0)",
-            )
-            .expect_err("duplicate in batch must fail");
+            .exec_err("INSERT INTO gb_items (id, org_id, score) VALUES (1, 1, 10.0), (1, 2, 20.0)");
         assert!(
             dup_batch
                 .to_string()
@@ -5864,9 +5847,8 @@ mod tests {
                 vals.join(", ")
             ));
         }
-        let dup_existing = rt
-            .execute_query("INSERT INTO gb_items (id, org_id, score) VALUES (500, 1, 99.0)")
-            .expect_err("duplicate against existing must fail");
+        let dup_existing =
+            rt.exec_err("INSERT INTO gb_items (id, org_id, score) VALUES (500, 1, 99.0)");
         assert!(
             dup_existing.to_string().to_lowercase().contains("unique")
                 || dup_existing.to_string().to_lowercase().contains("primary"),
@@ -6552,12 +6534,10 @@ mod tests {
                             hits_r.fetch_add(1, Ordering::Relaxed);
                             r.expect("fast read ok")
                         }
-                        None => rt_r
-                            .execute_query_with_params(
-                                "SELECT id, balance FROM accounts WHERE id = $1",
-                                &[Value::Integer(id)],
-                            )
-                            .expect("fallback read ok"),
+                        None => rt_r.exec_params(
+                            "SELECT id, balance FROM accounts WHERE id = $1",
+                            &[Value::Integer(id)],
+                        ),
                     };
                     assert_eq!(
                         res.result.records.len(),
@@ -6650,12 +6630,10 @@ mod tests {
         let rt = RedDBRuntime::in_memory().expect("in_memory");
         rt.exec("CREATE TABLE fast_orders (id BIGINT PRIMARY KEY, amount BIGINT, status TEXT)");
         let sql = "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3)";
-        let first = rt
-            .execute_query_with_params(
-                sql,
-                &[Value::Integer(1), Value::Integer(500), Value::text("paid")],
-            )
-            .expect("first fast param insert");
+        let first = rt.exec_params(
+            sql,
+            &[Value::Integer(1), Value::Integer(500), Value::text("paid")],
+        );
         assert_eq!(first.affected_rows, 1);
         assert_eq!(first.engine, "runtime-dml-fast");
         let dup = rt.execute_query_with_params(
@@ -6664,12 +6642,10 @@ mod tests {
         );
         assert!(dup.is_err(), "duplicate primary key must be rejected");
 
-        let second = rt
-            .execute_query_with_params(
-                sql,
-                &[Value::Integer(2), Value::Integer(750), Value::text("open")],
-            )
-            .expect("second fast param insert");
+        let second = rt.exec_params(
+            sql,
+            &[Value::Integer(2), Value::Integer(750), Value::text("open")],
+        );
         assert_eq!(second.affected_rows, 1);
         assert_eq!(second.engine, "runtime-dml-fast");
 
@@ -6694,12 +6670,10 @@ mod tests {
         );
         let bad_params = rt.execute_query_with_params(sql, &[Value::Integer(4)]);
         assert!(bad_params.is_err());
-        let with_ret = rt
-            .execute_query_with_params(
-                "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3) RETURNING id",
-                &[Value::Integer(4), Value::Integer(123), Value::text("new")],
-            )
-            .expect("returning insert");
+        let with_ret = rt.exec_params(
+            "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3) RETURNING id",
+            &[Value::Integer(4), Value::Integer(123), Value::text("new")],
+        );
         assert_eq!(with_ret.engine, "runtime-dml");
         assert_eq!(with_ret.result.records.len(), 1);
     }
@@ -6717,17 +6691,15 @@ mod tests {
             "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT, payload TEXT)",
         );
         let sql = "INSERT INTO accounts (id, tenant, balance, payload) VALUES ($1, $2, $3, $4)";
-        let warm = rt
-            .execute_query_with_params(
-                sql,
-                &[
-                    Value::Integer(0),
-                    Value::text("t0"),
-                    Value::Integer(100),
-                    Value::text("seed"),
-                ],
-            )
-            .expect("warm insert");
+        let warm = rt.exec_params(
+            sql,
+            &[
+                Value::Integer(0),
+                Value::text("t0"),
+                Value::Integer(100),
+                Value::text("seed"),
+            ],
+        );
         assert_eq!(warm.engine, "runtime-dml-fast");
         let fsyncs_before = rt.db().store().wal_fsync_count();
 
@@ -6742,17 +6714,15 @@ mod tests {
                 barrier_w.wait();
                 for i in 0..ROWS_PER_WORKER {
                     let id = (w * 1000 + i + 1) as i64;
-                    let res = rt_w
-                        .execute_query_with_params(
-                            sql,
-                            &[
-                                Value::Integer(id),
-                                Value::text(format!("tenant-{w}")),
-                                Value::Integer(id * 10),
-                                Value::text("x".repeat(64)),
-                            ],
-                        )
-                        .expect("concurrent fast param insert");
+                    let res = rt_w.exec_params(
+                        sql,
+                        &[
+                            Value::Integer(id),
+                            Value::text(format!("tenant-{w}")),
+                            Value::Integer(id * 10),
+                            Value::text("x".repeat(64)),
+                        ],
+                    );
                     assert_eq!(res.affected_rows, 1);
                     assert_eq!(res.engine, "runtime-dml-fast");
                 }
@@ -6789,12 +6759,10 @@ mod tests {
         let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
         rt.exec("CREATE TABLE race_items (id BIGINT PRIMARY KEY, worker TEXT, payload TEXT)");
         let sql = "INSERT INTO race_items (id, worker, payload) VALUES ($1, $2, $3)";
-        let warm = rt
-            .execute_query_with_params(
-                sql,
-                &[Value::Integer(0), Value::text("seed"), Value::text("ok")],
-            )
-            .expect("warm insert");
+        let warm = rt.exec_params(
+            sql,
+            &[Value::Integer(0), Value::text("seed"), Value::text("ok")],
+        );
         assert_eq!(warm.engine, "runtime-dml-fast");
 
         const WORKERS: usize = 8;
@@ -6881,7 +6849,7 @@ mod tests {
             "CREATE TABLE ledger_items (id BIGINT PRIMARY KEY, acct TEXT, amount BIGINT, memo TEXT)",
         );
         let sql = "INSERT INTO ledger_items (id, acct, amount, memo) VALUES ($1, $2, $3, $4)";
-        rt.execute_query_with_params(
+        rt.exec_params(
             sql,
             &[
                 Value::Integer(0),
@@ -6889,8 +6857,7 @@ mod tests {
                 Value::Integer(1),
                 Value::text("seed"),
             ],
-        )
-        .expect("warm insert");
+        );
         let fsyncs_before = rt.db().store().wal_fsync_count();
 
         const WORKERS: usize = 8;
@@ -6904,17 +6871,15 @@ mod tests {
                 barrier_w.wait();
                 for i in 0..ROWS_PER_WORKER {
                     let id = (w * 1000 + i + 1) as i64;
-                    let res = rt_w
-                        .execute_query_with_params(
-                            sql,
-                            &[
-                                Value::Integer(id),
-                                Value::text(format!("acct-{w}")),
-                                Value::Integer(id * 7),
-                                Value::text("memo-payload-data"),
-                            ],
-                        )
-                        .expect("insert");
+                    let res = rt_w.exec_params(
+                        sql,
+                        &[
+                            Value::Integer(id),
+                            Value::text(format!("acct-{w}")),
+                            Value::Integer(id * 7),
+                            Value::text("memo-payload-data"),
+                        ],
+                    );
                     assert_eq!(res.affected_rows, 1);
                     assert_eq!(res.engine, "runtime-dml-fast");
                 }
@@ -7005,11 +6970,9 @@ mod tests {
             r3.result.records[0].get("score"),
             Some(&Value::Float(-125.0))
         );
-        let dup = rt
-            .execute_query(
-                "INSERT INTO lit_batch (id, score, active, note) VALUES (50, 1.0, TRUE, 'dup')",
-            )
-            .expect_err("duplicate PK must fail");
+        let dup = rt.exec_err(
+            "INSERT INTO lit_batch (id, score, active, note) VALUES (50, 1.0, TRUE, 'dup')",
+        );
         assert!(
             dup.to_string().to_lowercase().contains("unique")
                 || dup.to_string().to_lowercase().contains("primary"),
@@ -7024,11 +6987,9 @@ mod tests {
         let subset_res = rt.exec("INSERT INTO lit_batch (id, note) VALUES (103, 'subset')");
         assert_eq!(subset_res.affected_rows, 1);
         assert_ne!(subset_res.engine, "runtime-dml-fast");
-        let expr_err = rt
-            .execute_query(
-                "INSERT INTO lit_batch (id, score, active, note) VALUES (104, 10.0 + 2.5, TRUE, 'x')",
-            )
-            .expect_err("non-literal expression falls back to RQL parser");
+        let expr_err = rt.exec_err(
+            "INSERT INTO lit_batch (id, score, active, note) VALUES (104, 10.0 + 2.5, TRUE, 'x')",
+        );
         assert!(
             expr_err.to_string().contains("Parse error"),
             "unexpected expr err: {expr_err}"
@@ -7061,15 +7022,14 @@ mod tests {
         let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
         rt.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, val BIGINT, note TEXT)");
         for id in 1..=16_i64 {
-            rt.execute_query_with_params(
+            rt.exec_params(
                 "INSERT INTO accounts (id, val, note) VALUES ($1, $2, $3)",
                 &[
                     Value::Integer(id),
                     Value::Integer(0),
                     Value::Text("seed".into()),
                 ],
-            )
-            .expect("seed row");
+            );
         }
         let fsyncs_before = rt.db().store().wal_fsync_count();
         const WORKERS: usize = 8;
@@ -7083,11 +7043,10 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 barrier_c.wait();
                 for r in 1..=ROUNDS {
-                    rt_c.execute_query_with_params(
+                    rt_c.exec_params(
                         "UPDATE accounts SET val = $1 WHERE id = $2",
                         &[Value::Integer(r as i64), Value::Integer(pk)],
-                    )
-                    .expect("distinct pk update");
+                    );
                 }
             }));
         }
@@ -7108,12 +7067,10 @@ mod tests {
         }
         for w in 0..WORKERS {
             let pk = (w + 1) as i64;
-            let res = rt
-                .execute_query_with_params(
-                    "SELECT val FROM accounts WHERE id = $1",
-                    &[Value::Integer(pk)],
-                )
-                .expect("select updated row");
+            let res = rt.exec_params(
+                "SELECT val FROM accounts WHERE id = $1",
+                &[Value::Integer(pk)],
+            );
             assert_eq!(
                 res.result.records[0].get("val"),
                 Some(&Value::BigInt(ROUNDS as i64))
@@ -7189,11 +7146,10 @@ mod tests {
                                 while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
                                     let target_id = i % 200;
                                     let res = rt_c
-                                        .execute_query_with_params(
+                                        .exec_params(
                                             "SELECT id, tenant, balance FROM accounts WHERE id = $1",
                                             &[Value::Integer(target_id)],
-                                        )
-                                        .expect("point read must succeed");
+                                        );
                                     assert_eq!(
                                         res.result.records.len(),
                                         1,
@@ -7236,15 +7192,14 @@ mod tests {
                                 let base_id = 1_000 + (w as i64) * 100;
                                 for j in 0..SINGLE_PER_WRITER as i64 {
                                     let id = base_id + j;
-                                    rt_c.execute_query_with_params(
+                                    rt_c.exec_params(
                                         "INSERT INTO accounts (id, tenant, balance) VALUES ($1, $2, $3)",
                                         &[
                                             Value::Integer(id),
                                             Value::Text(format!("t{}", id % 10).into()),
                                             Value::Integer(id * 10),
                                         ],
-                                    )
-                                    .expect("single write");
+                                    );
                                 }
                                 let batch_base = base_id + SINGLE_PER_WRITER as i64;
                                 let mut tuples = Vec::with_capacity(25);
@@ -7273,11 +7228,10 @@ mod tests {
                 assert!(reads_done.load(Ordering::Relaxed) > 0);
                 for id in 0..200_i64 {
                     let res = rt
-                        .execute_query_with_params(
+                        .exec_params(
                             "SELECT id, tenant, balance FROM accounts WHERE id = $1",
                             &[Value::Integer(id)],
-                        )
-                        .expect("post-checkpoint read seed");
+                        );
                     assert_eq!(res.result.records.len(), 1, "missing seed row id={id}");
                 }
                 for w in 0..WRITERS {
@@ -7285,11 +7239,10 @@ mod tests {
                     for j in 0..(SINGLE_PER_WRITER as i64 + 25) {
                         let id = base_id + j;
                         let res = rt
-                            .execute_query_with_params(
+                            .exec_params(
                                 "SELECT id, tenant, balance FROM accounts WHERE id = $1",
                                 &[Value::Integer(id)],
-                            )
-                            .expect("post-checkpoint read writer row");
+                            );
                         assert_eq!(res.result.records.len(), 1, "missing writer row id={id}");
                     }
                 }
@@ -7321,9 +7274,7 @@ mod tests {
                 "INSERT INTO items (id, grp, note) VALUES {}",
                 placeholders.join(", ")
             );
-            let res = rt
-                .execute_query_with_params(&sql, &params)
-                .expect("multi-row param insert");
+            let res = rt.exec_params(&sql, &params);
             assert_eq!(res.engine, "runtime-dml-fast");
             assert_eq!(res.affected_rows, 20);
         }
@@ -7384,15 +7335,14 @@ mod tests {
                         "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, balance BIGINT NOT NULL)",
                     );
                     for id in 0..ROWS {
-                        rt.execute_query_with_params(
+                        rt.exec_params(
                             "INSERT INTO accounts (id, tenant, balance) VALUES ($1, $2, $3)",
                             &[
                                 Value::Integer(id),
                                 Value::Text(format!("t{}", id % 8).into()),
                                 Value::Integer(1_000),
                             ],
-                        )
-                        .expect("seed");
+                        );
                     }
                     assert!(
                         rt.resolve_fast_param_update_plan(
@@ -7402,11 +7352,10 @@ mod tests {
                         "FastParamUpdatePlan must compile for accounts"
                     );
                     let param_probe = rt
-                        .execute_query_with_params(
+                        .exec_params(
                             "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
                             &[Value::Integer(1), Value::Integer(0)],
-                        )
-                        .expect("param fast update");
+                        );
                     assert_eq!(param_probe.engine, "runtime-dml-fast");
                     assert_eq!(param_probe.affected_rows, 1);
 
@@ -7434,11 +7383,10 @@ mod tests {
                                     while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
                                         let id = i % ROWS;
                                         let res = rt_c
-                                            .execute_query_with_params(
+                                            .exec_params(
                                                 "SELECT id, tenant, balance FROM accounts WHERE id = $1",
                                                 &[Value::Integer(id)],
-                                            )
-                                            .expect("concurrent point read");
+                                            );
                                         assert_eq!(
                                             res.result.records.len(),
                                             1,
@@ -7478,11 +7426,10 @@ mod tests {
                                         };
                                         if w % 2 == 0 {
                                             let res = rt_c
-                                                .execute_query_with_params(
+                                                .exec_params(
                                                     "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
                                                     &[Value::Integer(1), Value::Integer(id)],
-                                                )
-                                                .expect("concurrent param update");
+                                                );
                                             assert_eq!(res.affected_rows, 1);
                                         } else {
                                             let res = rt_c
@@ -7518,19 +7465,17 @@ mod tests {
                     assert_eq!(total, expected_sum, "lost update detected under concurrency");
                     rt.checkpoint().expect("checkpoint");
                     let post_ckpt = rt
-                        .execute_query_with_params(
+                        .exec_params(
                             "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
                             &[Value::Integer(10), Value::Integer(5)],
-                        )
-                        .expect("post-checkpoint fast update");
+                        );
                     assert_eq!(post_ckpt.engine, "runtime-dml-fast");
                     assert_eq!(post_ckpt.affected_rows, 1);
                     let read_after = rt
-                        .execute_query_with_params(
+                        .exec_params(
                             "SELECT id, balance FROM accounts WHERE id = $1",
                             &[Value::Integer(5)],
-                        )
-                        .expect("post-checkpoint point read");
+                        );
                     assert_eq!(read_after.result.records.len(), 1);
                 }
                 let reopened = RedDBRuntime::with_options(options).expect("reopen");
@@ -7619,8 +7564,7 @@ mod tests {
                                                 placeholders.join(", ")
                                             );
                                             let res = rt_c
-                                                .execute_query_with_params(&sql, &params)
-                                                .expect("param batch");
+                                                .exec_params(&sql, &params);
                                             assert_eq!(res.affected_rows, BATCH_SIZE as u64);
                                         }
                                     }
@@ -7694,11 +7638,10 @@ mod tests {
                     );
                     for id in (0..EXPECTED_UNIQUE).step_by(17) {
                         let res = rt
-                            .execute_query_with_params(
+                            .exec_params(
                                 "SELECT id, amount FROM events WHERE id = $1",
                                 &[Value::Integer(id)],
-                            )
-                            .expect("point read");
+                            );
                         assert_eq!(res.result.records.len(), 1, "missing batch row id={id}");
                         assert_eq!(
                             res.result.records[0].get("amount"),
@@ -7730,30 +7673,25 @@ mod tests {
         );
         rt.exec("CREATE INDEX idx_acct_tenant ON acct (tenant)");
         rt.exec("INSERT INTO acct (id, tenant, balance) VALUES (1, 'alpha', 100)");
-        let upd_idx = rt
-            .execute_query_with_params(
-                "UPDATE acct SET tenant = $1 WHERE id = $2",
-                &[Value::Text("beta".into()), Value::Integer(1)],
-            )
-            .expect("indexed col update");
+        let upd_idx = rt.exec_params(
+            "UPDATE acct SET tenant = $1 WHERE id = $2",
+            &[Value::Text("beta".into()), Value::Integer(1)],
+        );
         assert_eq!(upd_idx.affected_rows, 1);
         let by_old = rt.exec("SELECT id FROM acct WHERE tenant = 'alpha'");
         assert_eq!(by_old.result.records.len(), 0);
         let by_new = rt.exec("SELECT id FROM acct WHERE tenant = 'beta'");
         assert_eq!(by_new.result.records.len(), 1);
         rt.exec("BEGIN");
-        rt.execute_query_with_params(
+        rt.exec_params(
             "UPDATE acct SET balance = balance + $1 WHERE id = $2",
             &[Value::Integer(500), Value::Integer(1)],
-        )
-        .expect("tx update");
+        );
         rt.exec("ROLLBACK");
-        let after_rb = rt
-            .execute_query_with_params(
-                "SELECT balance FROM acct WHERE id = $1",
-                &[Value::Integer(1)],
-            )
-            .expect("after rollback");
+        let after_rb = rt.exec_params(
+            "SELECT balance FROM acct WHERE id = $1",
+            &[Value::Integer(1)],
+        );
         assert_eq!(
             after_rb.result.records[0].get("balance"),
             Some(&Value::BigInt(100))
@@ -7766,31 +7704,25 @@ mod tests {
             .is_err(),
             "NOT NULL violation must fail"
         );
-        let ret = rt
-            .execute_query_with_params(
-                "UPDATE acct SET balance = balance + $1 WHERE id = $2 RETURNING id, balance",
-                &[Value::Integer(25), Value::Integer(1)],
-            )
-            .expect("returning update");
+        let ret = rt.exec_params(
+            "UPDATE acct SET balance = balance + $1 WHERE id = $2 RETURNING id, balance",
+            &[Value::Integer(25), Value::Integer(1)],
+        );
         assert_eq!(ret.result.records.len(), 1);
         assert_eq!(
             ret.result.records[0].get("balance"),
             Some(&Value::BigInt(125))
         );
         rt.exec("ALTER TABLE acct ADD COLUMN note TEXT");
-        let after_ddl = rt
-            .execute_query_with_params(
-                "UPDATE acct SET balance = balance - $1 WHERE id = $2",
-                &[Value::Integer(5), Value::Integer(1)],
-            )
-            .expect("post-ddl update");
+        let after_ddl = rt.exec_params(
+            "UPDATE acct SET balance = balance - $1 WHERE id = $2",
+            &[Value::Integer(5), Value::Integer(1)],
+        );
         assert_eq!(after_ddl.affected_rows, 1);
-        let final_row = rt
-            .execute_query_with_params(
-                "SELECT balance FROM acct WHERE id = $1",
-                &[Value::Integer(1)],
-            )
-            .expect("final read");
+        let final_row = rt.exec_params(
+            "SELECT balance FROM acct WHERE id = $1",
+            &[Value::Integer(1)],
+        );
         assert_eq!(
             final_row.result.records[0].get("balance"),
             Some(&Value::BigInt(120))
@@ -8688,10 +8620,9 @@ mod tests {
                         "[B35a {label}] batches={total_batches} w={workers} rows/s={rows_per_s:.0} elapsed={elapsed:.3}s p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms | backing={backing_before}->{backing_after} ckpts={ckpts} rdb={rdb_mb:.1}MB republished={republished:?}"
                     );
                     let dup_err = rt
-                        .execute_query(&format!(
+                        .exec_err(&format!(
                             "INSERT INTO accounts (id, tenant, balance, payload) VALUES (42,'t-00',1,'{payload}'),(999998,'t-01',2,'{payload}')"
-                        ))
-                        .expect_err("duplicate PK against published base must fail");
+                        ));
                     assert!(
                         dup_err.to_string().to_lowercase().contains("duplicate")
                             || dup_err.to_string().to_lowercase().contains("unique")
@@ -8720,11 +8651,10 @@ mod tests {
                     let last_id = expected_total as i64;
                     for check_id in [42i64, last_id] {
                         let pt = rt
-                            .execute_query_with_params(
+                            .exec_params(
                                 "SELECT id, tenant FROM accounts WHERE id = $1",
                                 &[Value::Integer(check_id)],
-                            )
-                            .expect("point lookup");
+                            );
                         assert_eq!(
                             pt.result.records.len(),
                             1,
@@ -8891,8 +8821,7 @@ mod tests {
                                                     placeholders.join(", ")
                                                 );
                                                 let res = rt_c
-                                                    .execute_query_with_params(&sql, &params)
-                                                    .expect("wave2 param batch");
+                                                    .exec_params(&sql, &params);
                                                 assert_eq!(res.affected_rows, 100);
                                             }
                                         }
@@ -9027,9 +8956,7 @@ mod tests {
                 );
                 let t0 = std::time::Instant::now();
                 for _ in 0..100 {
-                    let r = runtime
-                        .execute_query_with_params(query, &[Value::Integer(1)])
-                        .expect("exec");
+                    let r = runtime.exec_params(query, &[Value::Integer(1)]);
                     assert_eq!(r.result.records.len(), 1);
                     assert_eq!(r.result.records[0].get("id"), Some(&Value::Integer(1)));
                     assert_eq!(r.result.records[0].get("grp"), Some(&Value::Integer(1)));
@@ -9122,11 +9049,10 @@ mod tests {
                 ));
             }
             let big = "Z".repeat(80 * 1024);
-            rt.execute_query_with_params(
+            rt.exec_params(
                 "INSERT INTO items (id, grp, payload) VALUES ($1, $2, $3)",
                 &[Value::Integer(5000), Value::Integer(5000), Value::text(big)],
-            )
-            .expect("insert oversized");
+            );
             rt.checkpoint().expect("checkpoint");
         }
 
@@ -9278,17 +9204,15 @@ mod tests {
         reset_fast_param_insert_test_counters();
         rt.exec("BEGIN");
         for i in 1..=100i64 {
-            let res = rt
-                .execute_query_with_params(
-                    insert_sql,
-                    &[
-                        Value::Integer(i),
-                        Value::text(format!("key-{i:03}")),
-                        Value::text(format!("val-{i:03}")),
-                        Value::Integer(i * 10),
-                    ],
-                )
-                .expect("fast insert in tx");
+            let res = rt.exec_params(
+                insert_sql,
+                &[
+                    Value::Integer(i),
+                    Value::text(format!("key-{i:03}")),
+                    Value::text(format!("val-{i:03}")),
+                    Value::Integer(i * 10),
+                ],
+            );
             assert_eq!(res.affected_rows, 1);
             assert_eq!(res.engine, "runtime-dml-fast");
         }
@@ -9340,17 +9264,15 @@ mod tests {
         reset_fast_param_insert_test_counters();
         rt2.exec("BEGIN");
         for i in 101..=200i64 {
-            let res = rt2
-                .execute_query_with_params(
-                    insert_sql,
-                    &[
-                        Value::Integer(i),
-                        Value::text(format!("key-{i:03}")),
-                        Value::text(format!("val-{i:03}")),
-                        Value::Integer(i * 10),
-                    ],
-                )
-                .expect("post-reopen fast insert in tx");
+            let res = rt2.exec_params(
+                insert_sql,
+                &[
+                    Value::Integer(i),
+                    Value::text(format!("key-{i:03}")),
+                    Value::text(format!("val-{i:03}")),
+                    Value::Integer(i * 10),
+                ],
+            );
             assert_eq!(res.affected_rows, 1);
             assert_eq!(res.engine, "runtime-dml-fast");
         }
@@ -9389,16 +9311,14 @@ mod tests {
         reset_fast_param_insert_test_counters();
         rt.exec("BEGIN");
         for i in 1..=49i64 {
-            let res = rt
-                .execute_query_with_params(
-                    insert_sql,
-                    &[
-                        Value::Integer(i),
-                        Value::text(format!("c-{i}")),
-                        Value::Integer(i),
-                    ],
-                )
-                .expect("insert 1..=49");
+            let res = rt.exec_params(
+                insert_sql,
+                &[
+                    Value::Integer(i),
+                    Value::text(format!("c-{i}")),
+                    Value::Integer(i),
+                ],
+            );
             assert_eq!(res.engine, "runtime-dml-fast");
         }
         let err = rt
@@ -9443,35 +9363,32 @@ mod tests {
             "ROLLBACK must leave 0 rows"
         );
         rt.exec("BEGIN");
-        rt.execute_query_with_params(
+        rt.exec_params(
             insert_sql,
             &[
                 Value::Integer(10),
                 Value::text("kept-10"),
                 Value::Integer(100),
             ],
-        )
-        .expect("re-insert rolled-back PK 10");
+        );
         rt.exec("SAVEPOINT sp_a");
-        rt.execute_query_with_params(
+        rt.exec_params(
             insert_sql,
             &[
                 Value::Integer(20),
                 Value::text("discarded-20"),
                 Value::Integer(200),
             ],
-        )
-        .expect("insert under savepoint");
+        );
         rt.exec("ROLLBACK TO SAVEPOINT sp_a");
-        rt.execute_query_with_params(
+        rt.exec_params(
             insert_sql,
             &[
                 Value::Integer(20),
                 Value::text("kept-20"),
                 Value::Integer(202),
             ],
-        )
-        .expect("re-insert after savepoint rollback");
+        );
         rt.exec("COMMIT");
 
         let rows = rt.exec("SELECT id, code, val FROM entries ORDER BY id");
@@ -9513,18 +9430,14 @@ mod tests {
         let insert_sql = "INSERT INTO drift (id, val) VALUES ($1, $2)";
         reset_fast_param_insert_test_counters();
         rt.exec("BEGIN");
-        let r1 = rt
-            .execute_query_with_params(insert_sql, &[Value::Integer(1), Value::text("ok")])
-            .expect("initial insert");
+        let r1 = rt.exec_params(insert_sql, &[Value::Integer(1), Value::text("ok")]);
         assert_eq!(r1.engine, "runtime-dml-fast");
         rt.exec("COMMIT");
         assert_eq!(fast_param_insert_test_counters(), (1, 1));
         rt.exec("ALTER TABLE drift ADD COLUMN extra INTEGER DEFAULT 77");
         reset_fast_param_insert_test_counters();
         rt.exec("BEGIN");
-        let r2 = rt
-            .execute_query_with_params(insert_sql, &[Value::Integer(2), Value::text("after-alter")])
-            .expect("insert after alter");
+        let r2 = rt.exec_params(insert_sql, &[Value::Integer(2), Value::text("after-alter")]);
         assert_eq!(r2.engine, "runtime-dml-fast");
         rt.exec("COMMIT");
         assert_eq!(fast_param_insert_test_counters(), (1, 1));
@@ -9551,8 +9464,7 @@ mod tests {
             type_err.is_err(),
             "recreated table with INTEGER column must reject text"
         );
-        rt.execute_query_with_params(insert_sql, &[Value::Integer(1), Value::Integer(42)])
-            .expect("valid insert into recreated table");
+        rt.exec_params(insert_sql, &[Value::Integer(1), Value::Integer(42)]);
         let uniq_err =
             rt.execute_query_with_params(insert_sql, &[Value::Integer(2), Value::Integer(42)]);
         assert!(
@@ -9622,9 +9534,7 @@ mod tests {
         assert_eq!(nrows[0][0], Value::text("a2"));
         assert_eq!(nrows[0][1], Value::text("silver"));
         assert_eq!(fast_point_lookup_test_counters(), (2, 2));
-        let via_sql = rt
-            .execute_query_with_params(sql, &[Value::text("a2")])
-            .expect("sql param query");
+        let via_sql = rt.exec_params(sql, &[Value::text("a2")]);
         assert_eq!(via_sql.result.records.len(), 1);
         assert_eq!(
             via_sql.result.records[0].get("region"),
@@ -9652,12 +9562,10 @@ mod tests {
             "masked table must never compile fast-select token"
         );
         super::execution_context::set_anonymous_request(true);
-        let masked_res = rt
-            .execute_query_with_params(
-                "SELECT id, email FROM pii_guard WHERE id = $1",
-                &[Value::Integer(1)],
-            )
-            .expect("masked select");
+        let masked_res = rt.exec_params(
+            "SELECT id, email FROM pii_guard WHERE id = $1",
+            &[Value::Integer(1)],
+        );
         super::execution_context::set_anonymous_request(false);
         assert_ne!(
             masked_res.result.records[0].get("email"),

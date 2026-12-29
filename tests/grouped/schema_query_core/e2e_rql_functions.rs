@@ -1,10 +1,9 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn execute(runtime: &RedDBRuntime, source: &str) -> reddb::RuntimeQueryResult {
-    runtime
-        .execute_query(source)
-        .unwrap_or_else(|cause| panic!("{source}: {cause}"))
+    runtime.exec(source)
 }
 
 fn scalar(runtime: &RedDBRuntime, source: &str) -> Value {
@@ -44,12 +43,10 @@ fn pure_typed_parameters_expressions_and_injection_as_data() {
         "SELECT $1 * $2",
     );
     assert_eq!(scalar(&runtime, "CALL total(2 + 1, 4)"), Value::Integer(12));
-    let result = runtime
-        .execute_query_with_params(
-            "CALL total($1, $2)",
-            &[Value::Integer(7), Value::Integer(6)],
-        )
-        .expect("bound CALL");
+    let result = runtime.exec_params(
+        "CALL total($1, $2)",
+        &[Value::Integer(7), Value::Integer(6)],
+    );
     assert_eq!(
         result.result.records[0].get("value"),
         Some(&Value::Integer(42))
@@ -62,9 +59,7 @@ fn pure_typed_parameters_expressions_and_injection_as_data() {
         "SELECT $1",
     );
     let payload = "'; DROP FUNCTION total; SELECT '";
-    let result = runtime
-        .execute_query_with_params("CALL echo($1)", &[Value::text(payload)])
-        .expect("data");
+    let result = runtime.exec_params("CALL echo($1)", &[Value::text(payload)]);
     assert_eq!(
         result.result.records[0].get("value"),
         Some(&Value::text(payload))
@@ -253,10 +248,7 @@ fn invoker_execute_does_not_elevate_body_permissions() {
         .expect("attach");
     runtime.set_auth_store(Arc::clone(&store));
     set_current_auth_identity("alice".to_string(), Role::Read);
-    let denied = runtime
-        .execute_query("CALL lookup()")
-        .expect_err("EXECUTE cannot grant SELECT")
-        .to_string();
+    let denied = runtime.exec_err("CALL lookup()").to_string();
     clear_current_auth_identity();
     assert!(denied.contains("accounts"), "{denied}");
     let policy = reddb::auth::policies::Policy::from_json_str(r#"{"id":"invoke","version":1,"statements":[{"effect":"allow","actions":["execute"],"resources":["function:lookup"]},{"effect":"allow","actions":["select"],"resources":["table:accounts","table:accounts:*"]}]}"#).expect("policy");
@@ -541,9 +533,7 @@ fn budget_rows(runtime: &RedDBRuntime) {
 }
 
 fn exhausted(runtime: &RedDBRuntime, source: &str) {
-    let error = runtime
-        .execute_query(source)
-        .expect_err("CALL must fail instead of returning partial data");
+    let error = runtime.exec_err(source);
     assert!(
         error.to_string().contains("execution work_max exceeded"),
         "{source}: {error}"
@@ -688,9 +678,7 @@ fn zero_function_budget_is_rejected_without_opening_a_transaction() {
         "SELECT amount FROM accounts WHERE id = 1",
     );
     work_budget(&runtime, 0);
-    let error = runtime
-        .execute_query("CALL read_amount()")
-        .expect_err("zero is not unlimited");
+    let error = runtime.exec_err("CALL read_amount()");
     assert!(error.to_string().contains("must be positive"));
     execute(&runtime, "BEGIN");
     execute(&runtime, "ROLLBACK");

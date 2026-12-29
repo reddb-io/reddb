@@ -2372,7 +2372,7 @@ mod b109a_document_mvcc_tests {
             store
                 .test_fail_deferred_wal_append
                 .store(true, Ordering::Release);
-            let err = rt.execute_query(B138_INSERT).unwrap_err();
+            let err = rt.exec_err(B138_INSERT);
             assert!(
                 err.to_string()
                     .contains("injected deferred WAL append failure"),

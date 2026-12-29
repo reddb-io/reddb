@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -18,9 +21,7 @@ fn open(path: &Path) -> RedDBRuntime {
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn assert_indexes_match_the_table(runtime: &RedDBRuntime, when: &str) {
@@ -337,11 +338,9 @@ fn indexes_match_the_table_after_a_stop_during_the_removals() {
         );
         if let Some(single) = expected.values().find_map(|row| row.2.clone()) {
             assert_eq!(count(&runtime, &format!("single = '{single}'")), 1);
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO entries (id,single,n) VALUES (-1,'{single}',0)"
-                ))
-                .expect_err("the value exists already");
+            runtime.exec_err(&format!(
+                "INSERT INTO entries (id,single,n) VALUES (-1,'{single}',0)"
+            ));
         }
         runtime.graceful_shutdown(false).expect("close");
     }

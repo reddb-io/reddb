@@ -63,9 +63,7 @@ fn indexed_document_fields_filter_project_and_sort_with_or_without_body() {
              WHERE {prefix}items[0].price > 100 AND 'premium' = ANY({prefix}tags) \
              ORDER BY {prefix}customer.name"
         );
-        let page = rt
-            .execute_query(&sql)
-            .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        let page = rt.exec(&sql);
         let rows = &page.result.records;
         assert_eq!(rows.len(), 2, "{sql}: {rows:?}");
         for (row, name, sku, city) in [

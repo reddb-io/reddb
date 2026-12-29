@@ -187,9 +187,7 @@ fn analytics_views_never_appear_in_show_collections() {
     let view_names = ["g.communities", "g.components", "g.centrality"];
 
     for sql in ["SHOW COLLECTIONS", "SHOW COLLECTIONS INCLUDING INTERNAL"] {
-        let result = rt
-            .execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        let result = rt.exec(sql);
         let names: BTreeSet<String> = result
             .result
             .records
@@ -219,9 +217,7 @@ fn undeclared_output_is_a_clear_error() {
     rt.exec("CREATE GRAPH g WITH ANALYTICS (components)");
     make_node(&rt, "g", "x");
 
-    let err = rt
-        .execute_query("SELECT * FROM g.communities")
-        .expect_err("communities is not enabled");
+    let err = rt.exec_err("SELECT * FROM g.communities");
     let message = format!("{err:?}");
     assert!(
         message.contains("not enabled"),
@@ -230,9 +226,7 @@ fn undeclared_output_is_a_clear_error() {
 }
 
 fn run_view(rt: &RedDBRuntime, sql: &str) -> reddb::storage::query::UnifiedResult {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert_eq!(
         result.engine, "runtime-graph-analytics-view",
         "{sql} must route through the analytics-view executor"

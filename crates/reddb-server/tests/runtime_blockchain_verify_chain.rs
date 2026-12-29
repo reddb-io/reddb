@@ -131,9 +131,7 @@ fn failed_verify_blocks_new_inserts_until_admin_clears_flag() {
     let outcome = rt.verify_chain_for_collection("audit_log").unwrap();
     assert!(!outcome.ok);
     assert_eq!(outcome.first_bad_height, Some(1));
-    let err = rt
-        .execute_query("INSERT INTO audit_log (actor) VALUES ('charlie')")
-        .expect_err("expected lock");
+    let err = rt.exec_err("INSERT INTO audit_log (actor) VALUES ('charlie')");
     match err {
         RedDBError::InvalidOperation(msg) => {
             assert!(msg.starts_with("ChainIntegrityBroken:"), "got {msg}");

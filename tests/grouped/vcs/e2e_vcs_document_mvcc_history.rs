@@ -22,9 +22,7 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
 
 fn insert_doc(rt: &RedDBRuntime, collection: &str, a: i64) -> u64 {
     let sql = format!("INSERT INTO {collection} DOCUMENT VALUES ({{\"a\":{a}}}) RETURNING *");
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(&sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(rid)) => *rid,
@@ -60,9 +58,7 @@ fn live_a(rt: &RedDBRuntime, collection: &str, rid: u64) -> Option<i64> {
 }
 
 fn read_single_a(rt: &RedDBRuntime, sql: &str) -> Option<i64> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert!(
         result.result.records.len() <= 1,
         "read must resolve at most one visible version, got {} for `{sql}`",
@@ -165,9 +161,7 @@ fn concurrent_versioned_document_patch_conflicts_on_second_commit() {
     set_current_connection_id(60004);
     rt.exec("COMMIT");
     set_current_connection_id(60005);
-    let err = rt
-        .execute_query("COMMIT")
-        .expect_err("T2 commit must conflict");
+    let err = rt.exec_err("COMMIT");
     assert_conflict(&err);
     set_current_connection_id(60006);
     assert_eq!(

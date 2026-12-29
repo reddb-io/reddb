@@ -12,8 +12,7 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    rt.exec(sql);
 }
 
 fn count_for(samples: &[((String, String), u64)], queue: &str) -> u64 {
@@ -133,9 +132,7 @@ fn cancellation_path_increments_cancelled_counter() {
         registry.cancel_all();
     });
 
-    let err = rt
-        .execute_query("QUEUE READ qwt_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect_err("cancellation surfaces as Err");
+    let err = rt.exec_err("QUEUE READ qwt_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     canceler.join().unwrap();
     assert!(format!("{err}").to_lowercase().contains("wait"));
 
@@ -210,9 +207,7 @@ fn normal_wait_outcomes_do_not_emit_operator_events() {
         thread::sleep(Duration::from_millis(40));
         canceler_rt.queue_wait_registry().cancel_all();
     });
-    let _ = rt
-        .execute_query("QUEUE READ qwt_audit_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect_err("cancellation surfaces as Err");
+    let _ = rt.exec_err("QUEUE READ qwt_audit_cancel GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     canceler.join().unwrap();
     rt.queue_wait_registry().reset_cancelled();
 }

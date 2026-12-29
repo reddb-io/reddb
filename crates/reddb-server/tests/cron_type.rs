@@ -1,13 +1,14 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_file::{
     decode_published_database_header, FILE_CAPABILITY_CRON, PAGED_SUPERBLOCK_SLOT_SIZE,
 };
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn execute(runtime: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQueryResult {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+    runtime.exec(sql)
 }
 
 fn timestamp(iso: &str) -> Value {
@@ -26,10 +27,7 @@ fn occurrences_expand_filtered_rules_before_order_offset_and_limit() {
         timestamp("2026-11-01T06:45:00Z"),
     ];
     let sql = "SELECT id, cron_occurrences(schedule, $1, $2) AS at_time FROM bookings WHERE room = 7 ORDER BY at_time OFFSET 1";
-    let result = runtime
-        .execute_query_with_params(sql, &window)
-        .expect("expand the repeated hour")
-        .result;
+    let result = runtime.exec_params(sql, &window).result;
     assert_eq!(result.columns, ["id", "at_time"]);
     let rows = result.records;
     assert_eq!(rows.len(), 2, "{rows:?}");
@@ -45,11 +43,10 @@ fn occurrences_expand_filtered_rules_before_order_offset_and_limit() {
     );
 
     let limited = runtime
-        .execute_query_with_params(
+        .exec_params(
             "SELECT cron_occurrences(CRON('* * * * *'), $1, $2) AS t LIMIT 1 OFFSET 2",
             &window,
         )
-        .expect("source-free expansion")
         .result
         .records;
     assert_eq!(limited.len(), 1);
@@ -62,8 +59,7 @@ fn occurrences_expand_filtered_rules_before_order_offset_and_limit() {
         .execute_query_with_params(sql, &[window[1].clone(), window[0].clone()])
         .is_err());
     assert!(runtime
-        .execute_query_with_params(sql, &[window[0].clone(), window[0].clone()])
-        .expect("empty window")
+        .exec_params(sql, &[window[0].clone(), window[0].clone()])
         .result
         .records
         .is_empty());
@@ -72,13 +68,12 @@ fn occurrences_expand_filtered_rules_before_order_offset_and_limit() {
         "SET CONFIG stream.executor.max_materialized_rows = 2",
     );
     assert!(runtime.execute_query_with_params("SELECT cron_occurrences(schedule, $1, $2) AS t FROM bookings WHERE room = 7 ORDER BY t", &window).is_err());
-    let first = runtime.execute_query_with_params("SELECT cron_occurrences(schedule, $1, $2) AS t FROM bookings WHERE room = 8 ORDER BY t LIMIT 1", &window)
-        .expect("only the first occurrence of a dense rule is needed");
+    let first = runtime.exec_params("SELECT cron_occurrences(schedule, $1, $2) AS t FROM bookings WHERE room = 8 ORDER BY t LIMIT 1", &window);
     assert_eq!(first.result.records[0].get("t"), Some(&window[0]));
-    let outer = runtime.execute_query_with_params(
+    let outer = runtime.exec_params(
         "SELECT t FROM (SELECT cron_occurrences(schedule, $1, $2) AS t FROM bookings WHERE id = 1) AS agenda ORDER BY t DESC LIMIT 1",
         &window,
-    ).expect("query the expanded rows").result.records;
+    ).result.records;
     assert_eq!(outer.len(), 1);
     assert_eq!(outer[0].get("t"), Some(&timestamp("2026-11-01T06:30:00Z")));
 }
@@ -108,18 +103,10 @@ fn first_conflict_includes_carry_in_and_respects_visibility_and_updates() {
         window[1].clone(),
         timestamp("2026-11-26T22:00:00.001Z"),
     ];
-    let indexed = rt
-        .execute_query_with_params(indexed_sql, &bounds)
-        .expect("indexed conflict")
-        .result
-        .records;
+    let indexed = rt.exec_params(indexed_sql, &bounds).result.records;
     assert_eq!(indexed.len(), 1);
     assert_eq!(indexed[0].get("id"), Some(&Value::Integer(2)));
-    let rows = rt
-        .execute_query_with_params(sql, &window)
-        .expect("occupied across midnight")
-        .result
-        .records;
+    let rows = rt.exec_params(sql, &window).result.records;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
     assert_eq!(
@@ -134,12 +121,7 @@ fn first_conflict_includes_carry_in_and_respects_visibility_and_updates() {
         &rt,
         "UPDATE bookings SET schedule = '0 3 * * *' WHERE id = 2",
     );
-    assert!(rt
-        .execute_query_with_params(sql, &window)
-        .expect("free after rescheduling")
-        .result
-        .records
-        .is_empty());
+    assert!(rt.exec_params(sql, &window).result.records.is_empty());
 }
 
 #[test]
@@ -207,11 +189,10 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
     let start = timestamp("2026-11-27T12:14:59.999Z");
     let end = timestamp("2026-11-27T12:15:00.001Z");
     let projected = runtime
-        .execute_query_with_params(
+        .exec_params(
             "SELECT id, cron_overlaps(schedule, $1, $2) AS in_window FROM jobs ORDER BY id",
             &[start.clone(), end.clone()],
         )
-        .expect("project window membership")
         .result
         .records;
     assert_eq!(
@@ -222,12 +203,11 @@ fn cron_type_uses_column_default_and_filters_prepared_windows_after_reopen() {
     assert_eq!(projected[1].get("in_window"), Some(&Value::Boolean(false)));
     assert_eq!(projected[2].get("in_window"), Some(&Value::Null));
     let rows = runtime
-        .execute_query_with_params(
+        .exec_params(
             "SELECT id, schedule, cron_next(schedule, $1) AS first_occurrence FROM jobs \
          WHERE cron_overlaps(schedule, $1, $2) ORDER BY id",
             &[start, end],
         )
-        .expect("query a time window")
         .result
         .records;
     assert_eq!(rows.len(), 1);
@@ -325,11 +305,10 @@ fn cron_index_matches_the_scan_after_reopen_and_mutations() {
     );
     execute(&runtime, "INSERT INTO jobs (id, schedule) VALUES (1, '30 1 * * *'), (2, '45 1 * * *'), (3, NULL), (4, '30 5 * * * [UTC]'), (5, '30 1 5 * SUN')");
     let select = |rt: &RedDBRuntime, start: &str, end: &str| {
-        rt.execute_query_with_params(
+        rt.exec_params(
             "SELECT id FROM jobs WHERE cron_overlaps(schedule, $1, $2) ORDER BY id",
             &[timestamp(start), timestamp(end)],
         )
-        .expect("query window")
         .result
         .records
         .into_iter()
@@ -426,16 +405,14 @@ fn cron_index_prunes_selective_minutes_and_rechecks_cross_hour_windows() {
         .get("rid")
         .cloned()
         .expect("physical row");
-    let bounded = runtime
-        .execute_query_with_params(
-            "SELECT id FROM clock_slots WHERE rid = $3 AND cron_overlaps(schedule, $1, $2)",
-            &[
-                timestamp("2026-11-01T01:30:00Z"),
-                timestamp("2026-11-01T01:31:00Z"),
-                rid,
-            ],
-        )
-        .expect("row ID with calendar residual");
+    let bounded = runtime.exec_params(
+        "SELECT id FROM clock_slots WHERE rid = $3 AND cron_overlaps(schedule, $1, $2)",
+        &[
+            timestamp("2026-11-01T01:30:00Z"),
+            timestamp("2026-11-01T01:31:00Z"),
+            rid,
+        ],
+    );
     assert!(bounded.result.records.is_empty());
     let sql = "SELECT id FROM clock_slots WHERE cron_overlaps(schedule, $1, $2) ORDER BY id";
     for (a, b, expected) in [
@@ -446,9 +423,7 @@ fn cron_index_prunes_selective_minutes_and_rechecks_cross_hour_windows() {
             vec![118, 119, 120, 121],
         ),
     ] {
-        let result = runtime
-            .execute_query_with_params(sql, &[timestamp(a), timestamp(b)])
-            .expect("lookup");
+        let result = runtime.exec_params(sql, &[timestamp(a), timestamp(b)]);
         let ids: Vec<_> = result
             .result
             .records

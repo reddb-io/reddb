@@ -155,16 +155,12 @@ fn rql_resolve_conflict_reaches_port() {
     let rt = rt();
     set_current_connection_id(7);
     commit(&rt, 7, "root");
-    let theirs = rt
-        .execute_query("RESOLVE CONFLICT 'missing/1' USING THEIRS")
-        .expect_err("no such conflict");
+    let theirs = rt.exec_err("RESOLVE CONFLICT 'missing/1' USING THEIRS");
     assert!(
         format!("{theirs}").to_lowercase().contains("not found"),
         "expected not-found error, got `{theirs}`"
     );
-    let ours = rt
-        .execute_query("RESOLVE CONFLICT 'missing/2' USING OURS")
-        .expect_err("no such conflict");
+    let ours = rt.exec_err("RESOLVE CONFLICT 'missing/2' USING OURS");
     assert!(
         format!("{ours}").to_lowercase().contains("not found"),
         "expected not-found error, got `{ours}`"

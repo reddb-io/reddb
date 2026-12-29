@@ -316,10 +316,7 @@ mod tests {
     fn every_join_with_a_limit_returns_a_part_of_the_answer_without_it() {
         let runtime = runtime();
         let answer = |sql: &str| {
-            let result = runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-                .result;
+            let result = runtime.exec(sql).result;
             result
                 .records
                 .iter()

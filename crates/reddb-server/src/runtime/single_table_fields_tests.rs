@@ -4,9 +4,7 @@ use reddb_types::Value;
 fn runtime(beside: bool) -> RedDBRuntime {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     let run = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     };
     run("CREATE DOCUMENT docs");
     run("CREATE TABLE cells (id INTEGER, n INTEGER, info JSON)");
@@ -32,9 +30,7 @@ fn runtime(beside: bool) -> RedDBRuntime {
 }
 
 fn numbers(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<i64> {
-    let found = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let found = runtime.exec(sql);
     let number = |value: Option<&Value>| match value {
         Some(Value::Integer(n) | Value::BigInt(n)) => *n,
         Some(Value::UnsignedInteger(n)) => *n as i64,

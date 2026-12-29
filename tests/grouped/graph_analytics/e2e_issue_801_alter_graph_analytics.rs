@@ -13,9 +13,7 @@ fn add_then_drop_analytics_round_trips_the_view() {
     let rt = db.open_runtime();
     rt.exec("CREATE GRAPH g");
     build_two_clusters(&rt);
-    let err = rt
-        .execute_query("SELECT * FROM g.communities")
-        .expect_err("communities not enabled yet");
+    let err = rt.exec_err("SELECT * FROM g.communities");
     assert!(
         format!("{err:?}").contains("not enabled"),
         "expected not-enabled error before ADD, got: {err:?}"
@@ -29,9 +27,7 @@ fn add_then_drop_analytics_round_trips_the_view() {
     rt.exec("ALTER GRAPH g DROP ANALYTICS communities");
     assert!(enabled_outputs(&rt).is_empty(), "config emptied after drop");
 
-    let err = rt
-        .execute_query("SELECT * FROM g.communities")
-        .expect_err("communities no longer enabled");
+    let err = rt.exec_err("SELECT * FROM g.communities");
     assert!(
         format!("{err:?}").contains("not enabled"),
         "expected not-enabled error after DROP, got: {err:?}"
@@ -63,9 +59,7 @@ fn drop_absent_analytics_is_a_clear_error() {
     let rt = db.open_runtime();
     rt.exec("CREATE GRAPH g WITH ANALYTICS (components)");
 
-    let err = rt
-        .execute_query("ALTER GRAPH g DROP ANALYTICS communities")
-        .expect_err("communities was never enabled");
+    let err = rt.exec_err("ALTER GRAPH g DROP ANALYTICS communities");
     let message = format!("{err:?}");
     assert!(
         message.contains("not enabled"),
@@ -106,9 +100,7 @@ fn alter_graph_analytics_rejects_non_graph_collection() {
     let db = PersistentDbPath::new("issue_801_non_graph");
     let rt = db.open_runtime();
     rt.exec("CREATE TABLE t (id INT)");
-    let err = rt
-        .execute_query("ALTER GRAPH t ADD ANALYTICS (communities)")
-        .expect_err("t is not a graph");
+    let err = rt.exec_err("ALTER GRAPH t ADD ANALYTICS (communities)");
     assert!(
         format!("{err:?}").contains("not a graph"),
         "expected not-a-graph error, got: {err:?}"
@@ -130,9 +122,7 @@ fn enabled_outputs(rt: &RedDBRuntime) -> Vec<AnalyticsOutput> {
 }
 
 fn run_view(rt: &RedDBRuntime, sql: &str) -> reddb::storage::query::UnifiedResult {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert_eq!(
         result.engine, "runtime-graph-analytics-view",
         "{sql} must route through the analytics-view executor"

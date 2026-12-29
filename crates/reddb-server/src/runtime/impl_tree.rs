@@ -2006,11 +2006,7 @@ mod tests {
         for (number, (command, tenancy, policy)) in cases.into_iter().enumerate() {
             for (rule, works) in [("tenancy", tenancy), ("policy", policy)] {
                 let t = format!("{rule}_{number}");
-                let run = |sql: &str| {
-                    runtime
-                        .execute_query(sql)
-                        .unwrap_or_else(|error| panic!("{sql}: {error}"))
-                };
+                let run = |sql: &str| runtime.exec(sql);
                 let id = |sql: &str, column: &str| match run(sql).result.records[0].get(column) {
                     Some(Value::UnsignedInteger(id)) => *id,
                     other => panic!("{sql}: {other:?}"),
@@ -2060,8 +2056,7 @@ mod tests {
                     .execute_query(&sql)
                     .map_err(|error| error.to_string());
                 let missing = runtime
-                    .execute_query(&format!("TREE DELETE {t}.org NODE 999999999"))
-                    .unwrap_err()
+                    .exec_err(&format!("TREE DELETE {t}.org NODE 999999999"))
                     .to_string();
                 let shown = ["TREE VALIDATE {t}.org", "TREE REBALANCE {t}.org DRY RUN"]
                     .map(|sql| format!("{:?}", run(&sql.replace("{t}", &t)).result.records));
@@ -2100,10 +2095,7 @@ mod tests {
     }
 
     fn number(runtime: &RedDBRuntime, sql: &str, column: &str) -> u64 {
-        let result = runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-            .result;
+        let result = runtime.exec(sql).result;
         match result.records[0].get(column) {
             Some(Value::UnsignedInteger(number)) => *number,
             other => panic!("{sql}: {other:?}"),
@@ -2112,11 +2104,7 @@ mod tests {
 
     fn shape(runtime: &RedDBRuntime, graph: &str) -> (Option<Vec<String>>, Vec<String>) {
         let show = |sql: String| {
-            let records = runtime
-                .execute_query(&sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-                .result
-                .records;
+            let records = runtime.exec(&sql).result.records;
             let mut rows: Vec<_> = records
                 .iter()
                 .map(|row| {
@@ -2390,11 +2378,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("directory");
         let options = RedDBOptions::persistent(directory.path().join("places.rdb"));
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        let run = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        };
+        let run = |sql: &str| runtime.exec(sql);
         let number = |sql: &str, column: &str| match run(sql).result.records[0].get(column) {
             Some(Value::UnsignedInteger(number)) => *number,
             other => panic!("{sql}: {other:?}"),
@@ -2504,7 +2488,7 @@ mod tests {
                 let moved = |place: &str| {
                     format!("TREE MOVE {t}.org NODE {own} TO PARENT {root} POSITION {place}")
                 };
-                let error = runtime.execute_query(&moved("3")).unwrap_err().to_string();
+                let error = runtime.exec_err(&moved("3")).to_string();
                 let answer = number(&moved(place), "child_index");
                 let plan = run(&format!("TREE REBALANCE {t}.org DRY RUN"));
                 clear_current_auth_identity();
@@ -2696,11 +2680,7 @@ mod tests {
     fn a_tree_with_a_cut_off_node_can_be_repaired() {
         let directory = tempfile::tempdir().expect("directory");
         let runtime = open_in(directory.path());
-        let run = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        };
+        let run = |sql: &str| runtime.exec(sql);
         let repairs = [
             "TREE MOVE {t}.org NODE {a} TO PARENT {root} POSITION FIRST",
             "TREE DELETE {t}.org NODE {a}",
@@ -2739,7 +2719,7 @@ mod tests {
                 assert_eq!(issues(), broken, "{sql}");
             }
             for sql in [below, into] {
-                let error = runtime.execute_query(sql).unwrap_err().to_string();
+                let error = runtime.exec_err(sql).to_string();
                 assert!(error.contains("cut off from the root"), "{sql}: {error}");
             }
             let answer = run(repair);
@@ -2827,9 +2807,7 @@ mod tests {
                             1 => format!("TREE MOVE g.org NODE {node} TO PARENT {last}"),
                             _ => format!("TREE DELETE g.org NODE {node}"),
                         };
-                        runtime
-                            .execute_query(&sql)
-                            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                        runtime.exec(&sql);
                         last = node;
                     }
                 });

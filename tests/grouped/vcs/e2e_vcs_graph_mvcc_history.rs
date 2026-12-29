@@ -24,9 +24,7 @@ fn insert_node(rt: &RedDBRuntime, collection: &str, label: &str, score: i64) -> 
         "INSERT INTO {collection} NODE (label, node_type, score) \
          VALUES ('{label}', 'person', {score}) RETURNING rid"
     );
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(&sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(rid)) => *rid,
@@ -50,8 +48,7 @@ fn insert_edge(rt: &RedDBRuntime, collection: &str, from: u64, to: u64) -> u64 {
 
 fn update_score(rt: &RedDBRuntime, collection: &str, label: &str, value: i64) {
     let sql = format!("UPDATE {collection} NODES SET score = {value} WHERE label = '{label}'");
-    rt.execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    rt.exec(&sql);
 }
 
 fn as_of_score(rt: &RedDBRuntime, collection: &str, label: &str, commit_hash: &str) -> Option<i64> {
@@ -67,9 +64,7 @@ fn live_score(rt: &RedDBRuntime, collection: &str, label: &str) -> Option<i64> {
 }
 
 fn read_single_score(rt: &RedDBRuntime, sql: &str) -> Option<i64> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert!(
         result.result.records.len() <= 1,
         "read must resolve at most one visible version, got {} for `{sql}`",
@@ -1446,9 +1441,7 @@ fn concurrent_versioned_graph_node_update_conflicts_on_second_commit() {
     set_current_connection_id(70004);
     rt.exec("COMMIT");
     set_current_connection_id(70005);
-    let err = rt
-        .execute_query("COMMIT")
-        .expect_err("T2 commit must conflict");
+    let err = rt.exec_err("COMMIT");
     assert_conflict(&err);
 
     set_current_connection_id(70006);

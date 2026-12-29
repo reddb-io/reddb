@@ -519,10 +519,7 @@ fn uncommitted_rows_of_a_versioned_table_still_stop_a_merge() {
     set_current_connection_id(5893);
     let rt = branch_ahead();
     rt.exec("INSERT INTO kept (id) VALUES (3)");
-    let error = rt
-        .execute_query("MERGE 'feature'")
-        .expect_err("changes without a commit")
-        .to_string();
+    let error = rt.exec_err("MERGE 'feature'").to_string();
     assert!(error.contains("commit changes in `kept`"), "{error}");
     clear_current_connection_id();
 }

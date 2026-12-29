@@ -31,8 +31,7 @@ fn create_hypertable_requires_time_column() {
     let rt = rt();
     let q = &rt;
     let err = q
-        .execute_query("CREATE HYPERTABLE bad CHUNK_INTERVAL '1d'")
-        .unwrap_err()
+        .exec_err("CREATE HYPERTABLE bad CHUNK_INTERVAL '1d'")
         .to_string();
     assert!(err.contains("TIME_COLUMN"), "unexpected error: {err}");
 }
@@ -42,8 +41,7 @@ fn create_hypertable_requires_chunk_interval() {
     let rt = rt();
     let q = &rt;
     let err = q
-        .execute_query("CREATE HYPERTABLE bad TIME_COLUMN ts")
-        .unwrap_err()
+        .exec_err("CREATE HYPERTABLE bad TIME_COLUMN ts")
         .to_string();
     assert!(err.contains("CHUNK_INTERVAL"), "unexpected error: {err}");
 }

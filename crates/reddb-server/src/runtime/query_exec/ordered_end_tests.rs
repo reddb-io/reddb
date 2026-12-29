@@ -25,9 +25,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(Option<Value>, Option<Value>)> {
-    let answer = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let answer = runtime.exec(sql);
     if !OFF.get() {
         TRACE.with_borrow_mut(|trace| {
             if let Some(trace) = trace {

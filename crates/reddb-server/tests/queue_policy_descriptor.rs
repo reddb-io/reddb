@@ -97,8 +97,6 @@ fn descriptor_omits_queue_policy_fields_for_non_queue_collections() {
 fn alter_queue_rejects_dlq_equal_to_source() {
     let rt = RedDBRuntime::in_memory().expect("runtime boots");
     rt.exec("CREATE QUEUE q_self");
-    let err = rt
-        .execute_query("ALTER QUEUE q_self SET DLQ q_self")
-        .expect_err("self-DLQ rejected");
+    let err = rt.exec_err("ALTER QUEUE q_self SET DLQ q_self");
     assert!(err.to_string().contains("dead-letter queue"), "{err}");
 }

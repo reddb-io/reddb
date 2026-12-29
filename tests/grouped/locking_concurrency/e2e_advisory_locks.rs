@@ -11,9 +11,7 @@ fn rt() -> Arc<RedDBRuntime> {
 }
 
 fn eval_bool(rt: &RedDBRuntime, sql: &str) -> bool {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let result = rt.exec(sql);
     let rec = result
         .result
         .records

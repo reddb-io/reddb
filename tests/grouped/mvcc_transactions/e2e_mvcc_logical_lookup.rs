@@ -1,12 +1,11 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
@@ -16,9 +15,7 @@ fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
 }
 
 fn single_u64(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get(column) {
         Some(Value::UnsignedInteger(value)) => *value,

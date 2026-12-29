@@ -1221,8 +1221,7 @@ pub(super) mod tests {
                 "CREATE VIEW docs_view AS SELECT * FROM docs",
             ] {
                 runtime
-                    .execute_query(statement)
-                    .unwrap_or_else(|error| panic!("{statement}: {error}"));
+                    .exec(statement);
             }
             let stored = runtime.exec("SELECT * FROM docs");
             assert_eq!(stored.result.records.len(), 2);

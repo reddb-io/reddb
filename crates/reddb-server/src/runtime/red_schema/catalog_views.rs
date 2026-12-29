@@ -1965,12 +1965,10 @@ mod scoped_stats_memory_tests {
                 char::from(b'!' + u8::try_from(state >> 58).expect("six random bits"))
             })
             .collect();
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO stats_payload (payload) VALUES ($1)",
-                &[Value::text(payload)],
-            )
-            .expect("large pending WAL record");
+        runtime.exec_params(
+            "INSERT INTO stats_payload (payload) VALUES ($1)",
+            &[Value::text(payload)],
+        );
         assert!(
             runtime
                 .db()

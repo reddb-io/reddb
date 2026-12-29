@@ -882,15 +882,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_query_tool_schema_exposes_optional_params_array() {
+    fn tool_schema(name: &str) -> (Map<String, JsonValue>, Vec<String>) {
         let tools = all_tools();
-        let tool = tools.iter().find(|t| t.name == "reddb_query").unwrap();
+        let tool = tools
+            .into_iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("tool {name} should exist"));
         let props = tool
             .input_schema
             .get("properties")
             .and_then(|v| v.as_object())
+            .cloned()
             .unwrap();
+        let required = tool
+            .input_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        (props, required)
+    }
+
+    #[test]
+    fn test_query_tool_schema_exposes_optional_params_array() {
+        let (props, required) = tool_schema("reddb_query");
         let params = props.get("params").and_then(|v| v.as_object()).unwrap();
         assert_eq!(params.get("type").and_then(|v| v.as_str()), Some("array"));
         let accepted_param_types = params
@@ -899,235 +916,95 @@ mod tests {
             .and_then(|v| v.as_array())
             .expect("query params enumerate the supported JSON value types");
         assert_eq!(accepted_param_types.len(), 6);
-
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"sql"));
-        assert!(!required_strs.contains(&"params"));
+        assert!(required.iter().any(|s| s == "sql"));
+        assert!(!required.iter().any(|s| s == "params"));
     }
 
     #[test]
     fn test_update_tool_schema() {
-        let tools = all_tools();
-        let tool = tools.iter().find(|t| t.name == "reddb_update").unwrap();
-        assert_eq!(tool.name, "reddb_update");
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("collection"));
-        assert!(props.contains_key("set"));
-        assert!(props.contains_key("where_filter"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"collection"));
-        assert!(required_strs.contains(&"set"));
-        assert!(!required_strs.contains(&"where_filter"));
+        let (props, required) = tool_schema("reddb_update");
+        for k in ["collection", "set", "where_filter"] {
+            assert!(props.contains_key(k));
+        }
+        assert!(required.iter().any(|s| s == "collection"));
+        assert!(required.iter().any(|s| s == "set"));
+        assert!(!required.iter().any(|s| s == "where_filter"));
     }
 
     #[test]
     fn test_scan_tool_schema() {
-        let tools = all_tools();
-        let tool = tools.iter().find(|t| t.name == "reddb_scan").unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
-        assert!(props.contains_key("collection"));
-        assert!(props.contains_key("limit"));
-        assert!(props.contains_key("offset"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"collection"));
-        assert!(!required_strs.contains(&"limit"));
-        assert!(!required_strs.contains(&"offset"));
+        let (props, required) = tool_schema("reddb_scan");
+        for k in ["collection", "limit", "offset"] {
+            assert!(props.contains_key(k));
+        }
+        assert!(required.iter().any(|s| s == "collection"));
+        assert!(!required.iter().any(|s| s == "limit"));
+        assert!(!required.iter().any(|s| s == "offset"));
     }
 
     #[test]
     fn test_graph_centrality_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_graph_centrality")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
+        let (props, required) = tool_schema("reddb_graph_centrality");
         assert!(props.contains_key("algorithm"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"algorithm"));
+        assert!(required.iter().any(|s| s == "algorithm"));
     }
 
     #[test]
     fn test_graph_community_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_graph_community")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
+        let (props, required) = tool_schema("reddb_graph_community");
         assert!(props.contains_key("algorithm"));
         assert!(props.contains_key("max_iterations"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"algorithm"));
-        assert!(!required_strs.contains(&"max_iterations"));
+        assert!(required.iter().any(|s| s == "algorithm"));
+        assert!(!required.iter().any(|s| s == "max_iterations"));
     }
 
     #[test]
     fn test_graph_components_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_graph_components")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
+        let (props, required) = tool_schema("reddb_graph_components");
         assert!(props.contains_key("mode"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.is_empty());
+        assert!(required.is_empty());
     }
 
     #[test]
     fn test_graph_cycles_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_graph_cycles")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
+        let (props, required) = tool_schema("reddb_graph_cycles");
         assert!(props.contains_key("max_length"));
         assert!(props.contains_key("max_cycles"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.is_empty());
+        assert!(required.is_empty());
     }
 
     #[test]
     fn test_graph_clustering_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_graph_clustering")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
+        let (props, _) = tool_schema("reddb_graph_clustering");
         assert!(props.is_empty());
     }
 
     #[test]
     fn test_create_collection_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_create_collection")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
+        let (props, required) = tool_schema("reddb_create_collection");
         assert!(props.contains_key("name"));
-        let name_type = props
-            .get("name")
-            .and_then(|v| v.get("type"))
-            .and_then(|v| v.as_str());
-        assert_eq!(name_type, Some("string"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"name"));
+        assert_eq!(
+            props
+                .get("name")
+                .and_then(|v| v.get("type"))
+                .and_then(|v| v.as_str()),
+            Some("string")
+        );
+        assert!(required.iter().any(|s| s == "name"));
     }
 
     #[test]
     fn test_drop_collection_tool_schema() {
-        let tools = all_tools();
-        let tool = tools
-            .iter()
-            .find(|t| t.name == "reddb_drop_collection")
-            .unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
+        let (props, required) = tool_schema("reddb_drop_collection");
         assert!(props.contains_key("name"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
-        let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-        assert!(required_strs.contains(&"name"));
+        assert!(required.iter().any(|s| s == "name"));
     }
 
     #[test]
     fn test_type_of_tool_schema() {
-        let tools = all_tools();
-        let tool = tools.iter().find(|t| t.name == "reddb_type_of").unwrap();
-        let props = tool
-            .input_schema
-            .get("properties")
-            .and_then(|v| v.as_object())
-            .unwrap();
+        let (props, required) = tool_schema("reddb_type_of");
         assert!(props.contains_key("type"));
         assert!(props.contains_key("value"));
-        let required = tool
-            .input_schema
-            .get("required")
-            .and_then(|v| v.as_array())
-            .unwrap();
         assert!(required.is_empty());
     }
 }

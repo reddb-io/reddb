@@ -3883,11 +3883,10 @@ mod receipt_tests {
                         reddb_types::Value::text(format!("payload-{id}")),
                     ];
                     let res = rt_w
-                        .execute_query_with_params(
+                        .exec_params(
                             "INSERT INTO accounts (id, tenant, balance, payload) VALUES ($1, $2, $3, $4)",
                             &params,
-                        )
-                        .expect("sync insert");
+                        );
                     let lsn = res
                         .bookmark
                         .as_deref()
@@ -4127,7 +4126,7 @@ mod receipt_tests {
             let primary = b91_open_primary(&primary_path);
             let replica = b91_open_replica(&replica_path);
             cursor = seed_documents(&primary, &replica, unique);
-            let err = primary.execute_query(&document_values(last)).unwrap_err();
+            let err = primary.exec_err(&document_values(last));
             assert!(err.to_string().contains(expected_error), "{err}");
             assert!(primary.current_xid().is_none());
             let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);

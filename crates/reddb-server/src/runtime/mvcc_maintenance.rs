@@ -1483,9 +1483,7 @@ mod tests {
         runtime.stop_background_tasks_for_test();
         let on = |connection: u64, query: &str| {
             set_current_connection_id(connection);
-            runtime
-                .execute_query(query)
-                .unwrap_or_else(|error| panic!("{query}: {error}"))
+            runtime.exec(query)
         };
         on(63, "CREATE TABLE pairs (id INTEGER PRIMARY KEY, n INTEGER)");
         let values = (0..600)
@@ -2222,16 +2220,14 @@ mod tests {
         const UPDATES: usize = 2000;
         let mut peak = 0;
         for generation in 1..=UPDATES {
-            runtime
-                .execute_query_with_params(
-                    "UPDATE heartbeats SET observed_at = $1, owner = $2 WHERE id = $3",
-                    &[
-                        Value::Integer(generation as i64),
-                        Value::text(format!("w{generation}")),
-                        Value::text("node-a"),
-                    ],
-                )
-                .unwrap();
+            runtime.exec_params(
+                "UPDATE heartbeats SET observed_at = $1, owner = $2 WHERE id = $3",
+                &[
+                    Value::Integer(generation as i64),
+                    Value::text(format!("w{generation}")),
+                    Value::text("node-a"),
+                ],
+            );
             collect(&runtime);
             if generation % 500 == 0 {
                 runtime.checkpoint().unwrap();
@@ -2264,12 +2260,10 @@ mod tests {
             retained <= 4,
             "SHOW COLLECTIONS reports {retained} entities for one live row"
         );
-        let point = runtime
-            .execute_query_with_params(
-                "SELECT id, observed_at FROM heartbeats WHERE id = $1",
-                &[Value::text("node-a")],
-            )
-            .unwrap();
+        let point = runtime.exec_params(
+            "SELECT id, observed_at FROM heartbeats WHERE id = $1",
+            &[Value::text("node-a")],
+        );
         assert_eq!(point.result.records.len(), 1, "PK lookup");
         assert_eq!(
             point.result.records[0].get("observed_at"),
@@ -2346,12 +2340,10 @@ mod tests {
             }
         };
         for generation in 1..=UPDATES {
-            runtime
-                .execute_query_with_params(
-                    "UPDATE windows SET observed_at = $1 WHERE id = $2",
-                    &[Value::Integer(generation), Value::text("k0")],
-                )
-                .unwrap();
+            runtime.exec_params(
+                "UPDATE windows SET observed_at = $1 WHERE id = $2",
+                &[Value::Integer(generation), Value::text("k0")],
+            );
             collect(&runtime);
         }
         runtime.checkpoint().unwrap();
@@ -2388,12 +2380,10 @@ mod tests {
             1024 * 1024,
             count,
         );
-        let point = runtime
-            .execute_query_with_params(
-                "SELECT observed_at FROM windows WHERE id = $1",
-                &[Value::text("k0")],
-            )
-            .unwrap();
+        let point = runtime.exec_params(
+            "SELECT observed_at FROM windows WHERE id = $1",
+            &[Value::text("k0")],
+        );
         assert_eq!(point.result.records.len(), 1);
         assert_eq!(
             point.result.records[0].get("observed_at"),

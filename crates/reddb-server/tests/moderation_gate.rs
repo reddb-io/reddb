@@ -53,20 +53,15 @@ fn install_mock() -> MutexGuard<'static, ()> {
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed: {sql}\n  err: {e}"))
-        .result
-        .records
-        .len()
+    rt.exec(sql).result.records.len()
 }
 
 fn create_moderated_table(rt: &RedDBRuntime, name: &str, extra: &str) {
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "CREATE TABLE {name} (id INT, body TEXT) \
          WITH (MODERATE (fields = ('body'), provider = 'local', \
          model = 'mock-moderation', sync = true{extra}))"
-    ))
-    .unwrap_or_else(|e| panic!("create {name}: {e}"));
+    ));
 }
 
 #[test]
@@ -76,11 +71,9 @@ fn reject_blocks_write() {
     create_moderated_table(&rt, "posts", "");
     rt.exec("INSERT INTO posts (id, body) VALUES (1, 'a friendly hello')");
     assert_eq!(row_count(&rt, "SELECT * FROM posts"), 1);
-    let err = rt
-        .execute_query(&format!(
-            "INSERT INTO posts (id, body) VALUES (2, 'this is {TOXIC_MARKER} content')"
-        ))
-        .expect_err("toxic insert must be rejected");
+    let err = rt.exec_err(&format!(
+        "INSERT INTO posts (id, body) VALUES (2, 'this is {TOXIC_MARKER} content')"
+    ));
     assert!(
         err.to_string().to_lowercase().contains("moderation"),
         "reject error should mention moderation: {err}"
@@ -237,9 +230,7 @@ fn fail_closed_blocks_write_when_provider_down() {
     let rt = RedDBRuntime::in_memory().expect("runtime boots");
     create_moderated_table(&rt, "strict", ", degraded = closed");
     PROVIDER_DOWN.store(true, Ordering::SeqCst);
-    let err = rt
-        .execute_query("INSERT INTO strict (id, body) VALUES (1, 'anything at all')")
-        .expect_err("fail-closed must block the write when provider is down");
+    let err = rt.exec_err("INSERT INTO strict (id, body) VALUES (1, 'anything at all')");
     assert!(
         err.to_string().to_lowercase().contains("moderation")
             || err.to_string().to_lowercase().contains("blocked"),

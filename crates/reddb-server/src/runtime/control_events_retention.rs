@@ -438,9 +438,7 @@ mod tests {
         );
         assert_eq!(visible_ids(&runtime), vec!["fresh".to_string()]);
 
-        let err = runtime
-            .execute_query("SET CONFIG control_events.retention = 'forever'")
-            .expect_err("invalid retention is rejected");
+        let err = runtime.exec_err("SET CONFIG control_events.retention = 'forever'");
         assert!(err.to_string().contains(CONFIG_KEY), "{err}");
         assert_eq!(
             retention_row(&runtime),

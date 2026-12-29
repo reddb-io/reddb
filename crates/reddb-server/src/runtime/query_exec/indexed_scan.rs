@@ -1555,20 +1555,16 @@ mod tests {
             } else {
                 Value::text(format!("r{r_idx}"))
             };
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO orders (region, created_at, amount) VALUES ($1, NULL, $2)",
-                    &[region.clone(), Value::Integer(999_000 + r_idx)],
-                )
-                .expect("null created_at row");
+            runtime.exec_params(
+                "INSERT INTO orders (region, created_at, amount) VALUES ($1, NULL, $2)",
+                &[region.clone(), Value::Integer(999_000 + r_idx)],
+            );
             for ts in 0..200i64 {
                 let amt = r_idx * 1000 + ts;
-                runtime
-                    .execute_query_with_params(
-                        "INSERT INTO orders (region, created_at, amount) VALUES ($1, $2, $3)",
-                        &[region.clone(), Value::Integer(ts), Value::Integer(amt)],
-                    )
-                    .expect("insert");
+                runtime.exec_params(
+                    "INSERT INTO orders (region, created_at, amount) VALUES ($1, $2, $3)",
+                    &[region.clone(), Value::Integer(ts), Value::Integer(amt)],
+                );
                 if ts == 150 {
                     expected_250.push(amt);
                     if (2..=4).contains(&r_idx) {
@@ -1663,17 +1659,15 @@ mod tests {
             for k in 0..4i64 {
                 for ts in 0..100i64 {
                     let val = t * 1000 + k * 100 + ts;
-                    runtime
-                        .execute_query_with_params(
-                            "INSERT INTO events (tenant, kind, ts, val) VALUES ($1, $2, $3, $4)",
-                            &[
-                                Value::text(format!("t{t}")),
-                                Value::text(format!("k{k}")),
-                                Value::Integer(ts),
-                                Value::Integer(val),
-                            ],
-                        )
-                        .expect("insert");
+                    runtime.exec_params(
+                        "INSERT INTO events (tenant, kind, ts, val) VALUES ($1, $2, $3, $4)",
+                        &[
+                            Value::text(format!("t{t}")),
+                            Value::text(format!("k{k}")),
+                            Value::Integer(ts),
+                            Value::Integer(val),
+                        ],
+                    );
                     if t == 1 && ts == 42 {
                         expected_t1_42.push(val);
                     }
@@ -1727,12 +1721,10 @@ mod tests {
         runtime.exec("CREATE TABLE high_card (uid TEXT, bucket INTEGER)");
         runtime.exec("CREATE INDEX idx_uid_bucket ON high_card (uid, bucket) USING BTREE");
         for i in 0..600i64 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO high_card (uid, bucket) VALUES ($1, $2)",
-                    &[Value::text(format!("uid-{i:06}")), Value::Integer(i % 10)],
-                )
-                .expect("insert");
+            runtime.exec_params(
+                "INSERT INTO high_card (uid, bucket) VALUES ($1, $2)",
+                &[Value::text(format!("uid-{i:06}")), Value::Integer(i % 10)],
+            );
         }
         let explain = runtime
             .explain_query("SELECT * FROM high_card WHERE bucket = 5")
@@ -1759,16 +1751,14 @@ mod tests {
         runtime.exec("CREATE INDEX idx_mvcc_gc ON mvcc_skip (grp, code) USING BTREE");
         for g in 0..4i64 {
             for c in 0..20i64 {
-                runtime
-                    .execute_query_with_params(
-                        "INSERT INTO mvcc_skip (grp, code, id) VALUES ($1, $2, $3)",
-                        &[
-                            Value::text(format!("g{g}")),
-                            Value::Integer(c),
-                            Value::Integer(g * 100 + c),
-                        ],
-                    )
-                    .expect("insert");
+                runtime.exec_params(
+                    "INSERT INTO mvcc_skip (grp, code, id) VALUES ($1, $2, $3)",
+                    &[
+                        Value::text(format!("g{g}")),
+                        Value::Integer(c),
+                        Value::Integer(g * 100 + c),
+                    ],
+                );
             }
         }
         runtime.exec("BEGIN");

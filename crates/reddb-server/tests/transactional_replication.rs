@@ -519,11 +519,7 @@ const STATEMENTS_AT_A_CRASH: &[(&str, &[&str], &str)] = &[
 #[test]
 #[cfg(debug_assertions)]
 fn a_statement_and_its_records_survive_a_crash_together() {
-    let run = |runtime: &RedDBRuntime, sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-    };
+    let run = |runtime: &RedDBRuntime, sql: &str| runtime.exec(sql);
     let rows_of_table = |runtime: &RedDBRuntime| -> Vec<String> {
         run(runtime, "SELECT id, n FROM changed ORDER BY id")
             .result
@@ -757,11 +753,7 @@ fn queue_commands_at_a_crash(versioned: bool) {
                 RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
             let (before, command) = {
                 let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
-                let run = |sql: &str| {
-                    primary
-                        .execute_query(sql)
-                        .unwrap_or_else(|error| panic!("{sql}: {error}"))
-                };
+                let run = |sql: &str| primary.exec(sql);
                 run("CREATE QUEUE other");
                 run("CREATE QUEUE jobs");
                 if versioned {
@@ -908,9 +900,7 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
         assert!(std::time::Instant::now() < deadline, "no error is counted");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let insert_error = primary
-        .execute_query("INSERT INTO durable_rows (id) VALUES (2)")
-        .expect_err("publication failed");
+    let insert_error = primary.exec_err("INSERT INTO durable_rows (id) VALUES (2)");
     let lsn = schema + 2;
     assert_eq!(
         reddb_server::api::client_facing_message(&insert_error),
@@ -966,11 +956,7 @@ fn queue_messages_are_delivered_and_acknowledged_while_projection_fails() {
         RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
     )
     .expect("primary");
-    let run = |sql: &str| {
-        primary
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-    };
+    let run = |sql: &str| primary.exec(sql);
     let read = "QUEUE READ jobs GROUP workers CONSUMER w COUNT 2";
     run("CREATE QUEUE jobs WORK MAX_ATTEMPTS 1");
     run("QUEUE GROUP CREATE jobs workers");
@@ -1878,25 +1864,19 @@ fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta
         set_current_connection_id(9860 + u64::from(is_volatile));
         primary.exec("BEGIN");
 
-        let ack_err = primary
-            .execute_query(&format!("QUEUE ACK events GROUP grp '{mid_p1}'"))
-            .expect_err("FANOUT QUEUE ACK inside BEGIN must fail closed");
+        let ack_err = primary.exec_err(&format!("QUEUE ACK events GROUP grp '{mid_p1}'"));
         assert!(
             ack_err.to_string().contains("autocommit-only"),
             "{lease_mode}: unexpected ACK error: {ack_err}"
         );
 
-        let batch_err = primary
-            .execute_query(&format!("QUEUE ACK events BATCH GROUP grp ('{mid_p1}')"))
-            .expect_err("FANOUT QUEUE ACK BATCH inside BEGIN must fail closed");
+        let batch_err = primary.exec_err(&format!("QUEUE ACK events BATCH GROUP grp ('{mid_p1}')"));
         assert!(
             batch_err.to_string().contains("autocommit-only"),
             "{lease_mode}: unexpected ACK BATCH error: {batch_err}"
         );
 
-        let seek_err = primary
-            .execute_query("QUEUE GROUP SEEK events grp TO LATEST")
-            .expect_err("FANOUT QUEUE GROUP SEEK inside BEGIN must fail closed");
+        let seek_err = primary.exec_err("QUEUE GROUP SEEK events grp TO LATEST");
         assert!(
             seek_err.to_string().contains("autocommit-only"),
             "{lease_mode}: unexpected GROUP SEEK error: {seek_err}"

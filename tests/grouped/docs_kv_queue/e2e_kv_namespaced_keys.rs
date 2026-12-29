@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, only_record, rt as runtime};
 #[path = "../../support/mod.rs"]
 mod support;
@@ -60,9 +61,7 @@ fn sql_and_dsl_preserve_quoted_namespaced_kv_keys() {
 fn unquoted_namespaced_kv_dsl_key_suggests_quoting() {
     let rt = runtime();
 
-    let err = rt
-        .execute_query("KV GET characters:hansel")
-        .expect_err("unquoted colon key should fail");
+    let err = rt.exec_err("KV GET characters:hansel");
     let message = err.to_string();
     assert!(message.contains("quote"), "unexpected error: {message}");
     assert!(

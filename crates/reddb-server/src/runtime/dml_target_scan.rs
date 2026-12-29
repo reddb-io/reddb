@@ -1111,8 +1111,7 @@ mod tests {
     use std::sync::Arc;
 
     fn exec(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
-        rt.execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql} failed: {err:?}"))
+        rt.exec(sql)
     }
 
     fn u64_field(record: &crate::storage::query::unified::UnifiedRecord, field: &str) -> u64 {

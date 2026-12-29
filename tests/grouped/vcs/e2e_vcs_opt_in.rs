@@ -73,9 +73,7 @@ fn as_of_errors_on_unversioned_table() {
         })
         .unwrap();
 
-    let err = rt
-        .execute_query("SELECT * FROM sessions AS OF BRANCH 'main'")
-        .expect_err("unversioned table refused");
+    let err = rt.exec_err("SELECT * FROM sessions AS OF BRANCH 'main'");
     let msg = format!("{err}");
     assert!(
         msg.contains("versioned collection") || msg.contains("opted in"),

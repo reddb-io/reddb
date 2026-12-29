@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -12,16 +15,11 @@ fn open(path: &Path) -> RedDBRuntime {
 }
 
 fn exec(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql:.120}: {error}"));
+    runtime.exec(sql);
 }
 
 fn pairs(runtime: &RedDBRuntime, sql: &str, key: &str, value: &str) -> Vec<(String, i64)> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        .result;
+    let result = runtime.exec(sql).result;
     result
         .records
         .iter()

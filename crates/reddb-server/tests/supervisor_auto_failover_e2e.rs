@@ -514,8 +514,7 @@ async fn partitioned_primary_self_fences_writes_after_lease_safety_margin() {
 
     let err = primary
         .runtime
-        .execute_query("INSERT INTO fence_test (id) VALUES (1)")
-        .expect_err("partitioned primary must self-fence writes");
+        .exec_err("INSERT INTO fence_test (id) VALUES (1)");
     assert!(
         matches!(err, reddb_server::RedDBError::ReadOnly(_)),
         "{err}"

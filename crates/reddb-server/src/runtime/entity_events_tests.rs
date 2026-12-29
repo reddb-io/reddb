@@ -7,8 +7,7 @@ use crate::RedDBRuntime;
 use reddb_types::Value;
 
 fn run(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    rt.exec(sql)
 }
 
 fn row_id(rt: &RedDBRuntime, id: u64) -> EntityId {

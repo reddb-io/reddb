@@ -6,9 +6,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn execute(runtime: &RedDBRuntime, query: &str) {
-    runtime
-        .execute_query(query)
-        .unwrap_or_else(|error| panic!("{query}: {error}"));
+    runtime.exec(query);
 }
 
 fn fixture(runtime: &RedDBRuntime) -> u64 {
@@ -142,11 +140,9 @@ fn versioned_paths_resolve_intermediate_endpoints_after_reopen() {
         &runtime,
         "INSERT INTO links NODE (label, score) VALUES ('bob', 9)",
     );
-    let error = runtime
-        .execute_query(
-            "INSERT INTO links EDGE (label, from_rid, to_rid) VALUES ('ambiguous', 'alice', 'bob')",
-        )
-        .expect_err("distinct nodes remain ambiguous");
+    let error = runtime.exec_err(
+        "INSERT INTO links EDGE (label, from_rid, to_rid) VALUES ('ambiguous', 'alice', 'bob')",
+    );
     assert!(error.to_string().contains("ambiguous label"), "{error}");
 }
 

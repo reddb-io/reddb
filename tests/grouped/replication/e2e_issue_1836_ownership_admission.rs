@@ -28,9 +28,7 @@ fn deposed_primary_write_is_rejected_below_routing() {
         .promote_primary_replica_owner("CN=node-b,O=reddb", 8)
         .expect("promotion advances ownership");
 
-    let err = runtime
-        .execute_query("INSERT INTO ownership_gate_items (id, name) VALUES (2, 'after')")
-        .expect_err("deposed primary must be fenced by ownership admission");
+    let err = runtime.exec_err("INSERT INTO ownership_gate_items (id, name) VALUES (2, 'after')");
     let msg = err.to_string();
     assert!(msg.contains("ownership_fenced"), "{msg}");
     assert!(msg.contains("reason=stale_ownership"), "{msg}");
@@ -105,9 +103,7 @@ fn cooperative_handoff_promotes_without_lease_expiry_and_fences_old_owner() {
     assert_eq!(outcome.commit_watermark, watermark);
     assert_eq!(outcome.target_lsn, watermark);
 
-    let err = runtime
-        .execute_query("INSERT INTO handoff_items (id, name) VALUES (3, 'after')")
-        .expect_err("old owner must self-fence after handoff");
+    let err = runtime.exec_err("INSERT INTO handoff_items (id, name) VALUES (3, 'after')");
     let msg = err.to_string();
     assert!(msg.contains("ownership_fenced"), "{msg}");
     assert!(msg.contains("reason=stale_ownership"), "{msg}");

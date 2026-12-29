@@ -811,13 +811,10 @@ mod tests {
         )
         .iter()
         .all(|payload| matches!(payload, Value::Null)),);
-        let error = runtime
-            .execute_query("UPDATE snapshots SET id = '0008' WHERE seq = 7")
-            .expect_err("an update must not take a key in use");
+        let error = runtime.exec_err("UPDATE snapshots SET id = '0008' WHERE seq = 7");
         assert!(error.to_string().contains("primary key"), "{error}");
         let error = runtime
-            .execute_query("INSERT INTO snapshots (id, seq, payload) VALUES ('0007', 7, 'again')")
-            .expect_err("the key is taken");
+            .exec_err("INSERT INTO snapshots (id, seq, payload) VALUES ('0007', 7, 'again')");
         assert!(error.to_string().contains("primary key"), "{error}");
     }
 
@@ -827,9 +824,7 @@ mod tests {
             "CREATE TABLE accounts (id TEXT PRIMARY KEY, v TEXT)",
             "INSERT INTO accounts (id, v) VALUES ('a', '1'), ('b', '2')",
         ]);
-        let error = runtime
-            .execute_query("INSERT INTO accounts (id, v) VALUES ('a', 'duplicate')")
-            .expect_err("a primary key on disk must still reject its duplicate");
+        let error = runtime.exec_err("INSERT INTO accounts (id, v) VALUES ('a', 'duplicate')");
         assert!(error.to_string().contains("primary key"), "{error}");
         runtime.exec(
             "INSERT INTO accounts (id, v) VALUES ('b', 'upserted') \
@@ -858,9 +853,7 @@ mod tests {
             "CREATE INDEX accounts_id ON accounts (id) USING HASH",
             "INSERT INTO accounts (id, v) VALUES ('a', '1'), ('b', '2')",
         ]);
-        let error = runtime
-            .execute_query("INSERT INTO accounts (id, v) VALUES ('a', 'duplicate')")
-            .expect_err("duplicate primary key on disk");
+        let error = runtime.exec_err("INSERT INTO accounts (id, v) VALUES ('a', 'duplicate')");
         assert!(error.to_string().contains("primary key"), "{error}");
         runtime.exec(
             "INSERT INTO accounts (id, v) VALUES ('b', 'upserted') \
@@ -930,9 +923,7 @@ mod tests {
         runtime.exec("CREATE TABLE keyed (id BIGINT PRIMARY KEY, val TEXT, n BIGINT)");
         for id in 0..20 {
             let row = [Value::Integer(id), Value::text("first"), Value::Integer(0)];
-            let result = runtime
-                .execute_query_with_params(INSERT_KEYED, &row)
-                .expect("row");
+            let result = runtime.exec_params(INSERT_KEYED, &row);
             assert_eq!(result.engine, "runtime-dml-fast");
         }
         if saved {
@@ -1442,9 +1433,7 @@ mod tests {
                     .expect("test waits");
             })));
             let row = [Value::Integer(100), Value::text("new"), Value::Integer(0)];
-            runtime
-                .execute_query_with_params(INSERT_KEYED, &row)
-                .expect("the first INSERT");
+            runtime.exec_params(INSERT_KEYED, &row);
             let (same, others, waited, went_on) = from_pause
                 .try_recv()
                 .expect("the INSERT did not stop where this test needs it");
@@ -1494,9 +1483,7 @@ mod tests {
                 copied.send(()).expect("test waits");
             })));
             let row = [Value::Integer(100), Value::text("new"), Value::Integer(0)];
-            runtime
-                .execute_query_with_params(INSERT_KEYED, &row)
-                .expect("INSERT");
+            runtime.exec_params(INSERT_KEYED, &row);
             is_copied
                 .try_recv()
                 .expect("the INSERT did not stop where this test needs it");

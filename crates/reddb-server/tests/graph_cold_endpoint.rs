@@ -39,9 +39,7 @@ fn connect(runtime: &RedDBRuntime, from: usize) {
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn restart(runtime: RedDBRuntime, path: &std::path::Path) -> RedDBRuntime {

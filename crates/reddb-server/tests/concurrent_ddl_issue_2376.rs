@@ -213,9 +213,7 @@ fn migration_lock_timeout_rejects_the_statement_without_creating_its_table() {
     blocker
         .acquire(Resource::Collection("blocked".into()), LockMode::Exclusive)
         .expect("hold conflicting lock");
-    let error = runtime
-        .execute_query("CREATE TABLE blocked (id TEXT)")
-        .expect_err("DDL must not run without its lock");
+    let error = runtime.exec_err("CREATE TABLE blocked (id TEXT)");
     assert!(error.to_string().contains("retry the statement"), "{error}");
     runtime.exec("CREATE TABLE unrelated (id TEXT)");
     drop(blocker);
@@ -264,9 +262,7 @@ fn create_if_not_exists_does_not_block_on_active_dml() {
         "CREATE INDEX IF NOT EXISTS busy_table_payload ON busy_table (payload)",
         "CREATE INDEX CONCURRENTLY IF NOT EXISTS busy_table_payload ON busy_table (payload)",
     ] {
-        let res = runtime
-            .execute_query(sql)
-            .unwrap_or_else(|err| panic!("`{sql}` must not block on active DML: {err}"));
+        let res = runtime.exec(sql);
         assert!(
             res.result
                 .records

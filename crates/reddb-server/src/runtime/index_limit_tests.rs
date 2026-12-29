@@ -25,15 +25,11 @@ fn open(path: &Path, on_disk: bool) -> RedDBRuntime {
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let result = runtime.exec(sql);
     let records = result.result.records.iter();
     records
         .map(|record| record.get("id").and_then(Value::as_integer).expect("id"))

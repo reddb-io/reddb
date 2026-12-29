@@ -213,9 +213,7 @@ fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection()
             "{view}: {error}"
         );
     }
-    let fenced = runtime
-        .execute_query("SELECT * FROM red.collections")
-        .expect_err("restoring bytes alone must not clear a failed proof");
+    let fenced = runtime.exec_err("SELECT * FROM red.collections");
     assert!(
         fenced.to_string().contains("proof mutation failed"),
         "{fenced}"

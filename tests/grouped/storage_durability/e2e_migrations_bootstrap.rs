@@ -193,9 +193,7 @@ fn rollback_migration_refuses_when_applied_dependents_exist() {
     );
     rt.exec("APPLY MIGRATION *");
 
-    let err = rt
-        .execute_query("ROLLBACK MIGRATION create_parent")
-        .expect_err("rollback must reject applied dependents");
+    let err = rt.exec_err("ROLLBACK MIGRATION create_parent");
     let msg = err.to_string();
     assert!(
         msg.contains("'create_parent' was not rolled back and nothing changed"),
@@ -242,9 +240,7 @@ fn rollback_migration_keeps_status_when_vcs_revert_fails() {
     );
     manager.update(migration).expect("replace commit hash");
 
-    let err = rt
-        .execute_query("ROLLBACK MIGRATION revert_target")
-        .expect_err("rollback must not report success");
+    let err = rt.exec_err("ROLLBACK MIGRATION revert_target");
     let msg = err.to_string();
     assert!(
         msg.contains("'revert_target' was not rolled back and nothing changed"),

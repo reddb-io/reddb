@@ -19,12 +19,7 @@ fn key(name: &str, suffix: &str) -> String {
     format!("collection.{name}.{suffix}")
 }
 
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
+use crate::auth::now_ms;
 
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);

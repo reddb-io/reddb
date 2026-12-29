@@ -5843,9 +5843,7 @@ mod tests {
 
     fn change(runtime: &RedDBRuntime, statements: &[&str]) {
         for statement in statements {
-            runtime
-                .execute_query(statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            runtime.exec(statement);
         }
     }
 

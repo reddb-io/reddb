@@ -1417,8 +1417,7 @@ fn spatial_within_polygon_rejects_degenerate_and_antimeridian_inputs() {
         ),
     ] {
         let err = rt
-            .execute_query(sql)
-            .expect_err("invalid polygon must be rejected");
+            .exec_err(sql);
         let msg = err.to_string();
         assert!(
             msg.contains(needle),
@@ -1453,8 +1452,7 @@ const GEOFENCE_VERB_POLYGON: &str =
     "POLYGON ((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05))";
 
 fn int_ids(rt: &RedDBRuntime, query: &str) -> Vec<i64> {
-    rt.execute_query(query)
-        .unwrap_or_else(|err| panic!("query must execute: {query}\n  error: {err}"))
+    rt.exec(query)
         .result
         .records
         .iter()
@@ -1466,8 +1464,7 @@ fn int_ids(rt: &RedDBRuntime, query: &str) -> Vec<i64> {
 }
 
 fn names(rt: &RedDBRuntime, query: &str) -> Vec<String> {
-    rt.execute_query(query)
-        .unwrap_or_else(|err| panic!("query must execute: {query}\n  error: {err}"))
+    rt.exec(query)
         .result
         .records
         .iter()
@@ -1705,11 +1702,9 @@ fn geo_within_predicate_rejects_degenerate_and_antimeridian_polygons() {
         ("POLYGON((91 0), (0 0), (1 1))", "lat"),
         ("POLYGON((0 170), (10 -170), (0 -160))", "antimeridian"),
     ] {
-        let err = rt
-            .execute_query(&format!(
-                "SELECT id FROM couriers WHERE GEO_WITHIN(loc, {polygon})"
-            ))
-            .expect_err("invalid polygon must be rejected");
+        let err = rt.exec_err(&format!(
+            "SELECT id FROM couriers WHERE GEO_WITHIN(loc, {polygon})"
+        ));
         let message = err.to_string();
         assert!(
             message.contains(needle),
@@ -1757,9 +1752,7 @@ fn explicit_rtree_is_rejected_with_didactic_message() {
     let rt = RedDBRuntime::in_memory().unwrap();
     seed_places(&rt);
 
-    let err = rt
-        .execute_query("CREATE INDEX idx_r ON places (loc) USING RTREE")
-        .expect_err("USING RTREE must be rejected");
+    let err = rt.exec_err("CREATE INDEX idx_r ON places (loc) USING RTREE");
     let msg = err.to_string();
     assert!(msg.contains("USING RTREE was removed"), "{msg}");
     assert!(msg.contains("Use USING H3"), "{msg}");

@@ -7113,8 +7113,7 @@ mod checkpoint_work_tests {
         let rt = open_bounded(&path);
         let run = |id, sql: &str| {
             set_current_connection_id(id);
-            rt.execute_query(sql)
-                .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+            rt.exec(sql);
         };
         for sql in [
             "SET CONFIG runtime.result_cache.enabled = false",
@@ -7851,12 +7850,10 @@ mod checkpoint_work_tests {
                 "INSERT INTO legacy_ts (metric, value, timestamp) \
                      VALUES ('cpu', 1.5, 1700000000000000000)",
             );
-            let err = runtime
-                .execute_query(
-                    "INSERT INTO legacy_ts (metric, value, timestamp, id, region, units) \
+            let err = runtime.exec_err(
+                "INSERT INTO legacy_ts (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 2.5, 1700000000000000001, 900001, 'a', 40)",
-                )
-                .expect_err("legacy V11 must reject TimeSeriesData.fields fail-closed");
+            );
             let msg = err.to_string();
             assert!(
                 msg.contains("format version") || msg.contains("legacy"),

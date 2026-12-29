@@ -37,9 +37,7 @@ fn cell(value: Option<&Value>) -> String {
 }
 
 fn rows(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<String> {
-    let found = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let found = runtime.exec(sql);
     let mut rows: Vec<_> = found
         .result
         .records

@@ -77,12 +77,10 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
     assert!(runtime.execute_query("SELECT 1 AS healthy").is_ok());
 
     runtime.exec("CREATE TABLE secret_inputs (id INTEGER, payload SECRET)");
-    runtime
-        .execute_query_with_params(
-            "INSERT INTO secret_inputs (id,payload) VALUES (1,$1),(2,$1),(3,$1)",
-            std::slice::from_ref(&secret),
-        )
-        .expect("small authenticated ciphertext fits the resident allowance");
+    runtime.exec_params(
+        "INSERT INTO secret_inputs (id,payload) VALUES (1,$1),(2,$1),(3,$1)",
+        std::slice::from_ref(&secret),
+    );
     for query in [
         "SELECT LENGTH(payload) AS size FROM secret_inputs",
         "SELECT id FROM secret_inputs WHERE LENGTH(payload) > 0",
@@ -187,20 +185,16 @@ fn compressed_secret_expression_input_respects_the_decode_budget() {
             .expect("larger runtime");
     larger.set_auth_store(auth);
     larger.exec("CREATE TABLE secret_inputs (id INTEGER, payload SECRET)");
-    larger
-        .execute_query_with_params(
-            "INSERT INTO secret_inputs (id,payload) VALUES (1,$1),(2,$1),(3,$1)",
-            std::slice::from_ref(&secret),
-        )
-        .expect("larger seed");
+    larger.exec_params(
+        "INSERT INTO secret_inputs (id,payload) VALUES (1,$1),(2,$1),(3,$1)",
+        std::slice::from_ref(&secret),
+    );
     for query in [
         "SELECT id FROM secret_inputs WHERE payload = $1",
         "SELECT id, LENGTH('x') AS marker FROM secret_inputs WHERE payload = $1",
         "SELECT id, COUNT(*) AS total FROM secret_inputs GROUP BY id HAVING LENGTH($1) > 0",
     ] {
-        let result = larger
-            .execute_query_with_params(query, std::slice::from_ref(&secret))
-            .expect("value fits the larger allowance");
+        let result = larger.exec_params(query, std::slice::from_ref(&secret));
         assert_eq!(result.result.records.len(), 3, "{query}");
     }
     let result = larger.exec("SELECT MIN(payload) AS minimum FROM secret_inputs");
@@ -495,11 +489,7 @@ fn mutation_memory_index_growth_is_reserved_before_data_changes() {
         )
         .expect("reserve");
     let sql = format!("UPDATE growth SET payload = '{}'", "x".repeat(16 * 1024));
-    assert!(runtime
-        .execute_query(&sql)
-        .expect_err("index bytes must participate in admission")
-        .to_string()
-        .contains("over budget"));
+    assert!(runtime.exec_err(&sql).to_string().contains("over budget"));
     assert_eq!(
         runtime
             .exec("SELECT payload FROM growth WHERE payload = 'small'")
@@ -593,12 +583,10 @@ fn mutation_memory_wal_child() {
     runtime.exec("CREATE TABLE growth (payload TEXT)");
     runtime.exec("INSERT INTO growth (payload) VALUES ('small')");
     runtime.exec("UPDATE growth SET payload = 'committed'");
-    let denied = runtime
-        .execute_query(&format!(
-            "UPDATE growth SET payload = '{}'",
-            "x".repeat(900 * 1024)
-        ))
-        .expect_err("memory admission must reject the replacement");
+    let denied = runtime.exec_err(&format!(
+        "UPDATE growth SET payload = '{}'",
+        "x".repeat(900 * 1024)
+    ));
     assert!(denied.to_string().contains("over budget"), "{denied}");
     std::process::exit(0);
 }
@@ -649,11 +637,9 @@ fn mutation_memory_late_constraint_error_changes_no_row() {
             .join(",");
         runtime.exec(&format!("INSERT INTO growth (id,record_key) VALUES {rows}"));
     }
-    let error = runtime
-        .execute_query(
-            "UPDATE growth SET record_key = CASE WHEN id = 2999 THEN 10000 ELSE id + 10000 END",
-        )
-        .expect_err("cross-chunk collision");
+    let error = runtime.exec_err(
+        "UPDATE growth SET record_key = CASE WHEN id = 2999 THEN 10000 ELSE id + 10000 END",
+    );
     assert!(
         error.to_string().to_lowercase().contains("unique"),
         "{error}"

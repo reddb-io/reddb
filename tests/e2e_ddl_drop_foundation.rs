@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec_ok as exec, rt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -181,9 +182,7 @@ fn create_keyed_models_are_visible_in_typed_show_filters() {
         ("SHOW CONFIGS", app_settings.as_str(), "kv", "config"),
         ("SHOW VAULTS", secrets.as_str(), "kv", "vault"),
     ] {
-        let result = rt
-            .execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let result = rt.exec(sql);
         assert!(
             result.result.records.iter().any(|row| {
                 text_field(row, "name") == expected_name

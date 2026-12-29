@@ -1,10 +1,11 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::RedDBRuntime;
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn start() -> RedDBRuntime {
@@ -27,9 +28,7 @@ fn start() -> RedDBRuntime {
 }
 
 fn values(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
-    let answer = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let answer = runtime.exec(sql);
     let mut values: Vec<_> = answer
         .result
         .records

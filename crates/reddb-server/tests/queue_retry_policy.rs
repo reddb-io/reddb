@@ -12,14 +12,11 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    rt.exec(sql);
 }
 
 fn read_one_message_id(rt: &RedDBRuntime, sql: &str) -> Option<String> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     result
         .result
         .records
@@ -39,9 +36,7 @@ fn text_value(record: &reddb_server::storage::query::UnifiedRecord, column: &str
 
 fn delivered_message_id(rt: &RedDBRuntime, queue: &str, group: &str) -> String {
     let sql = format!("QUEUE READ {queue} GROUP {group} CONSUMER c1 COUNT 1");
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(&sql);
     let record = result
         .result
         .records
@@ -216,11 +211,9 @@ fn nack_delay_override_is_rejected_for_read_only_identity() {
     let mid = delivered_message_id(&rt, "qretry_unauth", "workers");
 
     set_current_auth_identity("alice".to_string(), Role::Read);
-    let err = rt
-        .execute_query(&format!(
-            "QUEUE NACK qretry_unauth GROUP workers '{mid}' WITH DELAY 30s"
-        ))
-        .expect_err("Read role must not be allowed to override NACK delay");
+    let err = rt.exec_err(&format!(
+        "QUEUE NACK qretry_unauth GROUP workers '{mid}' WITH DELAY 30s"
+    ));
     clear_current_auth_identity();
     let msg = format!("{err:?}");
     assert!(

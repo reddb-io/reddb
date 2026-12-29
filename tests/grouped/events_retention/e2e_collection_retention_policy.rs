@@ -42,9 +42,7 @@ fn alter_set_retention_without_timestamp_column_is_rejected() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
     q.exec("CREATE TABLE plain (id INTEGER, name TEXT)");
-    let err = q
-        .execute_query("ALTER COLLECTION plain SET RETENTION 7 DAYS")
-        .expect_err("retention without timestamp column must error");
+    let err = q.exec_err("ALTER COLLECTION plain SET RETENTION 7 DAYS");
     let msg = err.to_string();
     assert!(
         msg.contains("no timestamp column"),
@@ -122,18 +120,15 @@ fn explicit_retention_uses_the_named_column_after_reopen() {
         "CREATE TABLE business_events (id INT, received_at TIMESTAMP NOT NULL, occurred_at TIMESTAMP NOT NULL, nullable_at TIMESTAMP)",
         "INSERT INTO business_events (id, received_at, occurred_at) VALUES (1, 4000000000, 1), (2, 1, 4000000000)",
     ] {
-        rt.execute_query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        rt.exec(sql);
     }
     for column in ["nullable_at", "missing", "id"] {
         let sql = format!("ALTER COLLECTION business_events SET RETENTION 30 d ON {column}");
-        let error = rt
-            .execute_query(&sql)
-            .expect_err("invalid retention column");
+        let error = rt.exec_err(&sql);
         assert!(error.to_string().contains("temporal NOT NULL"), "{error}");
     }
     rt.exec("ALTER COLLECTION business_events SET RETENTION 30 d ON occurred_at");
-    rt.execute_query("ALTER TABLE business_events RENAME COLUMN occurred_at TO event_time")
-        .expect_err("active retention column cannot be renamed");
+    rt.exec_err("ALTER TABLE business_events RENAME COLUMN occurred_at TO event_time");
 
     let rt = support::checkpoint_and_reopen(&path, rt);
     rt.exec("ALTER COLLECTION business_events SET RETENTION 60 d");

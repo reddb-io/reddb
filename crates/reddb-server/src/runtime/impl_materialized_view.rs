@@ -1150,27 +1150,20 @@ mod universal_ttl_tests {
         let rt = RedDBRuntime::in_memory().expect("runtime");
         rt.exec("CREATE COLLECTION audit KIND blockchain");
 
-        let ttl_err = rt
-            .execute_query("INSERT INTO audit (action) VALUES ('login') WITH TTL 60s")
-            .expect_err("ledger must reject WITH TTL");
+        let ttl_err = rt.exec_err("INSERT INTO audit (action) VALUES ('login') WITH TTL 60s");
         assert!(
             format!("{ttl_err:?}").contains("hash chain"),
             "unexpected error: {ttl_err:?}"
         );
 
         let exp_err = rt
-            .execute_query(
-                "INSERT INTO audit (action) VALUES ('login') WITH EXPIRES AT 9999999999000",
-            )
-            .expect_err("ledger must reject WITH EXPIRES AT");
+            .exec_err("INSERT INTO audit (action) VALUES ('login') WITH EXPIRES AT 9999999999000");
         assert!(
             format!("{exp_err:?}").contains("hash chain"),
             "unexpected error: {exp_err:?}"
         );
 
-        let ret_err = rt
-            .execute_query("ALTER COLLECTION audit SET RETENTION 7d")
-            .expect_err("ledger must reject SET RETENTION");
+        let ret_err = rt.exec_err("ALTER COLLECTION audit SET RETENTION 7d");
         assert!(
             format!("{ret_err:?}").contains("hash chain"),
             "unexpected error: {ret_err:?}"

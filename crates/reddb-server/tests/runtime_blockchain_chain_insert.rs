@@ -48,7 +48,7 @@ fn caller_prev_hash_mismatch_returns_chain_conflict() {
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('alice', '{bogus}', {height}, {ts})"
     );
-    let err = rt.execute_query(&stmt).expect_err("conflict");
+    let err = rt.exec_err(&stmt);
     match err {
         RedDBError::InvalidOperation(msg) => {
             assert!(msg.starts_with("BlockchainConflict:"), "got {msg}");
@@ -74,7 +74,7 @@ fn caller_height_mismatch_returns_chain_conflict() {
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('alice', '{prev}', {bad_height}, {ts})"
     );
-    let err = rt.execute_query(&stmt).expect_err("conflict");
+    let err = rt.exec_err(&stmt);
     match err {
         RedDBError::InvalidOperation(msg) => {
             assert!(msg.starts_with("BlockchainConflict:"), "got {msg}");
@@ -96,7 +96,7 @@ fn caller_timestamp_outside_60s_returns_chain_conflict() {
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('alice', '{prev}', {height}, {ts})"
     );
-    let err = rt.execute_query(&stmt).expect_err("conflict");
+    let err = rt.exec_err(&stmt);
     match err {
         RedDBError::InvalidOperation(msg) => {
             assert!(msg.starts_with("BlockchainConflict:"), "got {msg}");

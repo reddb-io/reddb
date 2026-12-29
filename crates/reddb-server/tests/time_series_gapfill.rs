@@ -133,11 +133,7 @@ fn a_tag_named_metric_and_the_sample_metric_partition_independently() {
         FROM readings WHERE timestamp >= $1 AND timestamp < $2
         GROUP BY metric, tags.metric, bucket ORDER BY actual_metric, tag_metric, bucket";
     let bounds = [Value::Integer(0), Value::Integer(120_000_000_000)];
-    let rows = rt
-        .execute_query_with_params(sql, &bounds)
-        .unwrap()
-        .result
-        .records;
+    let rows = rt.exec_params(sql, &bounds).result.records;
     assert_eq!(rows.len(), 8);
     for (metric, tag, value) in [
         ("cpu", Value::text("core"), 6.0),

@@ -1407,8 +1407,7 @@ mod first_node_tests {
             "INSERT INTO links EDGE (label,from,to,visible) VALUES ('calls','alice','bob',true)",
             "INSERT INTO links EDGE (label,from,to,visible) VALUES ('calls','bob','cara',true)",
         ] {
-            rt.execute_query(sql)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            rt.exec(sql);
         }
     }
 

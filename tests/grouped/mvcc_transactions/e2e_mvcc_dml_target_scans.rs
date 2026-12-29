@@ -5,9 +5,7 @@ use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
@@ -17,11 +15,7 @@ fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-        .result
-        .records
-        .len()
+    rt.exec(sql).result.records.len()
 }
 
 #[test]

@@ -895,9 +895,7 @@ mod b146_tests {
     }
 
     fn sql(runtime: &RedDBRuntime, statement: &str) {
-        runtime
-            .execute_query(statement)
-            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        runtime.exec(statement);
     }
 
     fn fixture() -> Fixture {

@@ -10,7 +10,7 @@ fn sql_quoted_identifiers_persist_and_roundtrip_schema() {
     {
         let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
         rt.exec(r#"CREATE TABLE "select" ("key name" INT PRIMARY KEY, "a""b" TEXT, "CASE" INT, "body" JSON)"#);
-        rt.execute_query_with_params(
+        rt.exec_params(
             r#"INSERT INTO "select" ("key name", "a""b", "CASE", "body") VALUES ($1,$2,$3,$4)"#,
             &[
                 Value::Integer(1),
@@ -18,8 +18,7 @@ fn sql_quoted_identifiers_persist_and_roundtrip_schema() {
                 Value::Integer(7),
                 Value::Json(br#"{"text":"unchanged","array":["one","two"]}"#.to_vec()),
             ],
-        )
-        .expect("parameters");
+        );
         let result =
             rt.exec(r#"SELECT "a""b" AS "output name", "CASE" FROM "select" WHERE "key name"=1"#);
         assert_eq!(
@@ -116,11 +115,10 @@ fn signed_vector_insert_matches_parameter_and_exact_search() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
     rt.exec("CREATE VECTOR signed_embeddings DIM 2 METRIC cosine");
     rt.exec("INSERT INTO signed_embeddings VECTOR (dense,content) VALUES ([-0.25,0.5],'literal')");
-    rt.execute_query_with_params(
+    rt.exec_params(
         "INSERT INTO signed_embeddings VECTOR (dense,content) VALUES ($1,$2)",
         &[Value::Vector(vec![-0.25, 0.5]), Value::text("parameter")],
-    )
-    .expect("signed parameter");
+    );
     let result = rt.exec("VECTOR SEARCH signed_embeddings SIMILAR TO [-0.25,0.5] LIMIT 2");
     assert_eq!(result.result.records.len(), 2);
     let mut contents = Vec::new();

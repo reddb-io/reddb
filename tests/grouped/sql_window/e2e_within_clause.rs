@@ -272,7 +272,7 @@ fn set_local_tenant_scopes_to_transaction() {
 fn set_local_tenant_outside_transaction_errors() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT, tenant_id TEXT)");
-    let err = rt.execute_query("SET LOCAL TENANT 'acme'").unwrap_err();
+    let err = rt.exec_err("SET LOCAL TENANT 'acme'");
     let msg = format!("{err:?}");
     assert!(
         msg.contains("active transaction"),

@@ -208,11 +208,9 @@ fn secret_ref_guard_rejects_depth_two_chain_at_write() {
         r#"VAULT PUT {secrets}.chain = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"api_key"}}"#
     ));
 
-    let err = rt
-        .execute_query(&format!(
-            "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.chain)"
-        ))
-        .expect_err("depth-2 chain must be rejected at write");
+    let err = rt.exec_err(&format!(
+        "PUT CONFIG {app} api_key = SECRET_REF(vault, {secrets}.chain)"
+    ));
     let msg = err.to_string();
     assert!(
         msg.contains("secret_ref chain rejected"),
@@ -242,11 +240,9 @@ fn secret_ref_guard_rejects_cycle_at_write() {
         r#"VAULT PUT {secrets}.loop = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"loop"}}"#
     ));
 
-    let err = rt
-        .execute_query(&format!(
-            "PUT CONFIG {app} loop_key = SECRET_REF(vault, {secrets}.loop)"
-        ))
-        .expect_err("cyclic ref must be rejected at write");
+    let err = rt.exec_err(&format!(
+        "PUT CONFIG {app} loop_key = SECRET_REF(vault, {secrets}.loop)"
+    ));
     let msg = err.to_string();
     assert!(msg.contains("secret_ref chain rejected"), "{msg}");
     assert!(
@@ -277,9 +273,7 @@ fn secret_ref_guard_read_backstop_when_store_contains_chain() {
         r#"VAULT ROTATE {secrets}.api_key = {{"type":"secret_ref","store":"vault","collection":"{secrets}","key":"deeper"}}"#
     ));
 
-    let err = rt
-        .execute_query(&format!("RESOLVE CONFIG {app} api_key"))
-        .expect_err("resolver must refuse to follow a chain");
+    let err = rt.exec_err(&format!("RESOLVE CONFIG {app} api_key"));
     let msg = err.to_string();
     assert!(msg.contains("secret_ref chain rejected"), "{msg}");
     assert!(

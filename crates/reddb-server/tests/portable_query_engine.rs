@@ -123,10 +123,7 @@ fn native_parameter_paths_keep_shared_types_and_execution() {
         Value::Integer(10),
         Value::Integer(0),
     ];
-    let native = runtime
-        .execute_query_with_params(sql, &values)
-        .expect("native parameters")
-        .result;
+    let native = runtime.exec_params(sql, &values).result;
     let portable = local
         .query_with_params(sql, &values, 2000)
         .expect("portable parameters");

@@ -667,9 +667,7 @@ fn create_vault_requires_unsealed_key_provider() {
     let rt = RedDBRuntime::with_options(pager_backed_options(guard.path()))
         .expect("runtime should open");
 
-    let err = rt
-        .execute_query("CREATE VAULT secrets")
-        .expect_err("CREATE VAULT must not simulate key material");
+    let err = rt.exec_err("CREATE VAULT secrets");
     assert!(err.to_string().contains("enabled, unsealed vault"));
 
     drop(guard);

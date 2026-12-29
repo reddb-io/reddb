@@ -13,9 +13,7 @@ fn open_runtime() -> RedDBRuntime {
 }
 
 fn show_value(rt: &RedDBRuntime, key: &str) -> Option<String> {
-    let result = rt
-        .execute_query(&format!("SHOW CONFIG {key}"))
-        .unwrap_or_else(|err| panic!("SHOW CONFIG {key}: {err:?}"));
+    let result = rt.exec(&format!("SHOW CONFIG {key}"));
     let record = result.result.records.first()?;
     record.get("value").map(|v| format!("{v:?}"))
 }

@@ -7890,9 +7890,7 @@ mod parallel_group_by_tests {
         }
 
         let extract_rows = |sql: &str, cols: &[&str]| -> Vec<Vec<Value>> {
-            let res = rt
-                .execute_query(sql)
-                .unwrap_or_else(|e| panic!("query failed `{sql}`: {e}"));
+            let res = rt.exec(sql);
             res.result
                 .records
                 .iter()
@@ -8097,12 +8095,10 @@ mod parallel_group_by_tests {
         }
         rt_budget.exec("SET CONFIG stream.executor.max_materialized_rows = 5");
         for lim in [0, 2] {
-            let err = rt_budget
-                .execute_query(&format!(
-                    "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+            let err = rt_budget.exec_err(&format!(
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
                      FROM budget_t GROUP BY tenant_id ORDER BY tenant_id LIMIT {lim}"
-                ))
-                .expect_err("tight materialization ceiling must fail closed even with small LIMIT");
+            ));
             assert!(
                 matches!(
                     err,
@@ -8569,15 +8565,11 @@ mod parallel_group_by_tests {
          WHERE amount >= 30 GROUP BY grp";
 
     fn run_sql(rt: &RedDBRuntime, sql: &str) -> u64 {
-        rt.execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-            .affected_rows
+        rt.exec(sql).affected_rows
     }
 
     fn count_and_sum(rt: &RedDBRuntime, sql: &str) -> (i64, i64) {
-        let answer = rt
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let answer = rt.exec(sql);
         let mut totals = (0, 0);
         for record in &answer.result.records {
             let number = |name: &str| match record.get(name) {
@@ -9159,7 +9151,7 @@ mod aggregate_numeric_route_parity_tests {
             );
             assert_eq!(number(record.get("amount").expect("sum alias")), amount);
         }
-        let error = runtime.execute_query("SELECT bucket AS tenant, SUM(value) FROM samples AS s GROUP BY s.tenant HAVING COUNT(*) > 0").expect_err("qualified name cannot resolve to SELECT alias");
+        let error = runtime.exec_err("SELECT bucket AS tenant, SUM(value) FROM samples AS s GROUP BY s.tenant HAVING COUNT(*) > 0");
         assert!(error.to_string().contains("must appear in GROUP BY"));
     }
 
@@ -9210,9 +9202,7 @@ mod aggregate_numeric_route_parity_tests {
             "SELECT H3_PARENT(bucket, 16) AS cell, COUNT(*) FROM samples GROUP BY cell",
             "SELECT COUNT(*) FROM samples GROUP BY H3_PARENT(bucket, 16)",
         ] {
-            let error = runtime
-                .execute_query(sql)
-                .expect_err("invalid native H3 resolution");
+            let error = runtime.exec_err(sql);
             assert!(error
                 .to_string()
                 .contains("H3_PARENT H3 resolution 16 is invalid"));
@@ -9416,9 +9406,7 @@ mod materialization_limit_tests {
         let rt = mk_runtime();
         seed_distinct(&rt, 25);
         set_limit(&rt, 10);
-        let err = rt
-            .execute_query("SELECT COUNT(*), city FROM big_table GROUP BY city")
-            .expect_err("aggregation past the ceiling must terminate");
+        let err = rt.exec_err("SELECT COUNT(*), city FROM big_table GROUP BY city");
         match err {
             RedDBError::MaterializationLimitExceeded {
                 executor,
@@ -9438,9 +9426,7 @@ mod materialization_limit_tests {
         let rt = mk_runtime();
         seed_distinct(&rt, 25);
         set_limit(&rt, 10);
-        let err = rt
-            .execute_query("SELECT * FROM big_table ORDER BY name")
-            .expect_err("sort past the ceiling must terminate");
+        let err = rt.exec_err("SELECT * FROM big_table ORDER BY name");
         match err {
             RedDBError::MaterializationLimitExceeded {
                 executor,
@@ -9492,9 +9478,7 @@ mod materialization_limit_tests {
         let rt = mk_runtime();
         seed_distinct(&rt, 25);
         set_limit(&rt, 10);
-        let err = rt
-            .execute_query("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM big_table")
-            .expect_err("window past the ceiling must terminate");
+        let err = rt.exec_err("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM big_table");
         match err {
             RedDBError::MaterializationLimitExceeded {
                 executor,
@@ -10027,9 +10011,7 @@ mod streaming_group_memory_tests {
             runtime.exec(&format!("INSERT INTO grouped_many (cohort) VALUES ({id})"));
         }
         runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 10");
-        let error = runtime
-            .execute_query("SELECT cohort, COUNT(*) FROM grouped_many GROUP BY cohort")
-            .expect_err("reject the first group beyond the ceiling");
+        let error = runtime.exec_err("SELECT cohort, COUNT(*) FROM grouped_many GROUP BY cohort");
         match error {
             crate::RedDBError::MaterializationLimitExceeded {
                 executor,
@@ -10053,9 +10035,7 @@ mod streaming_group_memory_tests {
         let budget =
             crate::runtime::function_budget::Scope::enter(256, 10_000).expect("bounded scan work");
         let sql = "SELECT COUNT(*) AS n FROM grouped_rows WHERE cohort=99999";
-        let error = runtime
-            .execute_query(sql)
-            .expect_err("charge nonmatching rows");
+        let error = runtime.exec_err(sql);
         assert!(error.to_string().contains("work_max"), "{error}");
         drop(budget);
         let result = runtime.exec(sql);
@@ -10069,9 +10049,7 @@ mod streaming_group_memory_tests {
         {
             let _budget = crate::runtime::function_budget::Scope::enter(256, 10_000)
                 .expect("bounded scan work");
-            let error = runtime
-                .execute_query(sql)
-                .expect_err("abort a partial aggregate");
+            let error = runtime.exec_err(sql);
             assert!(error.to_string().contains("work_max"), "{error}");
         }
         let result = runtime.exec(sql);
@@ -10262,9 +10240,7 @@ mod dense_document_count_tests {
         warm(&rt, 119);
         {
             let _scope = function_budget::Scope::enter(16, 10_000).unwrap();
-            let err = rt
-                .execute_query(SQL)
-                .expect_err("must charge each visited row");
+            let err = rt.exec_err(SQL);
             assert!(err.to_string().contains("work_max"), "{err}");
         }
         {
@@ -11541,8 +11517,7 @@ mod indexed_aggregate_tests {
                 "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
                 placeholders.join(", ")
             );
-            rt.execute_query_with_params(&sql, &params)
-                .expect("batch insert");
+            rt.exec_params(&sql, &params);
         }
 
         let query_unordered =
@@ -11631,8 +11606,7 @@ mod indexed_aggregate_tests {
         }
         let backed0_ord_ms = t1_ord.elapsed().as_secs_f64() * 1000.0 / 5.0;
         let update_sql = "UPDATE accounts SET balance = balance + $1 WHERE id = $2";
-        rt.execute_query_with_params(update_sql, &[Value::Integer(100), Value::Integer(1)])
-            .expect("update id=1");
+        rt.exec_params(update_sql, &[Value::Integer(100), Value::Integer(1)]);
         let backed1_res = rt.exec(query_unordered);
         let mut expected_after_1 = baseline_groups.clone();
         expected_after_1[1].2 += 100.0;
@@ -11640,24 +11614,14 @@ mod indexed_aggregate_tests {
         let tu = Instant::now();
         let (_, update_scan_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
             for id in 2..=401i64 {
-                let r = rt
-                    .execute_query_with_params(
-                        update_sql,
-                        &[Value::Integer(50), Value::Integer(id)],
-                    )
-                    .expect("cold update");
+                let r = rt.exec_params(update_sql, &[Value::Integer(50), Value::Integer(id)]);
                 assert_eq!(r.affected_rows, 1);
             }
         });
         let cold_update_400_ms = tu.elapsed().as_secs_f64() * 1000.0;
         let cold_update_page_reads = update_scan_metrics.logical_page_reads;
         for id in 1000..1016i64 {
-            let r = rt
-                .execute_query_with_params(
-                    "DELETE FROM accounts WHERE id = $1",
-                    &[Value::Integer(id)],
-                )
-                .expect("delete cold row");
+            let r = rt.exec_params("DELETE FROM accounts WHERE id = $1", &[Value::Integer(id)]);
             assert_eq!(r.affected_rows, 1);
         }
         for batch_start in (20_001..=20_200i64).step_by(100) {
@@ -11682,8 +11646,7 @@ mod indexed_aggregate_tests {
                 "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
                 placeholders.join(", ")
             );
-            rt.execute_query_with_params(&sql, &params)
-                .expect("overlay batch insert");
+            rt.exec_params(&sql, &params);
         }
         let mut expected_overlay = expected_after_1;
         for id in 2..=401i64 {
@@ -11763,7 +11726,7 @@ mod indexed_aggregate_tests {
                 ),
             ];
             for (id, grp, ig, flag, val) in rows {
-                rt.execute_query_with_params(
+                rt.exec_params(
                     "INSERT INTO mixed_agg (id, grp, ig, flag, val) VALUES ($1, $2, $3, $4, $5)",
                     &[
                         Value::Integer(id),
@@ -11772,8 +11735,7 @@ mod indexed_aggregate_tests {
                         flag.map(Value::Boolean).unwrap_or(Value::Null),
                         val.map(Value::Float).unwrap_or(Value::Null),
                     ],
-                )
-                .expect("insert");
+                );
             }
 
             let queries = [
@@ -11946,11 +11908,10 @@ mod indexed_aggregate_tests {
                                         } else {
                                             let pk = ((iter * 37 + r as i64 * 13) % rows) + 1;
                                             let res = rt_r
-                                                .execute_query_with_params(
+                                                .exec_params(
                                                     "SELECT id, balance FROM accounts WHERE id = $1",
                                                     &[Value::Integer(pk)],
-                                                )
-                                                .expect("concurrent point read");
+                                                );
                                             assert_eq!(
                                                 res.result.records.len(),
                                                 1,
@@ -11978,11 +11939,10 @@ mod indexed_aggregate_tests {
                                             ((i - 80) % 16) + 1
                                         };
                                         let res = rt_w
-                                            .execute_query_with_params(
+                                            .exec_params(
                                                 "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
                                                 &[Value::Integer(delta_per_update), Value::Integer(pk)],
-                                            )
-                                            .expect("cold mixed update");
+                                            );
                                         assert_eq!(res.affected_rows, 1);
                                     }
                                 })

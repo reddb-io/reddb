@@ -240,9 +240,7 @@ fn expressions_public_example_schemas_execute() {
 fn expressions_generated_outputs_enforce_types_nullability_and_overflow() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     schema(&runtime);
-    let given = runtime
-        .execute_query("INSERT INTO orders (id, quantity, total) VALUES (1, 2, 999)")
-        .expect_err("a generated column takes no value (B-1172)");
+    let given = runtime.exec_err("INSERT INTO orders (id, quantity, total) VALUES (1, 2, 999)");
     assert!(given.to_string().contains("total"), "{given}");
     runtime.exec("INSERT INTO orders (id, quantity) VALUES (1, 2)");
     assert_eq!(value(&runtime, "total"), Value::Integer(10));

@@ -37,9 +37,7 @@ fn many_rows_with_parameters() {
     let params = (0..ROWS)
         .flat_map(|row| [Value::Integer(row as i64), Value::text(format!("n{row}"))])
         .collect::<Vec<_>>();
-    runtime
-        .execute_query_with_params(&format!("INSERT INTO t (id, name) VALUES {rows}"), &params)
-        .expect("insert");
+    runtime.exec_params(&format!("INSERT INTO t (id, name) VALUES {rows}"), &params);
     assert_eq!(count(&runtime, "SELECT COUNT(*) AS n FROM t"), ROWS as i64);
     assert_eq!(
         count(
@@ -171,10 +169,7 @@ fn one_huge_row_is_refused_with_the_ways_out_and_stores_nothing() {
         format!("INSERT INTO t (id, name) VALUES (1, 'a'), (2, [{sum}])"),
         format!("SELECT COUNT(*) AS n FROM t WHERE id IN (1, coalesce({sum}))"),
     ] {
-        let error = runtime
-            .execute_query(&sql)
-            .expect_err("too long")
-            .to_string();
+        let error = runtime.exec_err(&sql).to_string();
         for part in ["max_tokens = 8192", "split the statement", "parameters"] {
             assert!(error.contains(part), "{error}");
         }

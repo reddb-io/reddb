@@ -3,15 +3,11 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn execute(rt: &RedDBRuntime, query: &str) {
-    rt.execute_query(query)
-        .unwrap_or_else(|err| panic!("{query}: {err}"));
+    rt.exec(query);
 }
 
 fn duplicate(rt: &RedDBRuntime, query: &str) {
-    let error = rt
-        .execute_query(query)
-        .expect_err("duplicate must fail")
-        .to_string();
+    let error = rt.exec_err(query).to_string();
     assert!(error.to_ascii_lowercase().contains("unique"), "{error}");
 }
 
@@ -60,11 +56,9 @@ fn table_unique_constraints_reject_invalid_definitions_before_creation() {
         "CONSTRAINT same UNIQUE (left_key), CONSTRAINT SAME UNIQUE (right_key)",
         "CONSTRAINT uniq_left_key UNIQUE (right_key)",
     ] {
-        let error = rt
-            .execute_query(&format!(
-                "CREATE TABLE invalid_pair (left_key INT UNIQUE, right_key TEXT, {clause})"
-            ))
-            .expect_err("invalid definition");
+        let error = rt.exec_err(&format!(
+            "CREATE TABLE invalid_pair (left_key INT UNIQUE, right_key TEXT, {clause})"
+        ));
         assert!(error.to_string().contains("UNIQUE"), "{error}");
         execute(&rt, "CREATE TABLE invalid_pair (id INT)");
         execute(&rt, "DROP TABLE invalid_pair");
@@ -132,7 +126,7 @@ fn table_unique_constraints_explain_alter_never_omits_constraint_changes() {
         "EXPLAIN ALTER FOR CREATE TABLE pairs (left_key INT, right_key TEXT)",
         "EXPLAIN ALTER FOR CREATE TABLE fresh (left_key INT, right_key TEXT, UNIQUE (left_key, right_key))",
     ] {
-        let error = rt.execute_query(query).expect_err("unsupported constraint migration");
+        let error = rt.exec_err(query);
         assert!(error.to_string().contains("table-level UNIQUE"), "{error}");
     }
 }

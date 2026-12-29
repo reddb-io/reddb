@@ -6,9 +6,7 @@ use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     let mut ids: Vec<i64> = result
         .result
         .records
@@ -24,9 +22,7 @@ fn ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
 }
 
 fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
@@ -36,9 +32,7 @@ fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
 }
 
 fn single_u64(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
@@ -48,9 +42,7 @@ fn single_u64(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
 }
 
 fn single_text(rt: &RedDBRuntime, sql: &str, column: &str) -> String {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get(column) {
         Some(Value::Text(value)) => value.to_string(),
@@ -59,11 +51,7 @@ fn single_text(rt: &RedDBRuntime, sql: &str, column: &str) -> String {
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-        .result
-        .records
-        .len()
+    rt.exec(sql).result.records.len()
 }
 
 fn commit(rt: &RedDBRuntime, conn: u64, message: &str) -> String {

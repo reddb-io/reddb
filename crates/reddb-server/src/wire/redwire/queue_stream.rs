@@ -782,9 +782,7 @@ mod tests {
         rt.exec("QUEUE PUSH qzero 'stay-ready'");
         let probe = rt.exec("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 0");
         assert!(probe.result.records.is_empty());
-        let err = rt
-            .execute_query("QUEUE READ qzero GROUP missing_grp CONSUMER c0 COUNT 0")
-            .expect_err("missing group must fail");
+        let err = rt.exec_err("QUEUE READ qzero GROUP missing_grp CONSUMER c0 COUNT 0");
         assert!(
             err.to_string().contains("missing_grp"),
             "unexpected error: {err}"

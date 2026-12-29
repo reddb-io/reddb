@@ -1557,9 +1557,7 @@ mod tests {
         let sql = "-- report\nWITH t AS (SELECT id FROM users) SELECT id FROM t WHERE id = $1";
         for id in [2, 1] {
             let value = reddb_types::Value::Integer(id);
-            let result = rt
-                .execute_query_with_params(sql, std::slice::from_ref(&value))
-                .expect("bind CTE query");
+            let result = rt.exec_params(sql, std::slice::from_ref(&value));
             assert_eq!(result.result.records.len(), 1);
             assert_eq!(result.result.records[0].get("id"), Some(&value));
         }

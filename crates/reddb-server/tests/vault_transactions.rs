@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
@@ -72,9 +75,7 @@ fn open_with_durability(
 }
 
 fn execute(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    runtime.exec(sql)
 }
 
 fn reveal(runtime: &RedDBRuntime, path: &str) -> Value {
@@ -340,8 +341,7 @@ fn autocommit_conflict_aborts_all_staged_vault_and_table_writes() {
         set_current_connection_id(61);
         assert_eq!(reveal(&runtime, "red.vault.token"), Value::text("loser"));
         assert!(runtime
-            .execute_query("COMMIT")
-            .expect_err("conflict")
+            .exec_err("COMMIT")
             .to_string()
             .contains("serialization conflict"));
         assert_eq!(reveal(&runtime, "red.vault.token"), Value::text("winner"));
@@ -558,8 +558,7 @@ fn serializable_vault_absence_and_listing_reads_prevent_write_skew() {
         execute(&runtime, "COMMIT");
         set_current_connection_id(102);
         assert!(runtime
-            .execute_query("COMMIT")
-            .expect_err("write skew must abort")
+            .exec_err("COMMIT")
             .to_string()
             .contains("serialization conflict"));
         assert!(runtime

@@ -3979,17 +3979,13 @@ mod tests {
             );
         }
 
-        let error = runtime
-            .execute_query("CREATE UNIQUE INDEX idx_duplicated_id ON duplicated (id)")
-            .expect_err("the duplicates are on disk");
+        let error = runtime.exec_err("CREATE UNIQUE INDEX idx_duplicated_id ON duplicated (id)");
         assert!(
             error.to_string().contains("share the same (id) key"),
             "{error}"
         );
         runtime.exec("CREATE UNIQUE INDEX idx_clean_id ON clean (id)");
-        let error = runtime
-            .execute_query("INSERT INTO clean (id, holder) VALUES ('a', 'again')")
-            .expect_err("a duplicate of a row on disk");
+        let error = runtime.exec_err("INSERT INTO clean (id, holder) VALUES ('a', 'again')");
         assert!(error.to_string().contains("idx_clean_id"), "{error}");
     }
 
@@ -4309,9 +4305,7 @@ mod tests {
     ];
 
     fn rows_found(runtime: &RedDBRuntime, sql: &str, column: &str) -> i64 {
-        let found = runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let found = runtime.exec(sql);
         let mut values = found
             .result
             .records
@@ -4338,9 +4332,7 @@ mod tests {
                     .expect("runtime")
                 };
                 let run = |runtime: &RedDBRuntime, sql: &str| {
-                    runtime
-                        .execute_query(sql)
-                        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                    runtime.exec(sql);
                 };
                 let all_find = |runtime: &RedDBRuntime, expected: i64, when: &str| {
                     for (sql, column) in case.reads {
@@ -4447,7 +4439,7 @@ mod tests {
             .attach_policy(PrincipalRef::User(alice), "select-only")
             .unwrap();
         set_current_auth_identity("alice".to_string(), Role::Write);
-        let err = rt.execute_query("DROP TABLE foo").unwrap_err();
+        let err = rt.exec_err("DROP TABLE foo");
         clear_current_auth_identity();
         assert!(
             format!("{err}").contains("denied by IAM policy"),
@@ -4527,7 +4519,7 @@ mod tests {
             .attach_policy(PrincipalRef::User(dana), "select-only-2")
             .unwrap();
         set_current_auth_identity("dana".to_string(), Role::Write);
-        let err = rt.execute_query("TRUNCATE TABLE qux").unwrap_err();
+        let err = rt.exec_err("TRUNCATE TABLE qux");
         clear_current_auth_identity();
         assert!(
             format!("{err}").contains("denied by IAM policy"),
@@ -4568,7 +4560,7 @@ mod tests {
         rt.exec("CREATE QUEUE tasks");
         rt.exec("QUEUE PUSH tasks {'job':'a'}");
 
-        let err = rt.execute_query("TRUNCATE TABLE tasks").unwrap_err();
+        let err = rt.exec_err("TRUNCATE TABLE tasks");
         assert!(format!("{err}").contains("model mismatch: expected table, got queue"));
 
         rt.exec("TRUNCATE COLLECTION tasks");
@@ -4582,9 +4574,7 @@ mod tests {
     #[test]
     fn truncate_system_schema_is_read_only() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        let err = rt
-            .execute_query("TRUNCATE COLLECTION red.collections")
-            .unwrap_err();
+        let err = rt.exec_err("TRUNCATE COLLECTION red.collections");
         assert!(format!("{err}").contains("system schema is read-only"));
     }
 
@@ -4685,7 +4675,7 @@ mod tests {
             .get("event_id")
             .and_then(crate::json::Value::as_str)
             .is_some_and(|s| !s.is_empty()));
-        let err = rt.execute_query("SELECT id FROM users").unwrap_err();
+        let err = rt.exec_err("SELECT id FROM users");
         assert!(
             format!("{err}").contains("users"),
             "expected not-found error"
@@ -4698,7 +4688,7 @@ mod tests {
         rt.exec("CREATE TABLE plain (id INT, val TEXT)");
         rt.exec("INSERT INTO plain (id, val) VALUES (1, 'a')");
         rt.exec("DROP TABLE plain");
-        let err = rt.execute_query("SELECT id FROM plain").unwrap_err();
+        let err = rt.exec_err("SELECT id FROM plain");
         assert!(format!("{err}").contains("plain"));
     }
 
@@ -4824,8 +4814,7 @@ mod tests {
                     "UPDATE docs SET n = n + 10".to_string(),
                     "DELETE FROM docs WHERE code = 1".to_string(),
                 ] {
-                    rt.execute_query(&sql)
-                        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+                    rt.exec(&sql);
                 }
                 let events: Vec<_> = queue_payloads(&rt, "docs_events")
                     .into_iter()
@@ -5105,13 +5094,11 @@ mod tests {
     #[test]
     fn create_table_rejects_ai_policy_incapable_provider() {
         let rt = RedDBRuntime::in_memory().unwrap();
-        let err = rt
-            .execute_query(
-                "CREATE TABLE bad (id INT, body TEXT) WITH ( \
+        let err = rt.exec_err(
+            "CREATE TABLE bad (id INT, body TEXT) WITH ( \
                    EMBED (fields = ('body'), provider = 'anthropic', model = 'claude-3-5-sonnet') \
                  )",
-            )
-            .unwrap_err();
+        );
         assert!(
             err.to_string()
                 .contains("cannot serve the 'embed' modality"),
@@ -5313,26 +5300,17 @@ mod tests {
             reddb_rql::ast::QueryExpr::CreateTable(t)
                 if t.schema_mode == Some(crate::catalog::SchemaMode::Strict)
         ));
-        let err = rt
-            .execute_query(
-                "INSERT INTO orders (id, sku, amount, extra) VALUES (1, 'A', 10, 'nope')",
-            )
-            .expect_err("strict table must reject undeclared INSERT column");
+        let err =
+            rt.exec_err("INSERT INTO orders (id, sku, amount, extra) VALUES (1, 'A', 10, 'nope')");
         assert!(err.to_string().contains("strict"), "{err}");
         rt.exec("INSERT INTO orders (id, sku, amount) VALUES (1, 'A', 10)");
         rt.exec("INSERT INTO orders (id, sku, amount) VALUES (2, 'B', 20), (3, 'C', 30)");
-        let err = rt
-            .execute_query("UPDATE orders SET extra = 'nope' WHERE id = 1")
-            .expect_err("strict table must reject undeclared UPDATE column");
+        let err = rt.exec_err("UPDATE orders SET extra = 'nope' WHERE id = 1");
         assert!(err.to_string().contains("strict"), "{err}");
-        let err = rt
-            .execute_query("CREATE INDEX idx_orders_extra ON orders (extra)")
-            .expect_err("strict table must reject undeclared index column");
+        let err = rt.exec_err("CREATE INDEX idx_orders_extra ON orders (extra)");
         assert!(err.to_string().contains("strict"), "{err}");
         rt.exec("CREATE INDEX idx_orders_sku ON orders (sku)");
-        let err = rt
-            .execute_query("SELECT id FROM orders WHERE missing + 1 > 1")
-            .expect_err("unknown column must fail");
+        let err = rt.exec_err("SELECT id FROM orders WHERE missing + 1 > 1");
         assert!(err.to_string().contains("unknown column"), "{err}");
         rt.exec("ALTER TABLE orders SET FLEXIBLE = true");
         assert_eq!(
@@ -5370,8 +5348,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let options = RedDBOptions::persistent(dir.path().join("flexible.rdb"));
         let int_ids = |rt: &RedDBRuntime, sql: &str| -> Vec<i64> {
-            rt.execute_query(sql)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            rt.exec(sql)
                 .result
                 .records
                 .iter()
@@ -5447,9 +5424,7 @@ mod tests {
                 ),
                 vec![2, 3]
             );
-            let typo_err = rt
-                .execute_query("SELECT id FROM products WHERE nonexistent_typo + 1 > 1")
-                .expect_err("typo must remain unknown column error");
+            let typo_err = rt.exec_err("SELECT id FROM products WHERE nonexistent_typo + 1 > 1");
             assert!(
                 typo_err.to_string().contains("unknown column"),
                 "{typo_err}"
@@ -5528,9 +5503,8 @@ mod tests {
                 ),
                 vec![1]
             );
-            let typo_err = reopened
-                .execute_query("SELECT id FROM products WHERE nonexistent_typo + 1 > 1")
-                .expect_err("typo must still fail after cold reopen");
+            let typo_err =
+                reopened.exec_err("SELECT id FROM products WHERE nonexistent_typo + 1 > 1");
             assert!(
                 typo_err.to_string().contains("unknown column"),
                 "{typo_err}"

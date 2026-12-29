@@ -45,10 +45,9 @@ fn insert_missing_required_field_rejected() {
     registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA).unwrap();
     rt.exec("CREATE TIMESERIES events");
     let err = rt
-        .execute_query(
+        .exec_err(
             r#"INSERT INTO events (metric, value, event_name, payload) VALUES ('events', 1.0, 'page_view', '{}')"#,
-        )
-        .unwrap_err();
+        );
     match err {
         RedDBError::InvalidOperation(body) => {
             assert!(
@@ -71,10 +70,9 @@ fn insert_unknown_field_rejected() {
     registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA).unwrap();
     rt.exec("CREATE TIMESERIES events");
     let err = rt
-        .execute_query(
+        .exec_err(
             r#"INSERT INTO events (metric, value, event_name, payload) VALUES ('events', 1.0, 'page_view', '{"url":"/x","mystery":"y"}')"#,
-        )
-        .unwrap_err();
+        );
     match err {
         RedDBError::InvalidOperation(body) => {
             assert!(

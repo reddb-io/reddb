@@ -18,11 +18,10 @@ fn declared_columns_round_trip_with_native_values_after_insert_and_update() {
         let db = open();
         db.exec("CREATE TABLE assets (id INTEGER PRIMARY KEY, token UUID UNIQUE, mac MACADDR, amount DECIMAL_TEXT, link ROWREF)");
         db.exec("INSERT INTO assets (id, token, mac, amount, link) VALUES (1, '00112233-4455-6677-8899-aabbccddeeff', '01:23:45:67:89:ab', '9007199254740993.0100', 'row:other:42')");
-        db.execute_query_with_params(
+        db.exec_params(
             "UPDATE assets SET mac = $1 WHERE id = 1",
             &[Value::text("de:ad:be:ef:00:42")],
-        )
-        .expect("update with a text parameter");
+        );
         assert!(db
             .execute_query("UPDATE assets SET token = 'invalid' WHERE id = 1")
             .is_err());
@@ -104,11 +103,10 @@ fn a_vector_column_refuses_another_length_also_after_a_restart() {
         ] {
             db.execute_query(sql).expect(sql);
         }
-        db.execute_query_with_params(
+        db.exec_params(
             "INSERT INTO kb (id, e, later, free) VALUES (1, $1, $2, $3)",
             &[vector(2), vector(3), vector(5)],
-        )
-        .expect("the declared lengths");
+        );
         check(&db);
         db.checkpoint().expect("checkpoint");
     }

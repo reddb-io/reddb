@@ -924,9 +924,7 @@ mod tests {
             "CREATE POLICY nobody ON locked USING (n = 0)",
             "ALTER TABLE locked ENABLE ROW LEVEL SECURITY",
         ] {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         }
         let mut stmts = PreparedStatements::default();
         for (id, sql) in [
@@ -1083,9 +1081,7 @@ mod tests {
                 format!("INSERT INTO t{number} (id, v) VALUES (1, {literal})"),
                 format!("INSERT INTO t{number} (id, v) VALUES (2, NULL)"),
             ] {
-                runtime
-                    .execute_query(&sql)
-                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                runtime.exec(&sql);
             }
             let one = format!("SELECT v FROM t{number} WHERE id = 1");
             assert_eq!(
@@ -1294,9 +1290,7 @@ mod tests {
                 format!("INSERT INTO {table} (id, tenant_id, note) VALUES (1, 'acme', 'SHOWN')"),
                 format!("INSERT INTO {table} (id, tenant_id, note) VALUES (2, 'victim', 'MARK')"),
             ] {
-                runtime
-                    .execute_query(&statement)
-                    .unwrap_or_else(|error| panic!("{statement}: {error}"));
+                runtime.exec(&statement);
             }
         }
         for statement in [

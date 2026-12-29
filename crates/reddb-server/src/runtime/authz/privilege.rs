@@ -4151,9 +4151,7 @@ mod b155_tests {
             "CREATE FILTER b155_filter",
             "FILTER ADD b155_filter 'a'",
         ] {
-            runtime
-                .execute_query(statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            runtime.exec(statement);
         }
         runtime
     }
@@ -4653,9 +4651,7 @@ mod b163_tests {
     }
 
     fn insert(runtime: &RedDBRuntime, statement: &str) {
-        runtime
-            .execute_query(statement)
-            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        runtime.exec(statement);
     }
 
     fn seed(runtime: &RedDBRuntime) -> (String, String) {
@@ -4963,8 +4959,7 @@ mod b186_tests {
             "INSERT INTO b186_pii (id, ssn) VALUES (5, 'MARKSSN')",
         ] {
             runtime
-                .execute_query(statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+                .exec(statement);
         }
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -5149,9 +5144,7 @@ mod b186_tests {
             "CREATE MATERIALIZED VIEW b186_old AS SELECT * FROM any",
             "CREATE MATERIALIZED VIEW b186_chained AS SELECT * FROM b186_view",
         ] {
-            runtime
-                .execute_query(statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            runtime.exec(statement);
         }
         runtime.set_auth_store(Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -5273,8 +5266,7 @@ mod b187_tests {
             "INSERT INTO b187_orders (id, tenant_id, note) VALUES (2, 'victim', 'MARKVICTIM')",
         ] {
             runtime
-                .execute_query(statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+                .exec(statement);
         }
         let auth = auth_store();
         for (tenant, user) in [
@@ -5526,9 +5518,7 @@ mod b187_tests {
             "REFRESH MATERIALIZED VIEW b187_legacy",
             "INSERT INTO b187_t (id, note) VALUES (2, 'MARKNEW')",
         ] {
-            runtime
-                .execute_query(statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            runtime.exec(statement);
         }
         let auth = auth_store();
         auth.create_user("root", "pw", Role::Write).expect("user");
@@ -5592,9 +5582,7 @@ mod b192_tests {
             "INSERT INTO b192_t (id, note) VALUES (1, 'MARKROW')",
             "CREATE MATERIALIZED VIEW b192_view AS SELECT * FROM b192_t",
         ] {
-            runtime
-                .execute_query(statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            runtime.exec(statement);
         }
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -6363,9 +6351,7 @@ mod b189_tests {
             "CREATE TABLE b189_t (id INTEGER, note TEXT)".to_string(),
             "INSERT INTO b189_t (id, note) VALUES (1, 'x')".to_string(),
         ] {
-            runtime
-                .execute_query(&statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            runtime.exec(&statement);
         }
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,

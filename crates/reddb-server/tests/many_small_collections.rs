@@ -1,9 +1,12 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::api::DurabilityMode;
 use reddb_server::storage::compact::scrub_paged;
 use reddb_server::storage::engine::{Page, PageType, HEADER_SIZE};
 use reddb_server::storage::{UnifiedStore, UnifiedStoreConfig};
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -30,9 +33,7 @@ fn open(path: &Path) -> RedDBRuntime {
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn add_vectors(runtime: &RedDBRuntime, name: fn(usize) -> String, number: usize) {
@@ -55,8 +56,7 @@ fn verify_vectors(runtime: &RedDBRuntime, name: fn(usize) -> String, count: usiz
     for number in 0..count {
         let name = name(number);
         let found = runtime
-            .execute_query(&format!("VECTOR SEARCH {name} SIMILAR TO [1,0] LIMIT 2"))
-            .unwrap_or_else(|error| panic!("search {name}: {error}"))
+            .exec(&format!("VECTOR SEARCH {name} SIMILAR TO [1,0] LIMIT 2"))
             .result
             .records;
         assert_eq!(found.len(), 2, "{name}");

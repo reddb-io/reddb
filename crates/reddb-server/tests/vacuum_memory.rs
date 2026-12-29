@@ -26,15 +26,13 @@ fn vacuum_does_not_materialize_wide_live_payloads() {
             params.push(Value::Json(payload.clone()));
             values.push(format!("(${}, ${})", params.len() - 1, params.len()));
         }
-        runtime
-            .execute_query_with_params(
-                &format!(
-                    "INSERT INTO wide_rows (id, payload) VALUES {}",
-                    values.join(",")
-                ),
-                &params,
-            )
-            .expect("insert fixture batch");
+        runtime.exec_params(
+            &format!(
+                "INSERT INTO wide_rows (id, payload) VALUES {}",
+                values.join(",")
+            ),
+            &params,
+        );
         if (start + 100) % 1_000 == 0 {
             eprintln!("seeded_rows={}", start + 100);
         }

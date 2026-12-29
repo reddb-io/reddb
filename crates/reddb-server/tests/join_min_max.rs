@@ -1,12 +1,13 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::RedDBRuntime;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 fn rows(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<Vec<String>> {
-    let answer = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let answer = runtime.exec(sql);
     let show = |row: &reddb_server::storage::query::unified::UnifiedRecord, column: &str| match row
         .get(column)
     {
@@ -62,9 +63,7 @@ fn check(runtime: &RedDBRuntime, who: &str) {
 fn min_and_max_over_a_join() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     let run = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     };
     for sql in [
         "CREATE TABLE a (id INT, n INT, name TEXT)",

@@ -151,8 +151,7 @@ fn signed_integer_assignment_and_cast_accept_padded_text() {
 fn native_temporary_ddl_does_not_create_a_persistent_relation() {
     let runtime = runtime_with_rows();
     let error = runtime
-        .execute_query("CREATE TEMP TABLE transient_rows (id INT)")
-        .expect_err("session-less temporary DDL")
+        .exec_err("CREATE TEMP TABLE transient_rows (id INT)")
         .to_string();
     assert!(error.contains("temporary tables require a PostgreSQL session"));
     assert!(runtime
@@ -187,12 +186,10 @@ fn is_distinct_from_returns_a_boolean_for_nulls_and_values() {
 #[test]
 fn is_distinct_from_filters_nulls_in_prepared_and_grouped_queries() {
     let runtime = runtime_with_rows();
-    let prepared = runtime
-        .execute_query_with_params(
-            "SELECT row_no FROM compat_l WHERE (join_code IS DISTINCT FROM $1) ORDER BY row_no",
-            &[Value::Null],
-        )
-        .expect("parameterized distinctness comparison");
+    let prepared = runtime.exec_params(
+        "SELECT row_no FROM compat_l WHERE (join_code IS DISTINCT FROM $1) ORDER BY row_no",
+        &[Value::Null],
+    );
     let row_numbers: Vec<_> = prepared
         .result
         .records
@@ -322,14 +319,12 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
     assert_eq!(first.get("total"), Some(&Value::Null));
     assert_eq!(second.get("total"), Some(&Value::Null));
 
-    let result = runtime
-        .execute_query_with_params(
-            "SELECT join_code AS code FROM compat_l l GROUP BY join_code
+    let result = runtime.exec_params(
+        "SELECT join_code AS code FROM compat_l l GROUP BY join_code
              HAVING EXISTS (SELECT 1 FROM exists_targets r
                  WHERE r.match_code = l.join_code AND r.total = $1)",
-            &[Value::Integer(2)],
-        )
-        .expect("prepared inner predicate");
+        &[Value::Integer(2)],
+    );
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("code"),
@@ -436,9 +431,7 @@ fn text_cast_regex_filters_distinct_aggregate_inputs() {
         Some(&Value::Boolean(true))
     );
 
-    let error = runtime
-        .execute_query("SELECT COUNT(*) FILTER (WHERE n::text ~ '[') FROM regex_values")
-        .expect_err("malformed regex must fail");
+    let error = runtime.exec_err("SELECT COUNT(*) FILTER (WHERE n::text ~ '[') FROM regex_values");
     assert!(
         error.to_string().contains("invalid regular expression"),
         "{error}"
@@ -890,8 +883,7 @@ fn group_by_join_aggregates_orders_and_paginates_groups() {
     );
     assert_eq!(record.get("pairs"), Some(&Value::Integer(2)));
     assert!(runtime
-        .execute_query("SELECT l.row_no, COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no")
-        .expect_err("invalid ungrouped projection")
+        .exec_err("SELECT l.row_no, COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no")
         .to_string()
         .contains("must appear in GROUP BY"));
 }
@@ -970,8 +962,7 @@ fn having_on_join_checks_group_columns_nulls_and_wide_integer_sums() {
     assert_eq!(result.result.records.len(), 2);
 
     let error = runtime
-        .execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING l.row_no > 1")
-        .expect_err("HAVING must reject ungrouped input columns");
+        .exec_err("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING l.row_no > 1");
     assert!(error.to_string().contains("must appear in GROUP BY"));
 }
 
@@ -1008,8 +999,7 @@ fn group_by_outer_join_combines_null_keys_and_omits_empty_groups() {
     assert!(result.result.records.is_empty());
     runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 1");
     let error = runtime
-        .execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no")
-        .expect_err("second group exceeds the materialization limit");
+        .exec_err("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no");
     assert!(matches!(
         error,
         RedDBError::MaterializationLimitExceeded {
@@ -1123,11 +1113,9 @@ fn distinct_order_by_ordinal_respects_projection_and_limit() {
         Some(&Value::Integer(8))
     );
     for position in [-1, 0, 2] {
-        let error = runtime
-            .execute_query(&format!(
-                "SELECT DISTINCT join_code FROM compat_l ORDER BY {position}"
-            ))
-            .expect_err("position outside the SELECT list");
+        let error = runtime.exec_err(&format!(
+            "SELECT DISTINCT join_code FROM compat_l ORDER BY {position}"
+        ));
         assert!(error.to_string().contains("is not in the select list"));
     }
 }
@@ -1295,12 +1283,10 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
     );
     assert_eq!(changed(&runtime, 2), [2]);
 
-    runtime
-        .execute_query_with_params(
-            "UPDATE acct SET hits = $1 WHERE id IN (SELECT a_id FROM paid WHERE a_id > $2)",
-            &[Value::Integer(3), Value::Integer(2)],
-        )
-        .expect("update with parameters");
+    runtime.exec_params(
+        "UPDATE acct SET hits = $1 WHERE id IN (SELECT a_id FROM paid WHERE a_id > $2)",
+        &[Value::Integer(3), Value::Integer(2)],
+    );
     assert_eq!(changed(&runtime, 3), [3]);
     runtime.exec("UPDATE acct SET id = id + 1 WHERE id = (SELECT MAX(id) FROM acct)");
     assert_eq!(

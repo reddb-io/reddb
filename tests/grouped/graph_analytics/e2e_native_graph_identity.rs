@@ -6,9 +6,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn execute(runtime: &RedDBRuntime, query: &str) {
-    runtime
-        .execute_query(query)
-        .unwrap_or_else(|error| panic!("{query}: {error}"));
+    runtime.exec(query);
 }
 
 fn fixture(runtime: &RedDBRuntime) -> String {
@@ -37,9 +35,7 @@ fn node_id(runtime: &RedDBRuntime, label: &str) -> String {
 }
 
 fn labels(runtime: &RedDBRuntime, query: &str) -> Vec<String> {
-    let result = runtime
-        .execute_query(query)
-        .unwrap_or_else(|error| panic!("{query}: {error}"));
+    let result = runtime.exec(query);
     let mut labels: Vec<_> = result
         .result
         .records
@@ -355,9 +351,7 @@ fn native_properties_preserve_id_precedence_and_label_ambiguity() {
         &runtime,
         "INSERT INTO links NODE (label,node_type,score) VALUES ('bob','Person',8)",
     );
-    let error = runtime
-        .execute_query("GRAPH PROPERTIES 'bob'")
-        .expect_err("ambiguous label");
+    let error = runtime.exec_err("GRAPH PROPERTIES 'bob'");
     assert!(
         error.to_string().contains("ambiguous graph node reference"),
         "{error}"

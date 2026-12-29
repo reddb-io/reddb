@@ -1678,11 +1678,10 @@ mod tests {
             })
             .collect();
         let payload = Value::text(text);
-        rt.execute_query_with_params(
+        rt.exec_params(
             "INSERT INTO attachments (id, payload) VALUES (2, $1)",
             std::slice::from_ref(&payload),
-        )
-        .unwrap();
+        );
         assert!(!rt.checkpoint_pending_delta(8).unwrap());
         assert!(rt.checkpoint_cluster_delta(8, &mut None, || None).unwrap());
         assert!(!rt.checkpoint_cluster_delta(8, &mut None, || None).unwrap());
@@ -2336,9 +2335,7 @@ mod tests {
             )
             .expect("leave enough for the segment alone");
         let sql = "INSERT INTO samples (metric, value, body) VALUES ('cpu', 1.0, 'pending')";
-        let error = runtime
-            .execute_query(sql)
-            .expect_err("combined segment and index must fit");
+        let error = runtime.exec_err(sql);
         assert!(error.to_string().contains("bytes reserved"), "{error}");
         assert!(runtime
             .exec("SELECT * FROM samples")

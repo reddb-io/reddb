@@ -2106,9 +2106,7 @@ mod tests {
     }
 
     fn execute(runtime: &RedDBRuntime, query: &str) {
-        runtime
-            .execute_query(query)
-            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        runtime.exec(query);
     }
 
     fn insert_nodes(runtime: &RedDBRuntime, collection: &str, labels: &[&str]) {
@@ -2393,8 +2391,7 @@ mod tests {
         execute(&runtime, &edge("cut", "again"));
         let shown = |runtime: &RedDBRuntime, sql: &str, column: &str| -> Vec<String> {
             runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .exec(sql)
                 .result
                 .records
                 .iter()

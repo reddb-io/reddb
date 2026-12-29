@@ -6,9 +6,7 @@ use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
-    rt.execute_query(sql)
-        .expect_err("query should fail")
-        .to_string()
+    rt.exec_err(sql).to_string()
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {

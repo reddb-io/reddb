@@ -32,12 +32,7 @@ pub struct CreateAnalyticsSourceProfile {
     pub properties_field: Option<String>,
 }
 
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
+use crate::auth::now_ms;
 
 pub fn parse_create_statement(sql: &str) -> RedDBResult<Option<CreateAnalyticsSourceProfile>> {
     if !super::red_schema::may_start_with_keyword(sql, b"CREATE") {
@@ -399,7 +394,7 @@ mod tests {
         let rt = crate::RedDBRuntime::in_memory().unwrap();
         rt.exec("CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)");
         for prefix in ["/*", "/* outer /* inner */ "] {
-            let err = rt.execute_query(&format!("{prefix}{CREATE}")).unwrap_err();
+            let err = rt.exec_err(&format!("{prefix}{CREATE}"));
             assert!(
                 err.to_string().contains("Unterminated block comment"),
                 "{err}"
@@ -531,7 +526,7 @@ mod tests {
         {
             let rt = open();
             assert_sources(&rt, &["clicks"]);
-            let err = rt.execute_query(CREATE).unwrap_err();
+            let err = rt.exec_err(CREATE);
             assert!(err.to_string().contains("already exists"), "{err}");
             rt.exec(&CREATE.replace("clicks", "views"));
             assert_sources(&rt, &["clicks", "views"]);

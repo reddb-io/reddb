@@ -30,8 +30,7 @@ fn compact_native_storage_benchmark() {
     let dir = tempfile::tempdir().expect("temporary database");
     let p = dir.path().join("data.rdb");
     let db = open(&p);
-    let query =
-        |db: &RedDBRuntime, s: &str| db.execute_query(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+    let query = |db: &RedDBRuntime, s: &str| db.exec(s);
     let as_text = env::var_os("BENCH_AS_TEXT").is_some();
     let column_type = if as_text { "TEXT" } else { &ty };
     query(&db, &format!("CREATE TABLE items (v {column_type})"));
@@ -86,8 +85,7 @@ fn compact_native_storage_benchmark() {
             .map(|x| format!("(${x})"))
             .collect::<Vec<_>>()
             .join(",");
-        db.execute_query_with_params(&format!("INSERT INTO items (v) VALUES {args}"), &vals)
-            .expect("insert batch");
+        db.exec_params(&format!("INSERT INTO items (v) VALUES {args}"), &vals);
     }
     db.checkpoint().expect("flush");
     drop(db);
@@ -142,11 +140,10 @@ fn compact_native_storage_benchmark() {
         let needle = value(j);
         let start = Instant::now();
         let hits = db
-            .execute_query_with_params(
+            .exec_params(
                 "SELECT v FROM items WHERE v = $1",
                 std::slice::from_ref(&needle),
             )
-            .expect("filter")
             .result
             .records;
         filters.push(start.elapsed().as_micros());
@@ -161,8 +158,7 @@ fn compact_native_storage_benchmark() {
             .collect::<Vec<_>>()
             .join(",");
         let needles = (0..16).map(&value).collect::<Vec<_>>();
-        db.execute_query_with_params(&format!("INSERT INTO probes (p) VALUES {params}"), &needles)
-            .expect("probe rows");
+        db.exec_params(&format!("INSERT INTO probes (p) VALUES {params}"), &needles);
         for _ in 0..5 {
             let start = Instant::now();
             let joined = query(
@@ -207,8 +203,7 @@ fn embedded_checkpoint_restores_shared_names_and_large_integers() {
         Value::Array(vec![Value::Integer(i64::MIN), Value::Integer(1)]),
     ];
     for _ in 0..8 {
-        db.execute_query_with_params("INSERT INTO links (r,v,d,a) VALUES ($1,$2,$3,$4)", &refs)
-            .unwrap();
+        db.exec_params("INSERT INTO links (r,v,d,a) VALUES ($1,$2,$3,$4)", &refs);
     }
     db.checkpoint().unwrap();
     drop(db);

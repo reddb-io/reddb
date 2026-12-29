@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, rt as runtime, text};
 #[path = "../../support/mod.rs"]
 mod support;
@@ -140,8 +141,7 @@ fn read_metric_output_returns_not_yet_implemented() {
     assert_eq!(descriptor.result.records.len(), 1);
 
     let err = rt
-        .execute_query("READ METRIC product.daily_active_users")
-        .expect_err("READ METRIC must fail in Analytics v0")
+        .exec_err("READ METRIC product.daily_active_users")
         .to_string();
     assert!(
         err.contains("not yet implemented"),
@@ -160,10 +160,7 @@ fn read_metric_output_returns_not_yet_implemented() {
 #[test]
 fn read_metric_output_unsupported_even_for_unknown_path() {
     let rt = runtime();
-    let err = rt
-        .execute_query("READ METRIC infra.never.declared")
-        .expect_err("READ METRIC must fail regardless of descriptor existence")
-        .to_string();
+    let err = rt.exec_err("READ METRIC infra.never.declared").to_string();
     assert!(
         err.contains("not yet implemented"),
         "expected 'not yet implemented' wording, got {err}"
@@ -174,14 +171,13 @@ fn read_metric_output_unsupported_even_for_unknown_path() {
 fn derived_descriptor_rejects_empty_query_string() {
     let rt = runtime();
     let err = rt
-        .execute_query(
+        .exec_err(
             "CREATE METRIC product.dau \
              TYPE gauge ROLE kpi \
              SOURCE product_events \
              QUERY '' \
              WINDOW 1 DAY",
         )
-        .expect_err("empty QUERY should fail")
         .to_string();
     assert!(
         err.contains("QUERY"),

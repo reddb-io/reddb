@@ -1356,11 +1356,9 @@ mod tests {
                 "dashboard dedupe must default to OFF"
             );
             for bad in ["'on'", "'true'", "'invalid'", "''", "1", "true"] {
-                let err = rt
-                    .execute_query(&format!(
-                        "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = {bad}"
-                    ))
-                    .expect_err("invalid mode must fail");
+                let err = rt.exec_err(&format!(
+                    "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = {bad}"
+                ));
                 assert!(
                     matches!(err, RedDBError::Query(_)),
                     "expected Query error for {bad}, got {err:?}"
@@ -1631,9 +1629,7 @@ mod tests {
             set_current_connection_id(101);
             set_current_tenant("t1".to_string());
             set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
-            let res = leader_rt
-                .execute_query_with_params(base_sql, &[Value::text("us")])
-                .expect("baseline leader");
+            let res = leader_rt.exec_params(base_sql, &[Value::text("us")]);
             clear_current_auth_identity();
             clear_current_tenant();
             clear_current_connection_id();
@@ -1655,20 +1651,14 @@ mod tests {
         set_current_connection_id(102);
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
-        let r_param = rt
-            .execute_query_with_params(base_sql, &[Value::text("eu")])
-            .expect("param eu");
+        let r_param = rt.exec_params(base_sql, &[Value::text("eu")]);
         assert_eq!(extract_i64(&r_param, "s"), 30);
         set_current_tenant("t2".to_string());
-        let r_tenant = rt
-            .execute_query_with_params(base_sql, &[Value::text("us")])
-            .expect("tenant t2");
+        let r_tenant = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_tenant, "s"), 20);
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("bob".to_string()), Role::Admin);
-        let r_role = rt
-            .execute_query_with_params(base_sql, &[Value::text("us")])
-            .expect("role bob admin");
+        let r_role = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_role, "s"), 10);
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
         let r_mask_reader =
@@ -1686,9 +1676,7 @@ mod tests {
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
         let bypassed_before_tx = coord.metrics_snapshot().bypassed_total;
         rt.exec("BEGIN");
-        let r_tx = rt
-            .execute_query_with_params(base_sql, &[Value::text("us")])
-            .expect("in-tx agg");
+        let r_tx = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_tx, "s"), 10);
         rt.exec("ROLLBACK");
         assert!(
@@ -1713,9 +1701,7 @@ mod tests {
         rt.exec("COMMIT");
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
-        let r_post_write = rt
-            .execute_query_with_params(base_sql, &[Value::text("us")])
-            .expect("post-write agg");
+        let r_post_write = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_post_write, "s"), 510);
         clear_current_auth_identity();
         clear_current_tenant();
@@ -1737,9 +1723,7 @@ mod tests {
         set_current_connection_id(106);
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
-        let r_post_ddl = rt
-            .execute_query_with_params(base_sql, &[Value::text("us")])
-            .expect("post-ddl agg");
+        let r_post_ddl = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_post_ddl, "s"), 510);
         clear_current_auth_identity();
         clear_current_tenant();

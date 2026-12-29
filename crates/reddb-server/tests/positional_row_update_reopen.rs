@@ -123,12 +123,10 @@ fn assert_long_engine_rollout_lookups(runtime: &RedDBRuntime, expected_status: &
             && row.get("status").and_then(|value| value.as_text()) == Some(expected_status)
     }));
 
-    let equality = runtime
-        .execute_query_with_params(
-            "SELECT id,status FROM database_engine_rollouts WHERE id = $1",
-            &[reddb_types::Value::text(LONG_ENGINE_ROLLOUT_ID)],
-        )
-        .expect("parameterized unique-index lookup");
+    let equality = runtime.exec_params(
+        "SELECT id,status FROM database_engine_rollouts WHERE id = $1",
+        &[reddb_types::Value::text(LONG_ENGINE_ROLLOUT_ID)],
+    );
     assert_eq!(
         equality.result.records.len(),
         1,
@@ -189,31 +187,25 @@ fn cold_long_unique_text_key_remains_queryable_by_equality_and_range() {
             runtime.execute_query(sql).expect(sql);
         }
         for ordinal in 0..9 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO database_engine_rollouts (id,status) VALUES ($1,'complete')",
-                    &[reddb_types::Value::text(format!("er_{ordinal:064x}"))],
-                )
-                .expect("insert neighboring rollout");
+            runtime.exec_params(
+                "INSERT INTO database_engine_rollouts (id,status) VALUES ($1,'complete')",
+                &[reddb_types::Value::text(format!("er_{ordinal:064x}"))],
+            );
         }
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO database_engine_rollouts (id,status) VALUES ($1,'running')",
-                &[reddb_types::Value::text(LONG_ENGINE_ROLLOUT_ID)],
-            )
-            .expect("insert affected rollout");
+        runtime.exec_params(
+            "INSERT INTO database_engine_rollouts (id,status) VALUES ($1,'running')",
+            &[reddb_types::Value::text(LONG_ENGINE_ROLLOUT_ID)],
+        );
         assert_long_engine_rollout_lookups(&runtime, "running");
         runtime.checkpoint().expect("checkpoint rollout rows");
     }
     {
         let runtime = open(&path, false);
         assert_long_engine_rollout_lookups(&runtime, "running");
-        runtime
-            .execute_query_with_params(
-                "UPDATE database_engine_rollouts SET status = 'failed' WHERE id = $1",
-                &[reddb_types::Value::text(LONG_ENGINE_ROLLOUT_ID)],
-            )
-            .expect("update affected rollout");
+        runtime.exec_params(
+            "UPDATE database_engine_rollouts SET status = 'failed' WHERE id = $1",
+            &[reddb_types::Value::text(LONG_ENGINE_ROLLOUT_ID)],
+        );
         assert_long_engine_rollout_lookups(&runtime, "failed");
         runtime.checkpoint().expect("checkpoint updated rollout");
     }

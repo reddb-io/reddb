@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 fn ids(runtime: &RedDBRuntime, sql: &str) -> RedDBResult<Vec<i64>> {
     let result = runtime.execute_query(sql)?;
@@ -33,9 +36,7 @@ fn runtime() -> RedDBRuntime {
         "CREATE TABLE states (s ENUM('new', 'paid') PRIMARY KEY)",
         "INSERT INTO states (s) VALUES ('new'), ('paid')",
     ] {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     }
     runtime
 }
@@ -158,9 +159,7 @@ fn the_same_list_still_works() {
         "INSERT INTO longer (id, s) SELECT id, s FROM a WHERE id = 3",
         "UPDATE same SET s = a.s FROM a WHERE same.id = 1 AND a.id = 3",
     ] {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     }
     for sql in [
         "SELECT id FROM longer WHERE s = 'sent'",
@@ -186,9 +185,7 @@ fn a_table_from_before_the_refusal_still_opens() {
             "CREATE TABLE child (id INT, s ENUM('new', 'paid'), \
              FOREIGN KEY (s) REFERENCES states (s))",
         ] {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         }
         let mut contract = runtime.db().collection_contract("child").expect("contract");
         let other = || vec!["paid".to_string(), "new".to_string()];

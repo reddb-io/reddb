@@ -43,12 +43,7 @@ pub struct EcTransaction {
     pub source: Option<String>,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+use crate::utils::now_unix_millis as now_ms;
 
 fn cohort_hour_from_ms(ms: u64) -> String {
     let secs = ms / 1000;

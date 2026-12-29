@@ -14,13 +14,7 @@ fn an_index_that_a_lookup_took_last_does_not_change_under_it() {
     )
     .expect("open store");
     runtime.stop_background_tasks_for_test();
-    let sql = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
-            .result
-            .records
-    };
+    let sql = |sql: &str| runtime.exec(sql).result.records;
     sql("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)");
     sql("CREATE INDEX scores_score ON scores (score)");
     for start in (0..6_000).step_by(500) {

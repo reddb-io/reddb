@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, rt as runtime, text};
 #[path = "../../support/mod.rs"]
 mod support;
@@ -62,10 +63,9 @@ fn create_slo_descriptor_persists_and_reads_from_catalog() {
 fn create_slo_descriptor_rejects_unknown_metric() {
     let rt = runtime();
     let err = rt
-        .execute_query(
+        .exec_err(
             "CREATE SLO infra.api.availability ON infra.api.missing TARGET 0.99 WINDOW 7 DAYS",
         )
-        .expect_err("unknown metric should fail")
         .to_string();
     assert!(
         err.contains("does not exist"),
@@ -85,8 +85,7 @@ fn create_slo_descriptor_rejects_non_sli_metric() {
         "CREATE METRIC infra.api.qps TYPE counter ROLE operational",
     );
     let err = rt
-        .execute_query("CREATE SLO infra.api.qps_slo ON infra.api.qps TARGET 0.99 WINDOW 7 DAYS")
-        .expect_err("non-sli metric should fail")
+        .exec_err("CREATE SLO infra.api.qps_slo ON infra.api.qps TARGET 0.99 WINDOW 7 DAYS")
         .to_string();
     assert!(
         err.contains("expected 'sli'"),
@@ -134,10 +133,9 @@ fn create_slo_descriptor_rejects_duplicate_path() {
         "CREATE SLO infra.api.availability ON infra.api.success TARGET 0.99 WINDOW 7 DAYS",
     );
     let err = rt
-        .execute_query(
+        .exec_err(
             "CREATE SLO infra.api.availability ON infra.api.success TARGET 0.95 WINDOW 7 DAYS",
         )
-        .expect_err("duplicate SLO should fail")
         .to_string();
     assert!(
         err.contains("already exists"),
@@ -150,8 +148,7 @@ fn create_slo_descriptor_rejects_invalid_path_shape() {
     let rt = runtime();
     exec(&rt, "CREATE METRIC infra.api.success TYPE ratio ROLE sli");
     let err = rt
-        .execute_query("CREATE SLO availability ON infra.api.success TARGET 0.99 WINDOW 7 DAYS")
-        .expect_err("single-segment SLO path should fail")
+        .exec_err("CREATE SLO availability ON infra.api.success TARGET 0.99 WINDOW 7 DAYS")
         .to_string();
     assert!(
         err.contains("SLO descriptor"),

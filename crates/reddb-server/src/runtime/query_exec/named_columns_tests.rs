@@ -5,9 +5,7 @@ use std::collections::BTreeMap;
 type Fields = BTreeMap<String, Value>;
 
 fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<Fields> {
-    let found = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let found = runtime.exec(sql);
     let fields = |(name, value): (&std::sync::Arc<str>, &Value)| (name.to_string(), value.clone());
     found
         .result
@@ -21,9 +19,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<Fields> {
 fn a_row_has_the_same_fields_alone_and_among_others() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     let run = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     };
     run("CREATE DOCUMENT docs");
     run("CREATE TABLE cells (id INTEGER, a INTEGER, b INTEGER, kind TEXT)");

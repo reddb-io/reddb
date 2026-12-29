@@ -29,16 +29,12 @@ fn in_memory() -> RedDBRuntime {
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn found(runtime: &RedDBRuntime, condition: &str) -> Vec<i64> {
     let sql = format!("SELECT no FROM t WHERE {condition}");
-    let result = runtime
-        .execute_query(&sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let result = runtime.exec(&sql);
     let mut numbers: Vec<i64> = result
         .result
         .records
@@ -51,9 +47,7 @@ fn found(runtime: &RedDBRuntime, condition: &str) -> Vec<i64> {
 
 fn uses_the_index(runtime: &RedDBRuntime, condition: &str) -> bool {
     let sql = format!("EXPLAIN SELECT no FROM t WHERE {condition}");
-    let plan = runtime
-        .execute_query(&sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let plan = runtime.exec(&sql);
     plan.result
         .records
         .iter()
@@ -138,10 +132,9 @@ fn a_unique_index_is_refused_while_documents_share_a_value() {
         run(&runtime, &document(1, "a"));
         run(&runtime, &document(2, "a"));
         let error = runtime
-            .execute_query(&format!(
+            .exec_err(&format!(
                 "CREATE UNIQUE INDEX i ON t (level) USING {method}"
             ))
-            .expect_err("duplicates")
             .to_string();
         assert!(error.contains("share the same (level) key"), "{error}");
     }
@@ -383,8 +376,7 @@ fn a_table_without_the_column_asks_for_quotes() {
     let runtime = in_memory();
     run(&runtime, "CREATE TABLE t (no INTEGER)");
     let error = runtime
-        .execute_query("CREATE UNIQUE INDEX i ON t (level) USING HASH")
-        .expect_err("no such column")
+        .exec_err("CREATE UNIQUE INDEX i ON t (level) USING HASH")
         .to_string();
     assert!(error.contains("no column level"), "{error}");
     assert!(error.contains("double quotes"), "{error}");

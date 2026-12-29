@@ -161,9 +161,7 @@ fn create_materialized_view_with_retention_is_accepted() {
             .into(),
     })
     .expect("create materialized view with retention");
-    let err = q
-        .execute_query("CREATE VIEW v_bad WITH RETENTION 7 DAYS AS SELECT * FROM base")
-        .expect_err("non-materialised view must reject WITH RETENTION");
+    let err = q.exec_err("CREATE VIEW v_bad WITH RETENTION 7 DAYS AS SELECT * FROM base");
     assert!(
         err.to_string().to_ascii_lowercase().contains("retention"),
         "expected RETENTION error, got: {err}"

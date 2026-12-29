@@ -149,8 +149,7 @@ fn ordinary_scalar_subquery_literals_keep_public_values_and_errors_do_not_reveal
         }
     }
     assert!(runtime
-        .execute_query("SELECT LENGTH((SELECT token FROM probes WHERE probes.id = p.id)) AS value FROM probes p")
-        .expect_err("correlated subqueries retain their explicit unsupported boundary")
+        .exec_err("SELECT LENGTH((SELECT token FROM probes WHERE probes.id = p.id)) AS value FROM probes p")
         .to_string()
         .contains("correlated subqueries"));
 }

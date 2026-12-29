@@ -71,10 +71,9 @@ fn insert_vector(rt: &RedDBRuntime, collection: &str, content: &str, vector: &[f
         .map(|v| format!("{v}"))
         .collect::<Vec<_>>()
         .join(", ");
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO {collection} VECTOR (embedding, content) VALUES ([{lit}], '{content}')"
-    ))
-    .unwrap_or_else(|err| panic!("insert {content}: {err:?}"));
+    ));
 }
 
 fn try_insert_vector(

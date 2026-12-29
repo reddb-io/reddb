@@ -45,10 +45,9 @@ fn insert_vector(rt: &RedDBRuntime, collection: &str, idx: usize, vector: &[f32]
         .map(|v| format!("{v}"))
         .collect::<Vec<_>>()
         .join(", ");
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO {collection} VECTOR (embedding, content) VALUES ([{lit}], 'v{idx}')"
-    ))
-    .unwrap_or_else(|err| panic!("insert v{idx}: {err:?}"));
+    ));
 }
 
 #[test]

@@ -444,9 +444,7 @@ mod tests {
     }
 
     fn exec(runtime: &RedDBRuntime, sql: &str) {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        runtime.exec(sql);
     }
 
     fn observe(

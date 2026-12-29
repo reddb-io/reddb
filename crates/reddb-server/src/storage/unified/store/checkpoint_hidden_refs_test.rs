@@ -18,8 +18,7 @@ fn open(path: &Path) -> RedDBRuntime {
 
 fn run(db: &RedDBRuntime, connection: u64, sql: &str) {
     set_current_connection_id(connection);
-    db.execute_query(sql)
-        .unwrap_or_else(|error| panic!("{error}: {sql}"));
+    db.exec(sql);
     set_current_connection_id(WRITER);
 }
 

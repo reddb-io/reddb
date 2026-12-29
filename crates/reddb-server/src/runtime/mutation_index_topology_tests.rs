@@ -95,9 +95,9 @@ fn graph_autocommit_wal_failure_hides_insert_after_recovery() {
             .store()
             .test_fail_deferred_wal_append
             .store(true, Ordering::SeqCst);
-        let error = runtime.execute_query(
+        let error = runtime.exec_err(
             "INSERT INTO graph_failed_insert NODE (label, node_type) VALUES ('failed', 'person')",
-        ).expect_err("WAL failure must fail the insertion");
+        );
         assert!(error
             .to_string()
             .contains("injected deferred WAL append failure"));
@@ -1646,8 +1646,7 @@ fn concurrent_btree_backfill_admits_sql_writes_and_survives_reopen() {
     verify(&runtime);
     runtime.exec("BEGIN");
     assert!(runtime
-        .execute_query(sql)
-        .expect_err("autocommit required")
+        .exec_err(sql)
         .to_string()
         .contains("cannot run inside a transaction block"));
     runtime.exec("ROLLBACK");

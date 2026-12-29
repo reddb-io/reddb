@@ -58,9 +58,7 @@ fn open(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
 }
 
 fn value(runtime: &RedDBRuntime, sql: &str, column: &str) -> Value {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let result = runtime.exec(sql);
     result.result.records[0]
         .get(column)
         .expect("column")
@@ -461,8 +459,7 @@ fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_
     {
         let _scope = scope(None, Some("reader"), Role::Read);
         assert!(runtime
-            .execute_query("VAULT REVEAL acme.a.b.c.token")
-            .expect_err("read role alone does not reveal")
+            .exec_err("VAULT REVEAL acme.a.b.c.token")
             .to_string()
             .contains("vault:reveal"));
         assert_eq!(
@@ -509,8 +506,7 @@ fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_
             1
         );
         assert!(runtime
-            .execute_query("VAULT REVEAL acme.a.b.c.token")
-            .expect_err("use does not reveal")
+            .exec_err("VAULT REVEAL acme.a.b.c.token")
             .to_string()
             .contains("vault:reveal"));
         assert_eq!(
@@ -641,11 +637,7 @@ fn vault_administration_in_transactions_is_rejected_and_failed_creation_leaves_n
     set_current_connection_id(777);
     runtime.exec("BEGIN");
     for sql in ["CREATE VAULT tx", "VAULT PURGE failed.token"] {
-        assert!(runtime
-            .execute_query(sql)
-            .expect_err("transaction mutation rejected")
-            .to_string()
-            .contains("transaction"));
+        assert!(runtime.exec_err(sql).to_string().contains("transaction"));
     }
     runtime.exec("ROLLBACK");
     assert_eq!(
@@ -773,8 +765,7 @@ fn tenant_admin_policies_and_bare_users_are_scoped_to_the_session() {
         runtime.exec(r#"CREATE POLICY 'local-use' AS '{"id":"local-use","version":1,"statements":[{"effect":"allow","actions":["select","vault:use"],"resources":["*"]}]}'"#);
         runtime.exec("ATTACH POLICY 'local-use' TO USER a");
         assert!(runtime
-            .execute_query("ATTACH POLICY 'local-use' TO USER globex.a")
-            .expect_err("cross tenant")
+            .exec_err("ATTACH POLICY 'local-use' TO USER globex.a")
             .to_string()
             .contains("across tenants"));
     }

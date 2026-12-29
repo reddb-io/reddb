@@ -44,9 +44,7 @@ fn assert_reserved_error(message: &str, field: &str, context: &str) {
 fn create_table_rejects_reserved_system_columns() {
     let rt = runtime();
 
-    let err = rt
-        .execute_query("CREATE TABLE reserved_rows (rid INT, name TEXT)")
-        .expect_err("reserved table column should fail");
+    let err = rt.exec_err("CREATE TABLE reserved_rows (rid INT, name TEXT)");
 
     assert_reserved_error(&err.to_string(), "rid", "table 'reserved_rows'");
 }
@@ -79,9 +77,7 @@ fn sql_document_insert_reserved_error_names_full_envelope_and_recourse() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT sql_reserved_docs");
 
-    let err = rt
-        .execute_query(r#"INSERT INTO sql_reserved_docs DOCUMENT VALUES ({"rkind":"runbook"})"#)
-        .expect_err("reserved document field should fail");
+    let err = rt.exec_err(r#"INSERT INTO sql_reserved_docs DOCUMENT VALUES ({"rkind":"runbook"})"#);
 
     assert_eq!(
         err.to_string(),
@@ -126,18 +122,15 @@ fn document_patch_rejects_reserved_top_level_body_fields() {
 fn graph_payloads_reject_reserved_top_level_properties() {
     let rt = runtime();
 
-    let node_err = rt
-        .execute_query("INSERT INTO reserved_graph NODE (label, rkind) VALUES ('host-a', 'host')")
-        .expect_err("reserved node property should fail");
+    let node_err =
+        rt.exec_err("INSERT INTO reserved_graph NODE (label, rkind) VALUES ('host-a', 'host')");
     assert_reserved_error(&node_err.to_string(), "rkind", "node 'reserved_graph'");
     rt.exec("INSERT INTO reserved_graph NODE (label, kind, name) VALUES ('a', 'host', 'A')");
     rt.exec("INSERT INTO reserved_graph NODE (label, name) VALUES ('b', 'B')");
-    let edge_err = rt
-        .execute_query(
-            "INSERT INTO reserved_graph EDGE (label, from, to, rupdated_at) \
+    let edge_err = rt.exec_err(
+        "INSERT INTO reserved_graph EDGE (label, from, to, rupdated_at) \
              VALUES ('connects', 'a', 'b', 123)",
-        )
-        .expect_err("reserved edge property should fail");
+    );
     assert_reserved_error(
         &edge_err.to_string(),
         "rupdated_at",
@@ -256,8 +249,6 @@ fn metadata_only_alter_cannot_expose_envelope_times_as_application_data() {
     let rt = runtime();
     rt.exec("CREATE TABLE existing (id INT PRIMARY KEY)");
     rt.exec("INSERT INTO existing (id) VALUES (1)");
-    let error = rt
-        .execute_query("ALTER TABLE existing ADD COLUMN created_at BIGINT")
-        .expect_err("changing timestamp interpretation requires migrating existing rows");
+    let error = rt.exec_err("ALTER TABLE existing ADD COLUMN created_at BIGINT");
     assert!(error.to_string().contains("requires a row migration"));
 }

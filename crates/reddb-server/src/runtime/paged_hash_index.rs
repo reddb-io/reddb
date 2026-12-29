@@ -2932,12 +2932,10 @@ mod tests {
     fn paged_hash_large_key_retries_with_admitted_scratch() {
         let (_directory, runtime) = fixture();
         let key = "x".repeat(256 * 1024);
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO hash_rows (id, email) VALUES (3, $1)",
-                &[Value::text(key.clone())],
-            )
-            .expect("large key");
+        runtime.exec_params(
+            "INSERT INTO hash_rows (id, email) VALUES (3, $1)",
+            &[Value::text(key.clone())],
+        );
         for checkpoint in [false, true] {
             if checkpoint {
                 runtime.flush().expect("publish large key");
@@ -2949,12 +2947,10 @@ mod tests {
     #[test]
     fn paged_hash_large_unindexed_payload_uses_exact_row_scratch() {
         let (_directory, mut runtime) = fixture();
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO hash_rows (id, email, payload) VALUES (3, 'large-row', $1)",
-                &[Value::text("x".repeat(64 * 1024))],
-            )
-            .expect("large unindexed payload");
+        runtime.exec_params(
+            "INSERT INTO hash_rows (id, email, payload) VALUES (3, 'large-row', $1)",
+            &[Value::text("x".repeat(64 * 1024))],
+        );
         let manager = runtime
             .db()
             .store()
@@ -3006,21 +3002,17 @@ mod tests {
             }
             for key in ["gamma", "renamed"] {
                 assert!(!lookup(&runtime, key).is_empty(), "{key}");
-                let result = runtime
-                    .execute_query_with_params(
-                        "SELECT id FROM hash_rows WHERE email = $1",
-                        &[Value::text(key)],
-                    )
-                    .expect("visible new key");
+                let result = runtime.exec_params(
+                    "SELECT id FROM hash_rows WHERE email = $1",
+                    &[Value::text(key)],
+                );
                 assert_eq!(result.result.records.len(), 1, "{key}");
             }
             for key in ["alpha", "beta"] {
-                let result = runtime
-                    .execute_query_with_params(
-                        "SELECT id FROM hash_rows WHERE email = $1",
-                        &[Value::text(key)],
-                    )
-                    .expect("obsolete key");
+                let result = runtime.exec_params(
+                    "SELECT id FROM hash_rows WHERE email = $1",
+                    &[Value::text(key)],
+                );
                 assert!(result.result.records.is_empty(), "{key}");
             }
             assert!(runtime
@@ -3065,11 +3057,10 @@ mod tests {
         }
         let visible = |key: &str| {
             runtime
-                .execute_query_with_params(
+                .exec_params(
                     "SELECT id FROM hash_rows WHERE email = $1",
                     &[Value::text(key)],
                 )
-                .expect("lookup by key")
                 .result
                 .records
                 .len()
@@ -4138,40 +4129,34 @@ mod tests {
             .collect();
         runtime.exec("BEGIN");
         for id in 1i64..=200 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::Integer(id % 10),
-                        Value::Blob(inline_payload.clone()),
-                    ],
-                )
-                .expect("insert inline");
+            runtime.exec_params(
+                "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(id % 10),
+                    Value::Blob(inline_payload.clone()),
+                ],
+            );
         }
         for id in 1_001i64..=1_016 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::Integer(99),
-                        Value::Blob(overflow_payload.clone()),
-                    ],
-                )
-                .expect("insert overflow");
+            runtime.exec_params(
+                "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(99),
+                    Value::Blob(overflow_payload.clone()),
+                ],
+            );
         }
         for id in 2_001i64..=3_200 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::Integer(777),
-                        Value::Blob(inline_payload.clone()),
-                    ],
-                )
-                .expect("insert multi-leaf dup group");
+            runtime.exec_params(
+                "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(777),
+                    Value::Blob(inline_payload.clone()),
+                ],
+            );
         }
         runtime.exec("COMMIT");
         runtime.checkpoint().expect("publish paged B-trees");

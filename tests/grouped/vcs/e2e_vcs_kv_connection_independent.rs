@@ -91,8 +91,7 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
 
 fn checkpoint_on(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
     set_current_connection_id(conn);
-    rt.execute_query(&format!("CHECKPOINT '{msg}'"))
-        .unwrap_or_else(|err| panic!("CHECKPOINT '{msg}': {err:?}"));
+    rt.exec(&format!("CHECKPOINT '{msg}'"));
     let result = rt.exec("SELECT hash FROM red.commits ORDER BY height DESC LIMIT 1");
     match result.result.records.first().and_then(|r| r.get("hash")) {
         Some(Value::Text(hash)) => hash.to_string(),
@@ -108,9 +107,7 @@ fn as_of_value(
 ) -> Option<String> {
     let sql =
         format!("SELECT value FROM {collection} AS OF COMMIT '{commit_hash}' WHERE key = '{key}'");
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(&sql);
     assert!(
         result.result.records.len() <= 1,
         "AS OF must resolve at most one visible version per key, got {} for `{sql}`",
@@ -154,9 +151,7 @@ fn commit_on_other_connection_captures_writer_head() {
 
 fn as_of_live(rt: &RedDBRuntime, collection: &str, key: &str) -> Option<String> {
     let sql = format!("SELECT value FROM {collection} WHERE key = '{key}'");
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(&sql);
     result
         .result
         .records

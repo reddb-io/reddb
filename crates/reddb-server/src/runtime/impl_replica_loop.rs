@@ -3157,9 +3157,7 @@ mod tests {
         for i in 1..=3 {
             let _ = runtime.execute_query(&format!("INSERT INTO fc_items (id) VALUES ({i})"));
         }
-        let err = runtime
-            .execute_query("INSERT INTO fc_items (id) VALUES (999)")
-            .expect_err("stalled sync replica must engage flow-control throttle on writes");
+        let err = runtime.exec_err("INSERT INTO fc_items (id) VALUES (999)");
         assert!(
             err.to_string().to_ascii_lowercase().contains("throttl")
                 || err.to_string().to_ascii_lowercase().contains("lag")

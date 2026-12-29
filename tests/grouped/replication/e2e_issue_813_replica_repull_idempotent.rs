@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -17,9 +18,7 @@ fn temp_path(prefix: &str) -> support::TempDbFile {
 }
 
 fn exec(query: &RedDBRuntime, sql: &str) {
-    query
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"));
+    query.exec(sql);
 }
 
 fn entity_count(replica: &RedDB, collection: &str) -> usize {

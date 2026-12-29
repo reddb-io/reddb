@@ -35,9 +35,7 @@ fn json_column_string_literal_is_rejected() {
     let rt = runtime();
     rt.exec("CREATE TABLE issue1721_things (id INTEGER, payload JSON)");
 
-    let err = rt
-        .execute_query("INSERT INTO issue1721_things (id, payload) VALUES (1, '{\"a\":1}')")
-        .expect_err("a bare string bound to a JSON column must be rejected, not coerced");
+    let err = rt.exec_err("INSERT INTO issue1721_things (id, payload) VALUES (1, '{\"a\":1}')");
     let message = err.to_string();
     assert!(
         message.contains("JSON_PARSE"),

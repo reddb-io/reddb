@@ -524,9 +524,7 @@ fn dollar_config_reference_resolves_plaintext_config() {
 fn set_secret_requires_vault() {
     let rt =
         crate::config_tier_shared::open_runtime_with_options(RedDBOptions::in_memory(), "runtime");
-    let err = rt
-        .execute_query("SET SECRET mycompany.stripe.key = 'sk_live'")
-        .expect_err("SET SECRET without vault should fail");
+    let err = rt.exec_err("SET SECRET mycompany.stripe.key = 'sk_live'");
     assert!(err
         .to_string()
         .contains("requires an enabled, unsealed vault"));
@@ -536,18 +534,12 @@ fn set_secret_requires_vault() {
 fn config_and_secret_reserved_prefixes_do_not_cross() {
     let (_path, rt, _auth) = open_runtime_with_vault("secret_sql_reserved_prefixes");
 
-    let err = rt
-        .execute_query("SET SECRET red.config.foo = 'x'")
-        .expect_err("SET SECRET must reject red.config");
+    let err = rt.exec_err("SET SECRET red.config.foo = 'x'");
     assert!(err.to_string().contains("red.config.* is reserved"));
 
-    let err = rt
-        .execute_query("SET CONFIG red.secret.foo = 'x'")
-        .expect_err("SET CONFIG must reject red.secret");
+    let err = rt.exec_err("SET CONFIG red.secret.foo = 'x'");
     assert!(err.to_string().contains("red.secret.* is reserved"));
 
-    let err = rt
-        .execute_query("SET CONFIG red.secrets.foo = 'x'")
-        .expect_err("SET CONFIG must reject red.secrets");
+    let err = rt.exec_err("SET CONFIG red.secrets.foo = 'x'");
     assert!(err.to_string().contains("red.secrets.*"));
 }

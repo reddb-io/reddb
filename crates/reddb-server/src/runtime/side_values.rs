@@ -92,8 +92,7 @@ mod tests {
     use super::*;
 
     fn run(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
-        rt.execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        rt.exec(sql)
     }
 
     fn metrics(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
@@ -217,9 +216,7 @@ mod tests {
         for id in ids {
             store.delete("red.timeseries.series", id).expect("delete");
         }
-        let error = rt
-            .execute_query("DELETE FROM lost WHERE tags.org NOT IN ('b')")
-            .expect_err("no tag can be read");
+        let error = rt.exec_err("DELETE FROM lost WHERE tags.org NOT IN ('b')");
         assert!(error.to_string().contains("tags of series"), "{error}");
         assert_eq!(metrics(&rt, "SELECT * FROM lost").len(), 3);
         run(&rt, "DELETE FROM lost WHERE metric = 'm0'");

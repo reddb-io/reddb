@@ -274,9 +274,7 @@ fn ask_without_grounding_yields_clear_limitation() {
 fn unsupported_sql_function_resolves_deterministically() {
     let rt = open_rt();
     seed_multi_model(&rt);
-    let error = rt
-        .execute_query("SELECT BOGUS_NONEXISTENT_FN(id) AS x FROM incidents")
-        .expect_err("unknown function must fail in the engine");
+    let error = rt.exec_err("SELECT BOGUS_NONEXISTENT_FN(id) AS x FROM incidents");
     assert!(matches!(
         error,
         reddb::RedDBError::Query(message)

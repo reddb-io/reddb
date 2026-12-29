@@ -1,18 +1,15 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
-    rt.execute_query(sql)
-        .expect_err("query should fail")
-        .to_string()
+    rt.exec_err(sql).to_string()
 }
 
 fn int_cell(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,

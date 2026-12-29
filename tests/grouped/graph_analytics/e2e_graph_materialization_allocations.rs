@@ -180,9 +180,7 @@ fn native_topology_does_not_copy_unrelated_vector_payloads() {
 fn graph_budget_still_counts_non_graph_scan_candidates() {
     let runtime = mixed_graph_fixture(false, 32);
     runtime.exec("SET CONFIG functions.execution.work_max = 20");
-    let error = runtime
-        .execute_query(GRAPH_CALL)
-        .expect_err("scan must exhaust budget");
+    let error = runtime.exec_err(GRAPH_CALL);
     assert!(
         error.to_string().contains("execution work_max exceeded"),
         "{error}"

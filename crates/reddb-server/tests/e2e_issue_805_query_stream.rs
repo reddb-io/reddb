@@ -1,68 +1,10 @@
-use reddb_server::{RedDBRuntime, RedDBServer};
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::thread;
+#[path = "support/stream_helpers.rs"]
+mod stream_helpers;
 use std::time::Duration;
-
-struct ServerHandle {
-    addr: std::net::SocketAddr,
-    _server: RedDBServer,
-    _join: thread::JoinHandle<std::io::Result<()>>,
-}
-
-fn start_server() -> ServerHandle {
-    let runtime = RedDBRuntime::in_memory().expect("runtime boots");
-    let server = RedDBServer::new(runtime);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("server addr");
-    let join = server.serve_in_background_on(listener);
-    ServerHandle {
-        addr,
-        _server: server,
-        _join: join,
-    }
-}
-
-fn json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn post_query(addr: std::net::SocketAddr, sql: &str) -> (u16, String) {
-    let body = format!("{{\"query\": {}}}", json_string(sql));
-    let request = format!(
-        "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.shutdown(Shutdown::Write).expect("shutdown write");
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    let (head, body) = response.split_once("\r\n\r\n").expect("http framing");
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .expect("parse status");
-    (status, body.to_string())
-}
+use stream_helpers::{
+    json_string, post_query, request_raw, seed_users, split_head_body, start_server,
+    stream_lines_with_count as stream_lines,
+};
 
 fn post_stream_raw(
     addr: std::net::SocketAddr,
@@ -71,97 +13,15 @@ fn post_stream_raw(
     inter_read_delay: Option<Duration>,
 ) -> Vec<u8> {
     let body = format!("{{\"query\": {}}}", json_string(sql));
-    let request = format!(
-        "POST /query/stream HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.shutdown(Shutdown::Write).expect("shutdown write");
-
-    let mut out = Vec::new();
-    match read_chunk_size {
-        None => {
-            stream.read_to_end(&mut out).expect("read response");
-        }
-        Some(size) => {
-            let mut buf = vec![0u8; size];
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        out.extend_from_slice(&buf[..n]);
-                        if let Some(delay) = inter_read_delay {
-                            thread::sleep(delay);
-                        }
-                    }
-                    Err(err) => panic!("read error: {err}"),
-                }
-            }
-        }
-    }
-    out
-}
-
-fn split_head_body(raw: &[u8]) -> (String, Vec<u8>) {
-    let sep = b"\r\n\r\n";
-    let pos = raw
-        .windows(sep.len())
-        .position(|w| w == sep)
-        .expect("http header/body separator");
-    let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
-    let body = raw[pos + sep.len()..].to_vec();
-    (head, body)
-}
-
-fn dechunk(body: &[u8]) -> (Vec<u8>, usize) {
-    let mut payload = Vec::new();
-    let mut chunks = 0usize;
-    let mut i = 0usize;
-    loop {
-        let line_end = body[i..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .expect("chunk size line")
-            + i;
-        let size_str = String::from_utf8_lossy(&body[i..line_end]);
-        let size = usize::from_str_radix(size_str.trim(), 16).expect("hex chunk size");
-        i = line_end + 2;
-        if size == 0 {
-            break;
-        }
-        payload.extend_from_slice(&body[i..i + size]);
-        chunks += 1;
-        i += size + 2;
-    }
-    (payload, chunks)
-}
-
-fn stream_lines(raw: &[u8]) -> (String, Vec<String>, usize) {
-    let (head, body) = split_head_body(raw);
-    let (payload, chunks) = dechunk(&body);
-    let text = String::from_utf8(payload).expect("utf8 ndjson");
-    let lines = text
-        .split('\n')
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect();
-    (head, lines, chunks)
-}
-
-fn seed_users(addr: std::net::SocketAddr) {
-    let (s, b) = post_query(addr, "CREATE TABLE users (id INT, name TEXT)");
-    assert_eq!(s, 200, "create table: {b}");
-    let (s, b) = post_query(
+    request_raw(
         addr,
-        "INSERT INTO users (id, name) VALUES (1, 'alice'), (2, 'bob')",
-    );
-    assert_eq!(s, 200, "insert: {b}");
+        "POST",
+        "/query/stream",
+        &[],
+        &body,
+        read_chunk_size,
+        inter_read_delay,
+    )
 }
 
 #[test]

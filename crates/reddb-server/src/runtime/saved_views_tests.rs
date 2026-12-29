@@ -6,16 +6,11 @@ fn open(path: &Path) -> RedDBRuntime {
 }
 
 fn ok(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
-    let result = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        .result;
+    let result = runtime.exec(sql).result;
     let mut rows: Vec<_> = result
         .records
         .iter()
@@ -172,9 +167,7 @@ fn a_table_wins_over_a_saved_view_of_its_name() {
         "INSERT INTO taken (id, note) VALUES (100, 'more')",
     );
     assert_eq!(rows(&runtime, "SELECT id FROM taken").len(), 2);
-    let error = runtime
-        .execute_query("CREATE OR REPLACE VIEW taken AS SELECT id FROM users")
-        .expect_err("the name belongs to the table");
+    let error = runtime.exec_err("CREATE OR REPLACE VIEW taken AS SELECT id FROM users");
     assert!(error.to_string().contains("already exists"), "{error}");
 }
 

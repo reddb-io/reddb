@@ -13,7 +13,7 @@ use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identit
 use reddb::runtime::RuntimeQueryResult;
 use reddb::storage::query::UnifiedRecord;
 use reddb::storage::EntityKind;
-use reddb::RedDBRuntime;
+use reddb::{RedDBError, RedDBRuntime};
 use reddb_types::Value;
 use reddb_wire::redwire::{decode_frame, Frame};
 use serde_json::{json, Value as JsonValue};
@@ -21,6 +21,8 @@ use tokio::io::AsyncReadExt;
 
 pub trait RuntimeTestExt {
     fn exec(&self, query: &str) -> RuntimeQueryResult;
+    fn exec_params(&self, query: &str, params: &[Value]) -> RuntimeQueryResult;
+    fn exec_err(&self, query: &str) -> RedDBError;
 }
 
 impl RuntimeTestExt for RedDBRuntime {
@@ -28,6 +30,20 @@ impl RuntimeTestExt for RedDBRuntime {
     fn exec(&self, query: &str) -> RuntimeQueryResult {
         self.execute_query(query)
             .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+    }
+
+    #[track_caller]
+    fn exec_params(&self, query: &str, params: &[Value]) -> RuntimeQueryResult {
+        self.execute_query_with_params(query, params)
+            .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+    }
+
+    #[track_caller]
+    fn exec_err(&self, query: &str) -> RedDBError {
+        match self.execute_query(query) {
+            Err(err) => err,
+            Ok(res) => panic!("expected query to fail: {query}\ngot: {res:?}"),
+        }
     }
 }
 

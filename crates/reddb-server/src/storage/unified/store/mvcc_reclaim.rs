@@ -932,9 +932,7 @@ mod tests {
             store
                 .test_fail_deferred_wal_append
                 .store(true, Ordering::SeqCst);
-            let error = runtime
-                .execute_query("DELETE FROM reclaim_event_source")
-                .expect_err("injected failed DELETE");
+            let error = runtime.exec_err("DELETE FROM reclaim_event_source");
             assert!(error
                 .to_string()
                 .contains("injected deferred WAL append failure"));

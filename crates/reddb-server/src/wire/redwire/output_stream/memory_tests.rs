@@ -132,12 +132,10 @@ async fn blocked_output_stream_retains_result_admission_until_cancelled() {
     let runtime = runtime();
     runtime.exec("CREATE TABLE stream_owners (payload TEXT)");
     for _ in 0..16 {
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO stream_owners (payload) VALUES ($1)",
-                &[reddb_types::Value::text("x".repeat(8192))],
-            )
-            .unwrap();
+        runtime.exec_params(
+            "INSERT INTO stream_owners (payload) VALUES ($1)",
+            &[reddb_types::Value::text("x".repeat(8192))],
+        );
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let sender = FrameTx::new(tx, Arc::clone(&runtime));
@@ -196,14 +194,12 @@ async fn oversized_stream_row_reports_error_instead_of_empty_success() {
         .unwrap(),
     );
     runtime.exec("CREATE TABLE stream_oversize (payload TEXT)");
-    runtime
-        .execute_query_with_params(
-            "INSERT INTO stream_oversize (payload) VALUES ($1)",
-            &[reddb_types::Value::text(
-                "x".repeat(reddb_wire::redwire::MAX_FRAME_SIZE as usize),
-            )],
-        )
-        .unwrap();
+    runtime.exec_params(
+        "INSERT INTO stream_oversize (payload) VALUES ($1)",
+        &[reddb_types::Value::text(
+            "x".repeat(reddb_wire::redwire::MAX_FRAME_SIZE as usize),
+        )],
+    );
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
     run_output_stream(

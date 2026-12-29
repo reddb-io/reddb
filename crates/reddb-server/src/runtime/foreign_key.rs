@@ -759,7 +759,7 @@ mod tests {
         let insert = "INSERT INTO children (id, parent) VALUES (2, 3)";
         {
             let _budget = crate::runtime::function_budget::Scope::enter(17, 60_000).unwrap();
-            let error = runtime.execute_query(insert).expect_err("existing orphan");
+            let error = runtime.exec_err(insert);
             assert!(
                 error.to_string().contains("foreign key violation"),
                 "{error}"

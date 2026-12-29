@@ -19,8 +19,7 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    rt.exec(sql);
 }
 
 fn enqueue_and_deliver(
@@ -157,11 +156,9 @@ fn ack_stale_delivery_id_errors_instead_of_falling_back_to_tuple() {
     rt.exec(&format!(
         "QUEUE ACK q_stale WITH delivery_id = '{delivery_id}'"
     ));
-    let err = rt
-        .execute_query(&format!(
-            "QUEUE ACK q_stale GROUP workers '{message_id}' WITH delivery_id = '{delivery_id}'"
-        ))
-        .expect_err("stale delivery_id must reject");
+    let err = rt.exec_err(&format!(
+        "QUEUE ACK q_stale GROUP workers '{message_id}' WITH delivery_id = '{delivery_id}'"
+    ));
     let msg = err.to_string();
     assert!(
         msg.contains("delivery") && msg.contains(&delivery_id),
@@ -228,11 +225,9 @@ fn nack_stale_delivery_id_errors() {
     rt.exec(&format!(
         "QUEUE ACK q_nack_stale WITH delivery_id = '{delivery_id}'"
     ));
-    let err = rt
-        .execute_query(&format!(
-            "QUEUE NACK q_nack_stale WITH delivery_id = '{delivery_id}'"
-        ))
-        .expect_err("stale delivery_id NACK must reject");
+    let err = rt.exec_err(&format!(
+        "QUEUE NACK q_nack_stale WITH delivery_id = '{delivery_id}'"
+    ));
     assert!(
         err.to_string().contains("delivery"),
         "expected delivery error, got: {err:?}"

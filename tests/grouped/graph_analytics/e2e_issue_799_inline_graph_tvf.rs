@@ -13,15 +13,13 @@ fn setup_tables(rt: &RedDBRuntime) {
 }
 
 fn insert_node(rt: &RedDBRuntime, id: i64) {
-    rt.execute_query(&format!("INSERT INTO gnodes (id) VALUES ({id})"))
-        .unwrap_or_else(|err| panic!("insert node {id}: {err:?}"));
+    rt.exec(&format!("INSERT INTO gnodes (id) VALUES ({id})"));
 }
 
 fn insert_edge(rt: &RedDBRuntime, src: i64, dst: i64) {
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO gedges (src, dst) VALUES ({src}, {dst})"
-    ))
-    .unwrap_or_else(|err| panic!("insert edge {src}->{dst}: {err:?}"));
+    ));
 }
 
 fn run_inline(rt: &RedDBRuntime, sql: &str, value_col: &str) -> BTreeMap<String, i64> {
@@ -144,10 +142,9 @@ fn inline_edges_wrong_shape_is_a_clear_error() {
     insert_node(&rt, 2);
     insert_edge(&rt, 1, 2);
     let err = rt
-        .execute_query(
+        .exec_err(
             "SELECT * FROM components(nodes => (SELECT id FROM gnodes), edges => (SELECT src FROM gedges))",
-        )
-        .expect_err("single-column edges must error");
+        );
     let msg = format!("{err:?}");
     assert!(
         msg.contains("two columns") || msg.contains("source, target"),

@@ -5476,15 +5476,14 @@ mod tests {
         seed.exec("CREATE UNIQUE INDEX ordered_id ON ordered_rows (id) USING BTREE");
         seed.exec("CREATE INDEX ordered_label ON ordered_rows (label) USING BTREE");
         for id in 0..32 {
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO ordered_rows (id, label, payload) VALUES ($1, $2, $3)",
                 &[
                     Value::Integer(id),
                     Value::text(format!("key-{id:02}")),
                     Value::text("payload".repeat(2048)),
                 ],
-            )
-            .expect("insert");
+            );
         }
         seed.flush().expect("seed checkpoint");
         drop(seed);
@@ -6304,9 +6303,7 @@ mod tests {
         ] {
             let sql = format!("SELECT score FROM range_docs WHERE score {predicate}");
             POINT_FETCHES.set(0);
-            let result = runtime
-                .execute_query(&sql)
-                .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+            let result = runtime.exec(&sql);
             let mut scores = result
                 .result
                 .records
@@ -6658,16 +6655,14 @@ mod tests {
     fn a_range_covering_much_of_the_collection_is_read_by_walking_it() {
         let (_directory, runtime, options) = fixture();
         for id in 100..400 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO ordered_rows (id, label, payload) VALUES ($1, $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::text("bulk"),
-                        Value::text("payload"),
-                    ],
-                )
-                .expect("insert");
+            runtime.exec_params(
+                "INSERT INTO ordered_rows (id, label, payload) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::text("bulk"),
+                    Value::text("payload"),
+                ],
+            );
         }
         runtime.flush().expect("checkpoint");
         drop(runtime);
@@ -6712,16 +6707,14 @@ mod tests {
         runtime.exec("CREATE INDEX windows_opened ON windows (owner, opened) USING BTREE");
         runtime.exec("CREATE INDEX windows_closed ON windows (owner, closed) USING BTREE");
         for id in 0..300 {
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO windows (id, owner, opened, closed) VALUES ($1, 'primary', $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::Integer(id * 10),
-                        Value::Integer(id * 10 + 10),
-                    ],
-                )
-                .expect("insert");
+            runtime.exec_params(
+                "INSERT INTO windows (id, owner, opened, closed) VALUES ($1, 'primary', $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(id * 10),
+                    Value::Integer(id * 10 + 10),
+                ],
+            );
         }
         runtime.flush().expect("checkpoint");
         drop(runtime);
@@ -7006,12 +6999,10 @@ mod tests {
     fn paged_btree_large_keys_fall_back_without_losing_rows() {
         use super::*;
         let (_directory, runtime, options) = fixture();
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO ordered_rows (id, label) VALUES (80, $1)",
-                &[Value::text("z".repeat(2048))],
-            )
-            .expect("large label");
+        runtime.exec_params(
+            "INSERT INTO ordered_rows (id, label) VALUES (80, $1)",
+            &[Value::text("z".repeat(2048))],
+        );
         let filter = Filter::Compare {
             field: FieldRef::column("ordered_rows", "label"),
             op: CompareOp::Ge,
@@ -7067,14 +7058,10 @@ mod tests {
         pager
             .write_page(root, Page::new(PageType::Overflow, root))
             .expect("corrupt fixture");
-        runtime
-            .execute_query("SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12")
-            .expect_err("an unreadable range must not become an empty result or fallback scan");
+        runtime.exec_err("SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12");
         pager.write_page(root, original).expect("restore");
         let read = "SELECT id FROM ordered_rows WHERE id BETWEEN 9 AND 12 ORDER BY id";
-        let error = runtime
-            .execute_query(read)
-            .expect_err("failed proof stays fenced");
+        let error = runtime.exec_err(read);
         assert!(
             error.to_string().contains("reopen before further access"),
             "{error}"
@@ -7267,12 +7254,10 @@ mod tests {
                 .iter()
                 .enumerate()
             {
-                runtime
-                    .execute_query_with_params(
-                        &format!("INSERT INTO {table} (id, label) VALUES ($1, $2)"),
-                        &[Value::Integer(50 + i as i64), Value::text(*label)],
-                    )
-                    .unwrap();
+                runtime.exec_params(
+                    &format!("INSERT INTO {table} (id, label) VALUES ($1, $2)"),
+                    &[Value::Integer(50 + i as i64), Value::text(*label)],
+                );
             }
             runtime.exec(&format!(
                 "UPDATE {table} SET label = 'tagged' WHERE id = 55"
@@ -7383,7 +7368,7 @@ mod tests {
             ));
             for account in ["alpha", "alpha-prefix", "beta"] {
                 for id in 0..16 {
-                    runtime.execute_query_with_params(&format!("INSERT INTO compound_{arity} (account, bucket, category, shard, id) VALUES ($1, 1, 'events', 'west', $2)"), &[Value::text(account), Value::Integer(id)]).expect("compound row");
+                    runtime.exec_params(&format!("INSERT INTO compound_{arity} (account, bucket, category, shard, id) VALUES ($1, 1, 'events', 'west', $2)"), &[Value::text(account), Value::Integer(id)]);
                 }
             }
         }
@@ -7968,11 +7953,11 @@ mod tests {
     fn paged_composite_btree_oversized_tuple_keeps_scan_fallback() {
         let (_directory, runtime, options) = composite_fixture();
         let text = Value::text("z".repeat(600));
-        runtime.execute_query_with_params("INSERT INTO compound_5 (account, bucket, category, shard, id) VALUES ('alpha', 1, $1, $2, 80)", &[text.clone(),text.clone()]).expect("combined key larger than native slot");
+        runtime.exec_params("INSERT INTO compound_5 (account, bucket, category, shard, id) VALUES ('alpha', 1, $1, $2, 80)", &[text.clone(),text.clone()]);
         runtime.flush().expect("overflow marker");
         drop(runtime);
         let runtime = open(&options);
-        let result = runtime.execute_query_with_params("SELECT id FROM compound_5 WHERE account = 'alpha' AND bucket = 1 AND category = $1 AND shard = $2 AND id >= 0", &[text.clone(), text]).expect("overflow fallback");
+        let result = runtime.exec_params("SELECT id FROM compound_5 WHERE account = 'alpha' AND bucket = 1 AND category = $1 AND shard = $2 AND id >= 0", &[text.clone(), text]);
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("id"),
@@ -8018,18 +8003,16 @@ mod tests {
             } else {
                 Value::text(format!("r{r_idx}"))
             };
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO events_paged (region, created_at, id) VALUES ($1, NULL, $2)",
                 &[region.clone(), Value::Integer(900_000 + r_idx)],
-            )
-            .expect("null created_at");
+            );
             for ts in 0..150i64 {
                 let row_id = r_idx * 1000 + ts;
-                seed.execute_query_with_params(
+                seed.exec_params(
                     "INSERT INTO events_paged (region, created_at, id) VALUES ($1, $2, $3)",
                     &[region.clone(), Value::Integer(ts), Value::Integer(row_id)],
-                )
-                .expect("insert");
+                );
                 if ts == 100 {
                     expected_100.push(row_id);
                     if (2..=4).contains(&r_idx) {
@@ -8188,7 +8171,7 @@ mod tests {
             for e in 0..4i64 {
                 for ts in 0..150i64 {
                     let row_id = t * 10_000 + e * 1000 + ts;
-                    seed.execute_query_with_params(
+                    seed.exec_params(
                         "INSERT INTO metrics_paged (tenant, env, ts, id) VALUES ($1, $2, $3, $4)",
                         &[
                             Value::text(format!("t{t}")),
@@ -8196,8 +8179,7 @@ mod tests {
                             Value::Integer(ts),
                             Value::Integer(row_id),
                         ],
-                    )
-                    .expect("insert");
+                    );
                     if t == 1 && ts == 77 {
                         expected_eq.push(row_id);
                     }
@@ -8264,15 +8246,14 @@ mod tests {
         seed.exec("CREATE TABLE uuids_paged (uid TEXT, bucket INTEGER, id INTEGER)");
         seed.exec("CREATE INDEX idx_paged_ub ON uuids_paged (uid, bucket) USING BTREE");
         for i in 0..600i64 {
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO uuids_paged (uid, bucket, id) VALUES ($1, $2, $3)",
                 &[
                     Value::text(format!("uid-{i:06}")),
                     Value::Integer(i % 10),
                     Value::Integer(i),
                 ],
-            )
-            .expect("insert");
+            );
         }
         seed.flush().expect("publish");
         drop(seed);
@@ -8384,7 +8365,7 @@ mod tests {
                 } else {
                     Value::Integer((id * 37) % 1009 - 504)
                 };
-                seed.execute_query_with_params(
+                seed.exec_params(
                     "INSERT INTO orders (id, tenant_id, amount, payload) VALUES ($1, $2, $3, $4)",
                     &[
                         Value::Integer(id),
@@ -8392,8 +8373,7 @@ mod tests {
                         amount,
                         Value::text("payload-pad-1234567890"),
                     ],
-                )
-                .expect("insert order");
+                );
                 id += 1;
             }
         }
@@ -8403,7 +8383,7 @@ mod tests {
             } else {
                 Value::Null
             };
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO orders (id, tenant_id, amount, payload) VALUES ($1, $2, $3, $4)",
                 &[
                     Value::Integer(id),
@@ -8411,28 +8391,25 @@ mod tests {
                     amount,
                     Value::text("null-group"),
                 ],
-            )
-            .expect("insert null tenant");
+            );
             id += 1;
         }
         for i in 1..=60i64 {
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO unindexed_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
                 &[
                     Value::Integer(i),
                     Value::Integer(i % 12),
                     Value::Integer(i * 3),
                 ],
-            )
-            .expect("insert unindexed");
+            );
         }
         let huge = i64::MAX / 2;
         for i in 1..=4i64 {
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO overflow_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
                 &[Value::Integer(i), Value::Integer(1), Value::Integer(huge)],
-            )
-            .expect("insert overflow");
+            );
         }
         seed.checkpoint().expect("checkpoint");
         drop(seed);
@@ -8554,15 +8531,14 @@ mod tests {
         seed.exec("CREATE INDEX ix_ledger_ta ON ledger (tenant_id, amount) USING BTREE");
         for i in 1..=600i64 {
             let tenant = (i % 60) - 30;
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO ledger (id, tenant_id, amount) VALUES ($1, $2, $3)",
                 &[
                     Value::Integer(i),
                     Value::Integer(tenant),
                     Value::Integer(i * 5),
                 ],
-            )
-            .expect("insert");
+            );
         }
         seed.checkpoint().expect("checkpoint");
         drop(seed);
@@ -8613,15 +8589,14 @@ mod tests {
         );
         seed.exec("CREATE INDEX ix_sparse_ta ON sparse_orders (tenant_id, amount) USING BTREE");
         for i in 1..=100i64 {
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO sparse_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
                 &[
                     Value::Integer(i),
                     Value::Integer(i % 10),
                     Value::Integer(10),
                 ],
-            )
-            .expect("insert full");
+            );
         }
         seed.checkpoint().expect("checkpoint complete base");
         drop(seed);
@@ -8675,21 +8650,18 @@ mod tests {
         );
         seed.exec("CREATE INDEX ix_plain_ta ON plain_orders (tenant_id, amount) USING BTREE");
         for i in 1..=100i64 {
-            seed.execute_query_with_params(
+            seed.exec_params(
                 "INSERT INTO ttl_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
                 &[Value::Integer(i), Value::Integer(i % 20), Value::Integer(i)],
-            )
-            .expect("insert ttl");
-            seed.execute_query_with_params(
+            );
+            seed.exec_params(
                 "INSERT INTO masked_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
                 &[Value::Integer(i), Value::Integer(i % 20), Value::Integer(i)],
-            )
-            .expect("insert masked");
-            seed.execute_query_with_params(
+            );
+            seed.exec_params(
                 "INSERT INTO plain_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
                 &[Value::Integer(i), Value::Integer(i % 20), Value::Integer(i)],
-            )
-            .expect("insert plain");
+            );
         }
         seed.checkpoint().expect("checkpoint");
         drop(seed);

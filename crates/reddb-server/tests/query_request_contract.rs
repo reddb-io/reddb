@@ -123,8 +123,7 @@ fn a_json_float_stays_a_float_and_still_fits_a_whole_number_column() {
             .map(|param| Value::from(ParamValue::decode_json(param).expect("decode param")))
             .collect();
         runtime
-            .execute_query_with_params(sql, &params)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .exec_params(sql, &params)
             .result
             .records
             .iter()

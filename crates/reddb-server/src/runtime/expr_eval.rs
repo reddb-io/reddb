@@ -2906,9 +2906,7 @@ mod kv_function_tests {
     use std::sync::Arc;
 
     fn select(rt: &RedDBRuntime, sql: &str) -> Value {
-        let result = rt
-            .execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let result = rt.exec(sql);
         assert_eq!(result.result.records.len(), 1, "{sql}");
         result.result.records[0].get("v").expect("v").clone()
     }

@@ -16,24 +16,18 @@ fn parameter_cache_rebinds_types_and_preserves_arity_errors() {
         Value::Vector(vec![0.8, 0.6]),
         Value::Blob(vec![0, 1, 255]),
     ] {
-        let result = rt
-            .execute_query_with_params(query, std::slice::from_ref(&value))
-            .expect("rebound value");
+        let result = rt.exec_params(query, std::slice::from_ref(&value));
         assert_eq!(result.result.records[0].get("bound_value"), Some(&value));
     }
     for params in [vec![], vec![Value::Integer(1), Value::Integer(2)]] {
         assert!(rt.execute_query_with_params(query, &params).is_err());
     }
-    let result = rt
-        .execute_query_with_params(query, &[Value::Integer(9)])
-        .expect("valid after invalid");
+    let result = rt.exec_params(query, &[Value::Integer(9)]);
     assert_eq!(
         result.result.records[0].get("bound_value"),
         Some(&Value::Integer(9))
     );
-    let result = rt
-        .execute_query_with_params("SELECT 7 AS bound_value", &[])
-        .expect("exact SQL text");
+    let result = rt.exec_params("SELECT 7 AS bound_value", &[]);
     assert_eq!(
         result.result.records[0].get("bound_value"),
         Some(&Value::Integer(7))
@@ -50,30 +44,22 @@ fn parameter_cache_preserves_transactions_and_recreated_schema() {
     rt.exec("CREATE TABLE items (id INT PRIMARY KEY, payload TEXT)");
     let insert = "INSERT INTO items (id,payload) VALUES ($1,$2)";
     rt.exec("BEGIN");
-    rt.execute_query_with_params(insert, &[Value::Integer(1), Value::text("keep")])
-        .expect("first");
+    rt.exec_params(insert, &[Value::Integer(1), Value::text("keep")]);
     rt.exec("SAVEPOINT before_second");
-    rt.execute_query_with_params(insert, &[Value::Integer(2), Value::text("discard")])
-        .expect("second");
+    rt.exec_params(insert, &[Value::Integer(2), Value::text("discard")]);
     rt.exec("ROLLBACK TO SAVEPOINT before_second");
-    rt.execute_query_with_params(insert, &[Value::Integer(2), Value::text("replacement")])
-        .expect("reuse");
+    rt.exec_params(insert, &[Value::Integer(2), Value::text("replacement")]);
     rt.exec("COMMIT");
     let query = "SELECT payload FROM items WHERE id=$1";
-    let result = rt
-        .execute_query_with_params(query, &[Value::Integer(2)])
-        .expect("read");
+    let result = rt.exec_params(query, &[Value::Integer(2)]);
     assert_eq!(
         result.result.records[0].get("payload"),
         Some(&Value::text("replacement"))
     );
     rt.exec("DROP TABLE items");
     rt.exec("CREATE TABLE items (id INT PRIMARY KEY, payload INT)");
-    rt.execute_query_with_params(insert, &[Value::Integer(2), Value::Integer(99)])
-        .expect("new column type");
-    let result = rt
-        .execute_query_with_params(query, &[Value::Integer(2)])
-        .expect("new read");
+    rt.exec_params(insert, &[Value::Integer(2), Value::Integer(99)]);
+    let result = rt.exec_params(query, &[Value::Integer(2)]);
     assert_eq!(
         result.result.records[0].get("payload"),
         Some(&Value::Integer(99))
@@ -118,9 +104,7 @@ fn parameter_cache_resolves_current_configuration() {
     let query = "SELECT $config.mode AS cfg_mode FROM probes WHERE id=$1";
     for mode in ["first", "second", "first"] {
         rt.exec(&format!("SET CONFIG mode = '{mode}'"));
-        let result = rt
-            .execute_query_with_params(query, &[Value::Integer(1)])
-            .expect("live config");
+        let result = rt.exec_params(query, &[Value::Integer(1)]);
         assert_eq!(
             result.result.records[0].get("cfg_mode"),
             Some(&Value::text(mode))

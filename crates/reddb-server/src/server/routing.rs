@@ -3759,8 +3759,7 @@ mod tests {
         assert_eq!(settings.get_config("policy.enforcement_mode"), None);
         let refusal = server
             .runtime
-            .execute_query("SET CONFIG policy.enforcement_mode = 'legacy_rbac'")
-            .expect_err("no setting");
+            .exec_err("SET CONFIG policy.enforcement_mode = 'legacy_rbac'");
         assert!(refusal.to_string().contains("MIGRATE POLICY MODE"));
         assert_eq!(call("DELETE", key, b"", &writer).status, 403);
         assert_eq!(store.login_guard().config().source.max_retry, 3);

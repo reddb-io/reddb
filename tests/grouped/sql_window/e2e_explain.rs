@@ -229,12 +229,10 @@ fn explain_analyze_dml_error_path_aborts_staged_writes() {
         "INSERT INTO analyze_error_path (id, note) VALUES (1, 'base')",
     );
 
-    let err = rt
-        .execute_query(
-            "EXPLAIN ANALYZE INSERT INTO analyze_error_path (id, note) \
+    let err = rt.exec_err(
+        "EXPLAIN ANALYZE INSERT INTO analyze_error_path (id, note) \
              VALUES (2, 'staged'), (1, 'duplicate')",
-        )
-        .expect_err("duplicate insert under EXPLAIN ANALYZE should fail");
+    );
     let message = format!("{err:?}");
     assert!(
         message.contains("duplicate") || message.contains("unique") || message.contains("violated"),

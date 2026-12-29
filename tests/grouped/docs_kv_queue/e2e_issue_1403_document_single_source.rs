@@ -17,10 +17,9 @@ fn binary_runtime() -> RedDBRuntime {
 }
 
 fn insert(rt: &RedDBRuntime, collection: &str, body_json: &str) {
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO {collection} DOCUMENT VALUES ({body_json})"
-    ))
-    .unwrap_or_else(|err| panic!("insert {body_json}: {err:?}"));
+    ));
 }
 
 fn stored_columns(rt: &RedDBRuntime, collection: &str) -> BTreeSet<String> {
@@ -54,8 +53,7 @@ fn as_int(value: Option<&Value>) -> i64 {
 }
 
 fn texts(rt: &RedDBRuntime, sql: &str, col: &str) -> Vec<String> {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    rt.exec(sql)
         .result
         .records
         .iter()

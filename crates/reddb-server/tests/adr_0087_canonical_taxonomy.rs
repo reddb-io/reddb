@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -54,8 +57,7 @@ fn visible_entity_count(rt: &RedDBRuntime, collection: &str) -> usize {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
+    rt.exec(sql)
 }
 
 fn now_unix_ms() -> u64 {
@@ -459,9 +461,8 @@ fn layer1_blockchain_and_vector_turbo_persist_on_contract_without_red_config_pol
     assert!(tt.contains(&"turbo".to_string()), "{tt:?}");
     let rows = exec(&reopened, "SELECT * FROM ledger_persist");
     assert_eq!(rows.result.records.len(), 2);
-    let update_err = reopened
-        .execute_query("UPDATE ledger_persist SET actor = 'mallory' WHERE actor = 'alice'")
-        .expect_err("reopened ledger must remain immutable");
+    let update_err =
+        reopened.exec_err("UPDATE ledger_persist SET actor = 'mallory' WHERE actor = 'alice'");
     assert!(
         matches!(update_err, RedDBError::InvalidOperation(_)),
         "unexpected update error: {update_err:?}"
@@ -644,27 +645,20 @@ fn layer2_ledger_immutability_guard_rejects_ttl_and_retention() {
     let rt = rt();
     exec(&rt, "CREATE COLLECTION ledger_guard KIND blockchain");
 
-    let ttl_err = rt
-        .execute_query("INSERT INTO ledger_guard (event) VALUES ('a') WITH TTL 60s")
-        .expect_err("ledger must reject per-row WITH TTL");
+    let ttl_err = rt.exec_err("INSERT INTO ledger_guard (event) VALUES ('a') WITH TTL 60s");
     assert!(
         matches!(ttl_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")),
         "unexpected WITH TTL error: {ttl_err:?}"
     );
 
-    let exp_err = rt
-        .execute_query(
-            "INSERT INTO ledger_guard (event) VALUES ('a') WITH EXPIRES AT 9999999999000",
-        )
-        .expect_err("ledger must reject per-row WITH EXPIRES AT");
+    let exp_err =
+        rt.exec_err("INSERT INTO ledger_guard (event) VALUES ('a') WITH EXPIRES AT 9999999999000");
     assert!(
         matches!(exp_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")),
         "unexpected WITH EXPIRES AT error: {exp_err:?}"
     );
 
-    let ret_err = rt
-        .execute_query("ALTER COLLECTION ledger_guard SET RETENTION 7 d")
-        .expect_err("ledger must reject ALTER ... SET RETENTION");
+    let ret_err = rt.exec_err("ALTER COLLECTION ledger_guard SET RETENTION 7 d");
     assert!(
         matches!(ret_err, RedDBError::InvalidOperation(ref m) if m.contains("hash chain")),
         "unexpected SET RETENTION error: {ret_err:?}"
@@ -1377,25 +1371,19 @@ fn layer4_red_sketches_lifecycle_isolation_and_dml_rejection() {
         "sketches must not write legacy probabilistic state keys to red.config: {legacy_state_keys:?}"
     );
     for sketch_name in sketch_names {
-        let ins_err = rt
-            .execute_query(&format!("INSERT INTO {sketch_name} (a) VALUES ('x')"))
-            .expect_err("INSERT into live sketch must fail");
+        let ins_err = rt.exec_err(&format!("INSERT INTO {sketch_name} (a) VALUES ('x')"));
         assert!(
             matches!(ins_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches")),
             "unexpected INSERT error for {sketch_name}: {ins_err:?}"
         );
 
-        let upd_err = rt
-            .execute_query(&format!("UPDATE {sketch_name} SET a = 'y'"))
-            .expect_err("UPDATE on live sketch must fail");
+        let upd_err = rt.exec_err(&format!("UPDATE {sketch_name} SET a = 'y'"));
         assert!(
             matches!(upd_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches")),
             "unexpected UPDATE error for {sketch_name}: {upd_err:?}"
         );
 
-        let del_err = rt
-            .execute_query(&format!("DELETE FROM {sketch_name}"))
-            .expect_err("DELETE from live sketch must fail");
+        let del_err = rt.exec_err(&format!("DELETE FROM {sketch_name}"));
         assert!(
             matches!(del_err, RedDBError::InvalidOperation(ref m) if m.contains("red.sketches")),
             "unexpected DELETE error for {sketch_name}: {del_err:?}"

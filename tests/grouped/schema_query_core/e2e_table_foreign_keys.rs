@@ -34,8 +34,7 @@ fn foreign_keys_raise_the_reader_floor_only_after_valid_ddl() {
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open");
             rt.exec("CREATE TABLE parent (a TEXT, b INT, PRIMARY KEY(a,b))");
-            rt.execute_query("CREATE TABLE invalid (x INT, FOREIGN KEY(x) REFERENCES parent(b))")
-                .expect_err("parent key must be unique");
+            rt.exec_err("CREATE TABLE invalid (x INT, FOREIGN KEY(x) REFERENCES parent(b))");
             rt.checkpoint().expect("initial snapshot");
             assert!(
                 !floor(&rt),
@@ -52,8 +51,7 @@ fn foreign_keys_raise_the_reader_floor_only_after_valid_ddl() {
         }
         let rt = RedDBRuntime::with_options(options).expect("reopen with compatible reader");
         assert!(floor(&rt));
-        rt.execute_query("UPDATE child SET y=3 WHERE x='key'")
-            .expect_err("orphan after reopen");
+        rt.exec_err("UPDATE child SET y=3 WHERE x='key'");
         let ddl = rt.exec("SHOW CREATE TABLE child");
         assert!(ddl.result.records[0]
             .get("ddl")

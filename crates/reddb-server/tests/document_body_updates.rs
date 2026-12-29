@@ -1,3 +1,5 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::application::entity::{
     PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
 };
@@ -7,15 +9,13 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::document_body_codec::decode_container_to_json;
 use reddb_types::serde_json::{from_slice, from_str, Value as Json};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 const START: &str =
     r#"{"id": 1, "note": "a", "extra": "keep", "n": 1, "pay": {"net": 5, "gross": 7}}"#;
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> u64 {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        .affected_rows
+    runtime.exec(sql).affected_rows
 }
 
 fn json(text: &str) -> Json {
@@ -36,9 +36,7 @@ fn whole_numbers(value: Json) -> Json {
 }
 
 fn value(runtime: &RedDBRuntime, sql: &str, name: &str) -> Value {
-    let answer = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let answer = runtime.exec(sql);
     assert_eq!(answer.result.records.len(), 1, "{sql}");
     answer.result.records[0]
         .get(name)
@@ -192,12 +190,10 @@ fn a_field_with_the_name_of_a_lifetime_is_refused() {
 #[test]
 fn parameters_and_returning_see_the_new_value() {
     let runtime = runtime(true, START);
-    let answer = runtime
-        .execute_query_with_params(
-            "UPDATE docs SET body.note = $1 WHERE id = $2 RETURNING note, extra",
-            &[Value::text("b"), Value::Integer(1)],
-        )
-        .expect("update");
+    let answer = runtime.exec_params(
+        "UPDATE docs SET body.note = $1 WHERE id = $2 RETURNING note, extra",
+        &[Value::text("b"), Value::Integer(1)],
+    );
     let row = &answer.result.records[0];
     assert_eq!(row.get("note"), Some(&Value::text("b")));
     assert_eq!(row.get("extra"), Some(&Value::text("keep")));
@@ -268,8 +264,7 @@ fn a_json_column_called_body_loses_nothing() {
         r#"INSERT INTO docs (id, note, body) VALUES (1, 'a', {"note": "own", "extra": 1})"#,
     );
     let error = runtime
-        .execute_query("UPDATE docs SET body.note = 'b' WHERE id = 1")
-        .expect_err("a table has no paths")
+        .exec_err("UPDATE docs SET body.note = 'b' WHERE id = 1")
         .to_string();
     assert!(error.contains("body.note"), "{error}");
     assert_eq!(text(&runtime, "note"), "a");
@@ -382,9 +377,7 @@ fn numbers(runtime: &RedDBRuntime) -> Vec<Value> {
 
 fn found(runtime: &RedDBRuntime, condition: &str) -> usize {
     let sql = format!("SELECT id FROM docs WHERE {condition}");
-    let answer = runtime
-        .execute_query(&sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let answer = runtime.exec(&sql);
     answer.result.records.len()
 }
 
@@ -504,12 +497,10 @@ fn a_statement_stores_the_number_that_it_gives() {
             Value::text("18446744073709551615"),
         ),
     ] {
-        runtime
-            .execute_query_with_params(
-                "UPDATE docs SET x = $1, pay.x = $1 WHERE id = 1",
-                std::slice::from_ref(&given),
-            )
-            .expect("update");
+        runtime.exec_params(
+            "UPDATE docs SET x = $1, pay.x = $1 WHERE id = 1",
+            std::slice::from_ref(&given),
+        );
         assert_eq!(
             value(&runtime, "SELECT x FROM docs WHERE id = 1", "x"),
             stored

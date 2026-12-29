@@ -9,9 +9,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
-    rt.execute_query(sql)
-        .expect_err("query should fail")
-        .to_string()
+    rt.exec_err(sql).to_string()
 }
 
 fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {

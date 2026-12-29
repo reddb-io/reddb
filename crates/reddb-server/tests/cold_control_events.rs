@@ -162,9 +162,7 @@ fn cold_audit_top_window_is_bounded_and_unlimited_reads_obey_cap() {
         assert_eq!(actual, expected);
         assert_no_query_buffers(&runtime);
     }
-    let error = runtime
-        .execute_query("SELECT action FROM red.control_events ORDER BY action")
-        .expect_err("unlimited query must obey cap");
+    let error = runtime.exec_err("SELECT action FROM red.control_events ORDER BY action");
     assert!(
         matches!(
             error,
@@ -193,9 +191,7 @@ fn cold_audit_top_window_is_bounded_and_unlimited_reads_obey_cap() {
         .is_empty());
     assert_no_query_buffers(&runtime);
     runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 0");
-    let error = runtime
-        .execute_query("SELECT * FROM red.control_events ORDER BY action")
-        .expect_err("growing workspace must still obey the shared byte budget");
+    let error = runtime.exec_err("SELECT * FROM red.control_events ORDER BY action");
     assert!(
         matches!(
             error,
@@ -222,9 +218,7 @@ fn cold_audit_top_window_is_bounded_and_unlimited_reads_obey_cap() {
 #[test]
 fn cold_audit_rejects_oversized_decode_and_releases_scratch() {
     let (_directory, runtime) = cold_fixture(1, 3 * 1024 * 1024);
-    let error = runtime
-        .execute_query("SELECT * FROM red.control_events")
-        .expect_err("row exceeds decode allowance");
+    let error = runtime.exec_err("SELECT * FROM red.control_events");
     let message = error.to_string();
     assert!(
         message.contains("budget") || message.contains("limit"),
@@ -260,9 +254,7 @@ fn cold_audit_does_not_hide_corrupt_backing_pages() {
     let error = result.expect_err("corruption must not look like an empty ledger");
     assert!(error.to_string().to_lowercase().contains("page"), "{error}");
     assert_no_query_buffers(&runtime);
-    let fenced = runtime
-        .execute_query("SELECT * FROM red.control_events")
-        .expect_err("restoring bytes alone must not clear a failed proof");
+    let fenced = runtime.exec_err("SELECT * FROM red.control_events");
     assert!(
         fenced.to_string().contains("proof mutation failed"),
         "{fenced}"

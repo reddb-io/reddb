@@ -2153,7 +2153,7 @@ mod b73_embedded_atomicity_tests {
         rt.exec("CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, payload TEXT)");
         rt.exec("BEGIN");
         for id in 1..=25_i64 {
-            rt.execute_query_with_params(
+            rt.exec_params(
                 "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
                 &[
                     Value::Integer(id),
@@ -2161,14 +2161,13 @@ mod b73_embedded_atomicity_tests {
                     Value::Integer(id * 10),
                     Value::text(format!("seed-{id:04}-payload-0123456789abcdef")),
                 ],
-            )
-            .expect("insert seed1");
+            );
         }
         rt.exec("COMMIT");
         rt.checkpoint().expect("checkpoint seed1");
         rt.exec("BEGIN");
         for id in 26..=50_i64 {
-            rt.execute_query_with_params(
+            rt.exec_params(
                 "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
                 &[
                     Value::Integer(id),
@@ -2176,8 +2175,7 @@ mod b73_embedded_atomicity_tests {
                     Value::Integer(id * 10),
                     Value::text(format!("ack-{id:04}-payload-0123456789abcdef")),
                 ],
-            )
-            .expect("insert seed2");
+            );
         }
         rt.exec("COMMIT");
 
@@ -2190,7 +2188,7 @@ mod b73_embedded_atomicity_tests {
         rt.exec("BEGIN");
         for i in 1..=100_i64 {
             let id = baseline + i;
-            rt.execute_query_with_params(
+            rt.exec_params(
                 "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
                 &[
                     Value::Integer(id),
@@ -2198,8 +2196,7 @@ mod b73_embedded_atomicity_tests {
                     Value::Integer(id * 10),
                     Value::text(format!("txn-{id:04}-payload-0123456789abcdef")),
                 ],
-            )
-            .expect("insert txn row");
+            );
         }
         rt.exec("COMMIT");
 
@@ -2294,7 +2291,7 @@ mod b73_embedded_atomicity_tests {
             rt.exec("CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, payload TEXT)");
             rt.exec("BEGIN");
             for id in 1..=10_i64 {
-                rt.execute_query_with_params(
+                rt.exec_params(
                     "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
                     &[
                         Value::Integer(id),
@@ -2302,8 +2299,7 @@ mod b73_embedded_atomicity_tests {
                         Value::Integer(id * 10),
                         Value::text(format!("strict-seed-{id:04}")),
                     ],
-                )
-                .expect("seed row");
+                );
             }
             rt.exec("COMMIT");
             assert_eq!(query_count(&rt, "items"), 10);
@@ -2317,7 +2313,7 @@ mod b73_embedded_atomicity_tests {
             let before = std::fs::read(&path).expect("read before");
             rt.exec("BEGIN");
             for id in 11..=70_i64 {
-                rt.execute_query_with_params(
+                rt.exec_params(
                     "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
                     &[
                         Value::Integer(id),
@@ -2325,8 +2321,7 @@ mod b73_embedded_atomicity_tests {
                         Value::Integer(id * 10),
                         Value::text(format!("strict-txn-{id:04}-payload-abcdef0123456789")),
                     ],
-                )
-                .expect("insert strict row");
+                );
             }
             rt.exec("COMMIT");
 
@@ -2384,15 +2379,14 @@ mod b73_embedded_atomicity_tests {
             rt.exec("CREATE TABLE items (id INT PRIMARY KEY, val INT, payload TEXT)");
             rt.exec("BEGIN");
             for id in 1..=10_i64 {
-                rt.execute_query_with_params(
+                rt.exec_params(
                     "INSERT INTO items (id, val, payload) VALUES ($1, $2, $3)",
                     &[
                         Value::Integer(id),
                         Value::Integer(id * 10),
                         Value::text(format!("async-seed-{id:04}")),
                     ],
-                )
-                .expect("insert seed");
+                );
             }
             rt.exec("COMMIT");
             rt.checkpoint().expect("checkpoint seed");
@@ -2402,15 +2396,14 @@ mod b73_embedded_atomicity_tests {
                 rt.exec("BEGIN");
                 for i in 1..=30_i64 {
                     let id = 10 + tx * 30 + i;
-                    rt.execute_query_with_params(
+                    rt.exec_params(
                         "INSERT INTO items (id, val, payload) VALUES ($1, $2, $3)",
                         &[
                             Value::Integer(id),
                             Value::Integer(id * 10),
                             Value::text(format!("async-tx{tx}-{id:04}-payload-0123456789")),
                         ],
-                    )
-                    .expect("insert async row");
+                    );
                 }
                 rt.exec("COMMIT");
             }
@@ -2486,15 +2479,14 @@ mod b73_embedded_atomicity_tests {
                 next_id < 500,
                 "failed to position WAL boundary near ring end"
             );
-            rt.execute_query_with_params(
+            rt.exec_params(
                 "INSERT INTO items (id, val, payload) VALUES ($1, $2, $3)",
                 &[
                     Value::Integer(next_id),
                     Value::Integer(next_id * 10),
                     Value::text(filler_payload.clone()),
                 ],
-            )
-            .expect("advance ring pointer");
+            );
             next_id += 1;
         }
         rt.checkpoint().expect("quiesce ring at tail boundary");
@@ -2515,15 +2507,14 @@ mod b73_embedded_atomicity_tests {
         rt.exec("BEGIN");
         for i in 0..100_i64 {
             let id = baseline + 1 + i;
-            rt.execute_query_with_params(
+            rt.exec_params(
                 "INSERT INTO items (id, val, payload) VALUES ($1, $2, $3)",
                 &[
                     Value::Integer(id),
                     Value::Integer(id * 10),
                     Value::text(format!("wrap-{id:04}-payload-0123456789abcdef0123456789")),
                 ],
-            )
-            .expect("insert wrapped row");
+            );
         }
         rt.exec("COMMIT");
 
@@ -2627,23 +2618,21 @@ mod b73_embedded_atomicity_tests {
                             char::from(b'!' + ((state >> 32) % 90) as u8)
                         })
                         .collect();
-                    rt.execute_query_with_params(
+                    rt.exec_params(
                         "INSERT INTO blobs (id, body) VALUES ($1, $2)",
                         &[Value::Integer(id), Value::text(body)],
-                    )
-                    .expect("insert oversized row");
+                    );
                 }
                 rt.exec("COMMIT");
                 rt.exec("BEGIN");
                 for id in 121..=140_i64 {
-                    rt.execute_query_with_params(
+                    rt.exec_params(
                         "INSERT INTO blobs (id, body) VALUES ($1, $2)",
                         &[
                             Value::Integer(id),
                             Value::text(format!("after-expand-{id}")),
                         ],
-                    )
-                    .expect("insert followup row");
+                    );
                 }
                 rt.exec("COMMIT");
             }
@@ -2757,7 +2746,7 @@ mod b73_embedded_atomicity_tests {
             rt.exec("BEGIN");
             for slot in 0..100_i64 {
                 let id = 6_001 + batch * 100 + slot;
-                rt.execute_query_with_params(
+                rt.exec_params(
                     "INSERT INTO accounts (id, grp, val, body) VALUES ($1, $2, $3, $4)",
                     &[
                         Value::Integer(id),
@@ -2767,8 +2756,7 @@ mod b73_embedded_atomicity_tests {
                             "batch-{batch:03}-slot-{slot:02}-payload-{id:06}-abcdef0123456789"
                         )),
                     ],
-                )
-                .expect("insert row");
+                );
             }
             rt.exec("COMMIT");
         }
@@ -2793,7 +2781,7 @@ mod b73_embedded_atomicity_tests {
         rt.exec("BEGIN");
         for slot in 0..100_i64 {
             let id = 26_001 + slot;
-            rt.execute_query_with_params(
+            rt.exec_params(
                 "INSERT INTO accounts (id, grp, val, body) VALUES ($1, $2, $3, $4)",
                 &[
                     Value::Integer(id),
@@ -2801,8 +2789,7 @@ mod b73_embedded_atomicity_tests {
                     Value::Integer(id * 3),
                     Value::text(format!("final-atomic-check-{id:06}-abcdef0123456789")),
                 ],
-            )
-            .expect("insert 201st row");
+            );
         }
         rt.exec("COMMIT");
         let after = std::fs::read(&path).expect("read after 201st txn");
@@ -2868,7 +2855,7 @@ mod b73_embedded_atomicity_tests {
             rt.exec("BEGIN");
             for slot in 0..100_i64 {
                 let id = 1 + batch * 100 + slot;
-                rt.execute_query_with_params(
+                rt.exec_params(
                     "INSERT INTO items (id, body) VALUES ($1, $2)",
                     &[
                         Value::Integer(id),
@@ -2876,8 +2863,7 @@ mod b73_embedded_atomicity_tests {
                             "strict-batch-{batch:03}-slot-{slot:02}-payload-{id:05}-0123456789abcdef"
                         )),
                     ],
-                )
-                .expect("insert strict row");
+                );
             }
             rt.exec("COMMIT");
         }

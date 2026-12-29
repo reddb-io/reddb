@@ -47,12 +47,8 @@ fn insert_uniqueness_compares_complete_text_and_integer_keys() {
     let first = Value::text(format!("{prefix}a"));
     let second = Value::text(format!("{prefix}b"));
     let sql = "INSERT INTO names (id,serial_number) VALUES ($1,$2)";
-    runtime
-        .execute_query_with_params(sql, &[first.clone(), Value::Integer(i64::MIN)])
-        .expect("first");
-    runtime
-        .execute_query_with_params(sql, &[second.clone(), Value::Integer(i64::MAX)])
-        .expect("different suffix and integer");
+    runtime.exec_params(sql, &[first.clone(), Value::Integer(i64::MIN)]);
+    runtime.exec_params(sql, &[second.clone(), Value::Integer(i64::MAX)]);
     assert!(runtime
         .execute_query_with_params(sql, &[first, Value::Integer(0)])
         .is_err());

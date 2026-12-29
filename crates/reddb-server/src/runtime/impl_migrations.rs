@@ -878,13 +878,7 @@ mod tests {
     #[test]
     fn a_migration_keeps_its_text() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let run = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-                .result
-                .records
-        };
+        let run = |sql: &str| runtime.exec(sql).result.records;
         run("CREATE TABLE notes (id INT, note TEXT, half FLOAT)");
         run(
             "CREATE MIGRATION seed AS INSERT INTO notes (id, note) VALUES (5, 'a;b'), \
@@ -917,9 +911,7 @@ mod tests {
     }
 
     fn status(runtime: &RedDBRuntime, name: &str) -> String {
-        let answer = runtime
-            .execute_query(&format!("EXPLAIN MIGRATION {name}"))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let answer = runtime.exec(&format!("EXPLAIN MIGRATION {name}"));
         let status = answer.result.records[0].get("status");
         status.and_then(val_text).expect("status").to_string()
     }
@@ -939,9 +931,7 @@ mod tests {
 
     fn prepare(runtime: &RedDBRuntime) {
         for sql in PREPARE {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         }
     }
 
@@ -1092,15 +1082,10 @@ mod tests {
             "CREATE MIGRATION add_one AS UPDATE accounts SET n = n + 1 WHERE id = 1",
             "APPLY MIGRATION add_one",
         ] {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         }
 
-        let error = runtime
-            .execute_query("ROLLBACK MIGRATION add_one")
-            .expect_err("a rollback must be refused")
-            .to_string();
+        let error = runtime.exec_err("ROLLBACK MIGRATION add_one").to_string();
         assert!(error.contains("was not rolled back"), "{error}");
         assert_eq!(rows(&runtime), [(1, 111), (2, 500)]);
         assert_eq!(status(&runtime, "add_one"), "applied");

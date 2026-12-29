@@ -65,9 +65,7 @@ fn massive_catalog_forces_meta_overflow_chain() {
         let rt = RedDBRuntime::with_options(pager_meta_options(path))
             .expect("persistent runtime reopens");
         for name in &names {
-            let _ = rt
-                .execute_query(&format!("SELECT * FROM {name}"))
-                .unwrap_or_else(|e| panic!("collection {name} missing after reopen: {e}"));
+            let _ = rt.exec(&format!("SELECT * FROM {name}"));
         }
     }
 }

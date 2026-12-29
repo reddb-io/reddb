@@ -9,8 +9,7 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    rt.exec(sql);
 }
 
 #[test]
@@ -19,9 +18,8 @@ fn wait_above_default_cap_is_rejected_with_explicit_message() {
     exec(&rt, "CREATE QUEUE qwait_cap_default");
     exec(&rt, "QUEUE GROUP CREATE qwait_cap_default workers");
     let started = Instant::now();
-    let err = rt
-        .execute_query("QUEUE READ qwait_cap_default GROUP workers CONSUMER c1 COUNT 1 WAIT 999h")
-        .expect_err("WAIT above cap should reject");
+    let err =
+        rt.exec_err("QUEUE READ qwait_cap_default GROUP workers CONSUMER c1 COUNT 1 WAIT 999h");
     let elapsed = started.elapsed();
 
     let msg = format!("{err}");
@@ -46,9 +44,7 @@ fn wait_above_operator_set_cap_is_rejected_with_active_cap_value() {
     exec(&rt, "CREATE QUEUE qwait_cap_tight");
     exec(&rt, "QUEUE GROUP CREATE qwait_cap_tight workers");
 
-    let err = rt
-        .execute_query("QUEUE READ qwait_cap_tight GROUP workers CONSUMER c1 COUNT 1 WAIT 1s")
-        .expect_err("WAIT above tightened cap should reject");
+    let err = rt.exec_err("QUEUE READ qwait_cap_tight GROUP workers CONSUMER c1 COUNT 1 WAIT 1s");
     let msg = format!("{err}");
     assert!(
         msg.contains("250"),
@@ -70,9 +66,7 @@ fn wait_inside_explicit_transaction_is_rejected_as_autocommit_only() {
 
     exec(&rt, "BEGIN");
     let started = Instant::now();
-    let err = rt
-        .execute_query("QUEUE READ qwait_txn GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect_err("WAIT inside BEGIN/COMMIT should reject");
+    let err = rt.exec_err("QUEUE READ qwait_txn GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
     let msg = format!("{err}");
 

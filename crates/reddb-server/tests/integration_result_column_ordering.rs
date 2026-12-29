@@ -17,16 +17,12 @@ fn seed_groupby(rt: &RedDBRuntime) {
 }
 
 fn columns_for(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
-    let r = rt
-        .execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed: {sql}\n  err: {e}"));
+    let r = rt.exec(sql);
     r.result.columns.clone()
 }
 
 fn rows_for(rt: &RedDBRuntime, sql: &str) -> Vec<Vec<String>> {
-    let r = rt
-        .execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed: {sql}\n  err: {e}"));
+    let r = rt.exec(sql);
     r.result
         .records
         .iter()

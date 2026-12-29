@@ -57,17 +57,11 @@ fn wait_for_result_blob_insertions(
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-        .result
-        .records
-        .len()
+    rt.exec(sql).result.records.len()
 }
 
 fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     result
         .result
         .records
@@ -87,9 +81,7 @@ fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
 }
 
 fn selected_text(rt: &RedDBRuntime, sql: &str) -> String {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     let record = result
         .result
         .records
@@ -109,8 +101,7 @@ fn selected_text(rt: &RedDBRuntime, sql: &str) -> String {
 }
 
 fn text_values(rt: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    rt.exec(sql)
         .result
         .records
         .iter()
@@ -122,9 +113,7 @@ fn text_values(rt: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
 }
 
 fn uint_value(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     let record = result
         .result
         .records
@@ -138,9 +127,7 @@ fn uint_value(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
 }
 
 fn bool_value(rt: &RedDBRuntime, sql: &str, column: &str) -> bool {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     let record = result
         .result
         .records
@@ -172,12 +159,8 @@ fn assert_update_and_delete_target_same_rows(predicate: &str, expected_ids: &[i6
     seed_target_scan_fixture(&update_rt);
     seed_target_scan_fixture(&delete_rt);
 
-    let updated = update_rt
-        .execute_query(&format!("UPDATE items SET touched = 1 WHERE {predicate}"))
-        .unwrap_or_else(|err| panic!("UPDATE predicate {predicate}: {err:?}"));
-    let deleted = delete_rt
-        .execute_query(&format!("DELETE FROM items WHERE {predicate}"))
-        .unwrap_or_else(|err| panic!("DELETE predicate {predicate}: {err:?}"));
+    let updated = update_rt.exec(&format!("UPDATE items SET touched = 1 WHERE {predicate}"));
+    let deleted = delete_rt.exec(&format!("DELETE FROM items WHERE {predicate}"));
 
     assert_eq!(updated.affected_rows, expected_ids.len() as u64);
     assert_eq!(deleted.affected_rows, expected_ids.len() as u64);

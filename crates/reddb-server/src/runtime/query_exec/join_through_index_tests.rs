@@ -61,9 +61,7 @@ fn compare(runtime: &RedDBRuntime, sql: &str, uses_index: Option<bool>, any_orde
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn insert(runtime: &RedDBRuntime, into: &str, rows: impl Iterator<Item = String>) {

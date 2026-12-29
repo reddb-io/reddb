@@ -433,9 +433,7 @@ mod tests {
                         format!("INSERT INTO t{n} (id, name) VALUES (1, 'a')"),
                         format!("DROP TABLE t{n}"),
                     ] {
-                        runtime
-                            .execute_query(&sql)
-                            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                        runtime.exec(&sql);
                     }
                 }
             }

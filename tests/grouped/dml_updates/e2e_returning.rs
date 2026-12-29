@@ -72,9 +72,7 @@ fn returning_expression_reports_not_yet_supported() {
     let q = &rt;
     q.exec("INSERT INTO users (id, name) VALUES (1, 'a')");
 
-    let err = q
-        .execute_query("UPDATE users SET name = 'b' RETURNING UPPER(name)")
-        .expect_err("RETURNING expression should be rejected");
+    let err = q.exec_err("UPDATE users SET name = 'b' RETURNING UPPER(name)");
     let msg = err.to_string();
     assert!(msg.contains("NOT_YET_SUPPORTED"), "{msg}");
 }

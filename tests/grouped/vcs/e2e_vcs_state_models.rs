@@ -40,9 +40,7 @@ fn checkout(rt: &RedDBRuntime, branch: &str) {
 }
 
 fn value(rt: &RedDBRuntime, query: &str, field: &str) -> Value {
-    let result = rt
-        .execute_query(query)
-        .unwrap_or_else(|error| panic!("{query}: {error}"));
+    let result = rt.exec(query);
     assert_eq!(result.result.records.len(), 1, "{query}: {result:?}");
     result.result.records[0].get(field).expect("field").clone()
 }
@@ -446,9 +444,7 @@ fn vault_rotations_keep_branch_history_and_sealed_merge_payloads() {
                 value(&rt, "VAULT REVEAL items.token", "value"),
                 Value::text("synthetic-fourth")
             );
-            let error = rt
-                .execute_query("VAULT PURGE items.token")
-                .expect_err("retained history");
+            let error = rt.exec_err("VAULT PURGE items.token");
             assert!(error.to_string().contains("retained by VCS"), "{error}");
             rt.checkpoint().expect("checkpoint");
         }

@@ -1565,16 +1565,14 @@ mod fast_classify_tests {
             } else {
                 overflow_payload.clone()
             };
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO m14_ovf (id, tag, payload) VALUES ($1, $2, $3)",
-                    &[
-                        Value::Integer(id),
-                        Value::text(format!("row-{id}")),
-                        Value::Blob(blob),
-                    ],
-                )
-                .expect("insert row");
+            runtime.exec_params(
+                "INSERT INTO m14_ovf (id, tag, payload) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::text(format!("row-{id}")),
+                    Value::Blob(blob),
+                ],
+            );
         }
         runtime.checkpoint().expect("checkpoint to paged B-tree");
 

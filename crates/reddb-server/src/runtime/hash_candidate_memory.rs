@@ -408,7 +408,7 @@ mod tests {
         ] {
             let held = leave_headroom(&runtime, 0);
             let pressure_baseline = query_bytes(&runtime);
-            let error = runtime.execute_query(sql).unwrap_err();
+            let error = runtime.exec_err(sql);
             assert!(error.to_string().contains("budget"), "{sql}: {error}");
             assert_eq!(query_bytes(&runtime), pressure_baseline);
             drop(held);

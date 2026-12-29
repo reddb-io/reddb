@@ -28,9 +28,7 @@ fn seed_orders(rt: &RedDBRuntime) {
 }
 
 fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     result
         .result
         .records
@@ -235,12 +233,10 @@ fn correlated_where_subquery_returns_clear_error() {
     let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
 
-    let err = rt
-        .execute_query(
-            "SELECT id FROM users u \
+    let err = rt.exec_err(
+        "SELECT id FROM users u \
              WHERE age > (SELECT age FROM users WHERE id = u.id)",
-        )
-        .expect_err("correlated subquery should not silently execute");
+    );
     let msg = format!("{err}");
     assert!(
         msg.contains("correlated subqueries are not supported"),

@@ -213,9 +213,7 @@ mod tests {
         runtime.exec("ALTER TABLE orders SET VERSIONED = true");
         let in_request = |sql: &str| {
             let _request = RequestConnection::enter(&runtime);
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            runtime.exec(sql)
         };
         in_request("INSERT INTO orders (id) VALUES (1)");
         in_request("CHECKPOINT 'first'");

@@ -2465,9 +2465,7 @@ mod recovery_tests {
 
     fn run_all(runtime: &RedDBRuntime, statements: &[&str]) {
         for sql in statements {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            runtime.exec(sql);
         }
     }
 
@@ -3157,9 +3155,7 @@ mod b148_tests {
             "CREATE VECTOR v DIM 4096 METRIC cosine",
             "CREATE VECTOR widest DIM 65536 METRIC cosine",
         ] {
-            runtime
-                .execute_query(statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            runtime.exec(statement);
         }
     }
 }

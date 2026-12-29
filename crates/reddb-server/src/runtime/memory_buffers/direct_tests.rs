@@ -25,10 +25,14 @@ fn fixture(result_limit: Option<usize>) -> RedDBRuntime {
         runtime.exec(sql);
     }
     for id in 1..=3 {
-        runtime.execute_query_with_params(
+        runtime.exec_params(
             "INSERT INTO admission (id, age, city, score, payload) VALUES ($1, 30, 'NYC', $2, $3)",
-            &[Value::Integer(id), Value::Float(id as f64 * 10.0), Value::text("x".repeat(64 * 1024))],
-        ).unwrap();
+            &[
+                Value::Integer(id),
+                Value::Float(id as f64 * 10.0),
+                Value::text("x".repeat(64 * 1024)),
+            ],
+        );
     }
     runtime
 }

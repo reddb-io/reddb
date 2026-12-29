@@ -138,8 +138,7 @@ fn check_missing_provider() {
     let rt = rt();
     let error = rt
         .runtime()
-        .execute_query("SELECT EMBED('hello world', 'openai') AS emb")
-        .expect_err("a missing key is an error");
+        .exec_err("SELECT EMBED('hello world', 'openai') AS emb");
     let text = error.to_string();
     assert!(text.contains("missing openai API key"), "{text}");
 }

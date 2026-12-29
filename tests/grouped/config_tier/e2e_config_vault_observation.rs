@@ -104,8 +104,7 @@ fn list_config_prefix_paginates_values_and_tags() {
     assert_eq!(tags(row), vec!["scope:dev".to_string()]);
 
     let err = rt
-        .execute_query("INVALIDATE TAGS [scope:prod] FROM app")
-        .expect_err("config collections must reject KV invalidation")
+        .exec_err("INVALIDATE TAGS [scope:prod] FROM app")
         .to_string();
     assert!(err.contains("expected kv, got config"), "{err}");
 }

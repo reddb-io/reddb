@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, only_record, rt as runtime, uint_value};
 #[path = "../../support/mod.rs"]
 mod support;
@@ -272,9 +273,7 @@ fn probabilistic_sql_read_forms_have_default_columns_and_star_guidance() {
     assert_eq!(filter.result.columns, vec!["contains"]);
     assert!(bool_value(only_record(&filter), "contains"));
 
-    let star = rt
-        .execute_query("SELECT * FROM visitors")
-        .expect_err("SELECT * from a probabilistic collection should guide callers");
+    let star = rt.exec_err("SELECT * FROM visitors");
     let message = format!("{star:?}");
     assert!(
         message.contains("SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms"),
@@ -418,9 +417,7 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
         );
     }
 
-    let insert_err = rt
-        .execute_query("INSERT INTO visitors (id) VALUES (1)")
-        .expect_err("table INSERT into a standalone sketch must fail");
+    let insert_err = rt.exec_err("INSERT INTO visitors (id) VALUES (1)");
     assert!(
         format!("{insert_err:?}").contains("red.sketches"),
         "unexpected error: {insert_err:?}"
@@ -553,18 +550,14 @@ fn hll_union_rejects_precision_mismatch() {
     exec(&rt, "CREATE HLL visitors_a PRECISION 12");
     exec(&rt, "CREATE HLL visitors_b PRECISION 14");
 
-    let count_err = rt
-        .execute_query("HLL COUNT visitors_a visitors_b")
-        .expect_err("multi-HLL count must reject mixed precision");
+    let count_err = rt.exec_err("HLL COUNT visitors_a visitors_b");
     let count_message = format!("{count_err:?}");
     assert!(
         count_message.contains("HLL COUNT requires matching precision"),
         "unexpected error: {count_message}"
     );
 
-    let merge_err = rt
-        .execute_query("HLL MERGE visitors_all visitors_a visitors_b")
-        .expect_err("HLL merge must reject mixed precision");
+    let merge_err = rt.exec_err("HLL MERGE visitors_all visitors_a visitors_b");
     let merge_message = format!("{merge_err:?}");
     assert!(
         merge_message.contains("HLL MERGE requires matching precision"),
@@ -576,18 +569,14 @@ fn hll_union_rejects_precision_mismatch() {
 fn hll_count_and_merge_require_operands() {
     let rt = runtime();
 
-    let count_err = rt
-        .execute_query("HLL COUNT")
-        .expect_err("HLL COUNT without names should fail");
+    let count_err = rt.exec_err("HLL COUNT");
     let count_message = format!("{count_err:?}");
     assert!(
         count_message.contains("HLL COUNT requires at least one HLL name"),
         "unexpected error: {count_message}"
     );
 
-    let merge_err = rt
-        .execute_query("HLL MERGE visitors_all")
-        .expect_err("HLL MERGE without sources should fail");
+    let merge_err = rt.exec_err("HLL MERGE visitors_all");
     let merge_message = format!("{merge_err:?}");
     assert!(
         merge_message.contains("HLL MERGE requires at least one source HLL"),

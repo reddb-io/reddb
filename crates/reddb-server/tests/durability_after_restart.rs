@@ -22,9 +22,7 @@ fn open(options: RedDBOptions, start: &str) -> RedDBRuntime {
 }
 
 fn exec(runtime: &RedDBRuntime, sql: &str) {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    runtime.exec(sql);
 }
 
 fn set(runtime: &RedDBRuntime, mode: &str) {

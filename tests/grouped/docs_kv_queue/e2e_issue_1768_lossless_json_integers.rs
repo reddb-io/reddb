@@ -18,8 +18,7 @@ fn select_one(rt: &RedDBRuntime, sql: &str, alias: &str) -> Value {
 }
 
 fn select_texts(rt: &RedDBRuntime, sql: &str, alias: &str) -> Vec<String> {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    rt.exec(sql)
         .result
         .records
         .iter()
@@ -31,8 +30,7 @@ fn select_texts(rt: &RedDBRuntime, sql: &str, alias: &str) -> Vec<String> {
 }
 
 fn explain_ops(rt: &RedDBRuntime, sql: &str) -> String {
-    rt.execute_query(&format!("EXPLAIN {sql}"))
-        .unwrap_or_else(|err| panic!("EXPLAIN {sql}: {err:?}"))
+    rt.exec(&format!("EXPLAIN {sql}"))
         .result
         .records
         .iter()

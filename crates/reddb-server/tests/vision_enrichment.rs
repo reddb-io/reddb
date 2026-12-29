@@ -53,11 +53,7 @@ fn write_fixture(tag: &str) -> (std::path::PathBuf, String) {
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed: {sql}\n  err: {e}"))
-        .result
-        .records
-        .len()
+    rt.exec(sql).result.records.len()
 }
 
 #[test]
