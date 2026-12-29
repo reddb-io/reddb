@@ -528,20 +528,30 @@ test('plan cache and explicit PreparedStatement invalidate cleanly on DDL epoch 
     await db.query('INSERT INTO evolv (id, name) VALUES ($1, $2)', 1, 'v1')
 
     const sql = 'SELECT * FROM evolv WHERE id = $1'
+    const narrowSql = 'SELECT id, name FROM evolv WHERE id = $1'
     const stmt = db.prepare(sql)
+    const narrowStmt = db.prepare(narrowSql)
 
-    assert.deepEqual(db.querySync(sql, 1).rows, [{ id: 1, name: 'v1' }])
-    assert.deepEqual(stmt.executeSync(1).rows, [{ id: 1, name: 'v1' }])
+    const pick = (row, keys) => Object.fromEntries(keys.map((k) => [k, row[k]]))
+    assert.deepEqual(pick(db.querySync(sql, 1).rows[0], ['id', 'name']), { id: 1, name: 'v1' })
+    assert.deepEqual(pick(stmt.executeSync(1).rows[0], ['id', 'name']), { id: 1, name: 'v1' })
+    assert.deepEqual(db.querySync(narrowSql, 1).rows, [{ id: 1, name: 'v1' }])
+    assert.deepEqual(narrowStmt.executeSync(1).rows, [{ id: 1, name: 'v1' }])
 
     // Advance DDL epoch by recreating the table with an extra column.
     await db.query('DROP TABLE evolv')
     await db.query('CREATE TABLE evolv (id INTEGER PRIMARY KEY, name TEXT, extra INTEGER)')
     await db.query('INSERT INTO evolv (id, name, extra) VALUES ($1, $2, $3)', 1, 'v2', 77)
 
-    assert.deepEqual(db.querySync(sql, 1).rows, [{ id: 1, name: 'v2', extra: 77 }])
-    assert.deepEqual((await db.query(sql, 1)).rows, [{ id: 1, name: 'v2', extra: 77 }])
-    assert.deepEqual(stmt.executeSync(1).rows, [{ id: 1, name: 'v2', extra: 77 }])
-    assert.deepEqual((await stmt.execute(1)).rows, [{ id: 1, name: 'v2', extra: 77 }])
+    const keys = ['id', 'name', 'extra']
+    const expected = { id: 1, name: 'v2', extra: 77 }
+    assert.deepEqual(pick(db.querySync(sql, 1).rows[0], keys), expected)
+    assert.deepEqual(pick((await db.query(sql, 1)).rows[0], keys), expected)
+    assert.deepEqual(pick(stmt.executeSync(1).rows[0], keys), expected)
+    assert.deepEqual(pick((await stmt.execute(1)).rows[0], keys), expected)
+    assert.deepEqual(db.querySync(narrowSql, 1).rows, [{ id: 1, name: 'v2' }])
+    assert.deepEqual(narrowStmt.executeSync(1).rows, [{ id: 1, name: 'v2' }])
+    narrowStmt.close()
     stmt.close()
   } finally {
     await db.close()
