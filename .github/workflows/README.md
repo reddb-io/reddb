@@ -74,6 +74,7 @@ requests, sets the same author there. Without it the merge commit names
 | --- | --- |
 | PR feedback and issue routing | `quick-checks.yml`, `red-issues-needs-triage.yml` |
 | Nightly core tests, manual full CI and individual component checks | `ci.yml` |
+| Kills of the server under load, nightly from `ci.yml` or by hand | `kill-check.yml` |
 | Versioning and publishing | `changesets.yml`, `release.yml` |
 | Deploy the verified release site | `docs.yml` |
 
@@ -88,6 +89,7 @@ gh workflow run ci.yml -f component=browser
 gh workflow run ci.yml -f component=drivers
 gh workflow run ci.yml -f component=images
 gh workflow run ci.yml -f nano_only=true
+gh workflow run kill-check.yml -f kills=20 -f 'cases=["plain","power"]'
 ```
 
 The full suite includes extra feature, driver and platform checks. To run it

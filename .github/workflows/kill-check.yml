@@ -1,0 +1,93 @@
+name: Kill check
+
+# Kills the finished server again and again under heavy load and compares every
+# answer it gave with the rows it has after the start. The night runs it from
+# ci.yml.
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      kills:
+        description: Kills in each case
+        type: string
+        default: '100'
+      cases:
+        description: Cases of scripts/check-crash-safety.py, or "control"
+        type: string
+        default: '["plain","login","replica","big","power","pages","control"]'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - run: cargo build --locked --release --bin red
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kill-check-red
+          path: target/release/red
+          retention-days: 3
+
+  kill:
+    name: Kill ${{ matrix.case }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(inputs.cases || '["plain","login","replica","big","power","pages","control"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: kill-check-red
+          path: bin
+      - name: Kill it
+        env:
+          CASE: ${{ matrix.case }}
+          KILLS: ${{ inputs.kills || '100' }}
+        run: |
+          chmod +x bin/red
+          case "$CASE" in
+            *power|*pages) # They throw away what was not forced to the disk.
+              sudo modprobe dm-flakey || {
+                sudo apt-get update -q
+                sudo apt-get install -yq "linux-modules-extra-$(uname -r)"
+                sudo modprobe dm-flakey
+              } ;;
+          esac
+          options=(--binary bin/red --kills "$KILLS" --dir out)
+          if [ "$CASE" = control ]; then
+            # An answer may come before the disk has the change here, so rows get
+            # lost. The check has to notice that.
+            options+=(--case plain --env REDDB_DURABILITY=async --must-find --enough 1)
+          else
+            options+=(--case "$CASE")
+          fi
+          python3 -u scripts/check-crash-safety.py "${options[@]}"
+      - name: Pack what a problem left
+        if: ${{ failure() }}
+        run: tar -C out --exclude='*.img' --exclude=disk -czf out.tgz .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ failure() }}
+        with:
+          name: kill-check-${{ matrix.case }}
+          path: out.tgz
