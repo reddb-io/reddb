@@ -1,8 +1,8 @@
 # GitHub Actions and local checks
 
-Only `quick-checks.yml` runs on PRs, merge groups and pushes to
-main or develop. It checks manifests, workflow policy, version consistency and
-small fixtures on one Ubuntu runner with a three-minute limit. When those pass
+`quick-checks.yml` is the only PR and merge group workflow. It also runs on
+pushes to main or develop. It checks manifests, workflow policy, version consistency and
+small fixtures on one Ubuntu runner with a six-minute limit. When those pass
 and code changed, a second job compiles the tests of every crate, without
 running them. Once a PR that changes the Rust code or its tests is no draft, the
 unit and integration tests run too, from [`tests.yml`](tests.yml).
@@ -74,14 +74,26 @@ commit GitHub takes the owner of the token. The secret `RELEASE_PAT`, a token of
 requests, sets the same author there. Without it the merge commit names
 `github-actions[bot]`, and everything else works.
 
-| Purpose | Workflows |
-| --- | --- |
-| PR feedback and issue routing | `quick-checks.yml`, `red-issues-needs-triage.yml` |
-| Nightly core tests, manual full CI and individual component checks | `ci.yml` |
-| Versioning and publishing | `changesets.yml`, `release.yml` |
-| Deploy the verified release site | `docs.yml` |
+## Workflow entry points
+
+| Task | Workflow | When it runs |
+| --- | --- | --- |
+| Check a change | `quick-checks.yml` | PR, merge group, main or develop push, or manual |
+| Test the database or a release candidate | `ci.yml` | Nightly core suite or manual selection |
+| Prepare the version PR and tag | `changesets.yml` | Main push when enabled, or manual |
+| Build and publish | `release.yml` | Release tag or manual |
+| Deploy the verified documentation | `docs.yml` | Dispatched by Release or a maintainer |
+| Label untriaged issues | `red-issues-needs-triage.yml` | Issue opened or reopened |
+
+Two files are called only from other workflows. PRs and CI share
+[`tests.yml`](tests.yml). Release calls [`release-site.yml`](release-site.yml)
+to build the site. Neither starts a separate run.
 
 ## Manual checks
+
+For a one-off check, dispatch an existing workflow with `--ref <branch>`.
+Pushing a temporary workflow file registers it in Actions even if the branch
+never reaches main.
 
 Choose `CI` and leave `component` set to `none` to reproduce the nightly suite. Use
 `full_ci=true` for the full suite. For a single check, use one of the
@@ -92,6 +104,16 @@ gh workflow run ci.yml -f component=browser
 gh workflow run ci.yml -f component=drivers
 gh workflow run ci.yml -f component=images
 gh workflow run ci.yml -f nano_only=true
+```
+
+To check a finished Linux binary without building or publishing, use
+`component=release-behaviour` in CI. This replaces the standalone
+`release-behaviour.yml` dispatch. Supply a published tag or a candidate Release
+run ID. The optional `only` filter matches check titles.
+
+```sh
+gh workflow run ci.yml -f component=release-behaviour -f tag=v1.2.3
+gh workflow run ci.yml -f component=release-behaviour -f run=123456789 -f only=restart
 ```
 
 The full suite includes extra feature, driver and platform checks. To run it

@@ -9,7 +9,19 @@ on:
         description: Run just one component instead of the CI suite
         type: choice
         default: none
-        options: [none, browser, drivers, images]
+        options: [none, browser, drivers, images, release-behaviour]
+      tag:
+        description: Release behaviour only. Published tag such as v1.2.3
+        type: string
+        default: ''
+      run:
+        description: Release behaviour only. Candidate Release run ID instead of a tag
+        type: string
+        default: ''
+      only:
+        description: Release behaviour only. Filter checks by title
+        type: string
+        default: ''
       server_libc:
         description: Compare glibc and musl server images only on native Linux VMs
         type: boolean
@@ -29,7 +41,10 @@ on:
         default: false
 concurrency:
   # Previews and individual checks cannot cancel a full validation.
-  group: ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.preview_platforms && 'preview' || inputs.server_libc && 'libc' || inputs.nano_only && 'nano' || inputs.full_ci && 'full' || inputs.component || 'core' }}
+  group: >-
+    ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.preview_platforms && 'preview' ||
+    inputs.server_libc && 'libc' || inputs.component != 'none' && inputs.component ||
+    inputs.nano_only && 'nano' || inputs.full_ci && 'full' || inputs.component || 'core' }}
   cancel-in-progress: true
 
 permissions:
@@ -1311,6 +1326,47 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/check-images
+
+  standalone-release-behaviour:
+    name: Release behaviour
+    if: inputs.component == 'release-behaviour' && !inputs.server_libc && !inputs.preview_platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Get the published program
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RUN: ${{ inputs.run }}
+        run: |
+          if [ -n "$RUN" ]; then
+            gh run download "$RUN" -n linux-x86_64 -D program
+          else
+            gh release download "$TAG" -p red-linux-x86_64 -p red-linux-x86_64.sha256 -D program
+          fi
+          cd program
+          test "$(cut -d' ' -f1 red-linux-x86_64.sha256)" = "$(sha256sum red-linux-x86_64 | cut -d' ' -f1)"
+          chmod +x red-linux-x86_64
+          cd ..
+          gh release download v1.52.0 -p red-linux-x86_64 -D old
+          chmod +x old/red-linux-x86_64
+      - run: python3 -m pip install --user --break-system-packages grpcio grpcio-tools
+      - name: Run the checks
+        env:
+          ONLY: ${{ inputs.only }}
+        run: python3 scripts/check-release-behaviour.py --binary program/red-linux-x86_64 --old old/red-linux-x86_64 --only "$ONLY" --json results.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: results
+          path: results.json
+          if-no-files-found: ignore
 
   nightly-report:
     name: Open an issue when the night is red
