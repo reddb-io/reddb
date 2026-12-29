@@ -332,6 +332,7 @@ jobs:
           python="$RUNNER_TEMP/owner-env/bin/python"
           "$python" -m pip install -r scripts/cluster-chaos/owner-requirements.txt
           "$python" -B scripts/cluster-chaos/test_owner_journal.py
+          "$python" -B scripts/cluster-chaos/test_harness.py
           "$python" -B scripts/cluster-chaos/owner_loss.py target/debug/red "$RUNNER_TEMP/owner-loss"
       - name: Retain owner-loss client journals on failure
         if: failure()
