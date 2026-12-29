@@ -1213,6 +1213,27 @@ fn json_functions_parse_identical_text_only_from_the_selected_sql_literal() {
 }
 
 #[test]
+fn native_json_projection_keeps_array_like_document_strings_as_text() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"n":"[1]","items":[1]})"#,
+    );
+    for family in ["JSON", "JSONB"] {
+        let sql = format!(
+            "SELECT n, body, JSON_BUILD_ARRAY({family}_TYPEOF(COALESCE(body.n,body.n)), \
+             {family}_EXTRACT_PATH_TEXT(body.n,'0'), JSON_ARRAY_LENGTH(body.items)) AS value FROM docs"
+        );
+        assert_eq!(
+            scalar(&rt, &sql),
+            Value::Json(br#"["string",null,1]"#.to_vec()),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn native_json_typeof_distinguishes_missing_fields_from_explicit_null() {
     let rt = runtime();
     exec(&rt, "CREATE DOCUMENT docs");
