@@ -1,6 +1,6 @@
 # How to qualify regional, global and edge replication
 
-This is the implementation sequence for [ADR 0088](../0088-regional-global-and-edge-replication.md).
+This is the implementation sequence for [ADR 0089](../0089-regional-global-and-edge-replication.md).
 Each step below needs evidence on its own candidate commit. The scenarios
 are planned work. No pass result is implied by this document.
 

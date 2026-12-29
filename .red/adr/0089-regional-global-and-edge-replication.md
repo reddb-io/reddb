@@ -1,4 +1,4 @@
-# ADR 0088 — Regional, global and edge replication
+# ADR 0089 — Regional, global and edge replication
 
 Status: proposed
 Date: 2026-12-29
@@ -17,7 +17,7 @@ workspace and ingest offline device streams.
 | Global, asynchronous | Owner of explicitly designated, reconstructible data | Regional durability. Remote recovery can lag. | Continue locally with visible replication lag. Losing the region can lose the unsent tail. |
 | Edge (offline) | A device writes its own stream | Local persistence permits offline use. A separate receipt proves custody elsewhere. | The device buffers samples. The cloud serves the last synchronized state read-only with its age and gaps. |
 
-These are design targets. The [qualification plan](0088/qualification.md)
+These are design targets. The [qualification plan](0089/qualification.md)
 defines the evidence needed before advertising each one. No SQL syntax, new
 driver mode, rollout default or service-level objective is established here.
 
